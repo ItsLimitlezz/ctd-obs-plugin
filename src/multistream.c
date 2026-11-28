@@ -68,7 +68,8 @@ static struct {
 	bool thread_running;
 	pthread_t events_thread;
 	bool events_thread_running;
-	os_event_t *wake; /* auto-reset */
+	os_event_t *wake;        /* auto-reset */
+	os_event_t *events_wake; /* auto-reset: the events thread sleeps on it while there is no server or token */
 	volatile bool stopping;
 	volatile bool alive;          /* between ms_init and ms_shutdown: the dock may outlive the client by a moment */
 	volatile bool events_restart; /* the server, token or profile changed: drop the event stream and open a new one */
@@ -324,6 +325,13 @@ static int interrupt_cb(void *opaque)
 	return os_atomic_load_bool(&ms.stopping);
 }
 
+/* drop the event stream and open a new one, and wake the events thread if it is asleep for want of a server or token */
+static void events_restart_now(void)
+{
+	os_atomic_set_bool(&ms.events_restart, true);
+	os_event_signal(ms.events_wake);
+}
+
 static int events_interrupt_cb(void *opaque)
 {
 	UNUSED_PARAMETER(opaque);
@@ -467,7 +475,7 @@ static void clear_profile_state(void)
 	ms.chat_seq++;
 	ms.alerts_seq++;
 	ms.seq++;
-	os_atomic_set_bool(&ms.events_restart, true);
+	events_restart_now();
 }
 
 /* call with the mutex held: the token changed (or went), so what we knew about it goes too */
@@ -711,7 +719,7 @@ static void fetch_profiles(const char *base, const char *token, const char *serv
 		obs_data_release(first);
 		save_settings();
 		ms.resync_needed = true;
-		os_atomic_set_bool(&ms.events_restart, true);
+		events_restart_now();
 	}
 	ms.seq++;
 	pthread_mutex_unlock(&ms.mutex);
@@ -961,7 +969,7 @@ static void upgrade_approved(const char *scopes)
 		ms.overlay_summary_state = MS_SUMMARY_UNKNOWN;
 	ms.whoami_dirty = true;
 	ms.refresh_requested = true;
-	os_atomic_set_bool(&ms.events_restart, true);
+	events_restart_now();
 	blog(LOG_INFO, "[CTD] relay: more permissions approved for this connection");
 }
 
@@ -2007,6 +2015,7 @@ static void *ms_events_thread(void *unused)
 		pthread_mutex_unlock(&ms.mutex);
 		os_atomic_set_bool(&ms.events_restart, false);
 
+		const bool has_server = base != NULL, has_token = token != NULL;
 		bool backoff = true;
 		if (base && token && profile) {
 			struct dstr url = {0};
@@ -2064,6 +2073,12 @@ static void *ms_events_thread(void *unused)
 		bfree(cursor);
 
 		/* wait before dialling again, unless something changed that wants a new stream now */
+		if (!has_server || !has_token) {
+			/* nothing to dial and nothing to retry: sleep until a server or token comes (or shutdown) */
+			if (!os_atomic_load_bool(&ms.events_restart))
+				os_event_wait(ms.events_wake);
+			continue;
+		}
 		for (int i = 0; backoff && i < 30 && !os_atomic_load_bool(&ms.stopping) &&
 				!os_atomic_load_bool(&ms.events_restart);
 		     i++)
@@ -2327,6 +2342,7 @@ void ms_init(void)
 {
 	pthread_mutex_init(&ms.mutex, NULL);
 	os_event_init(&ms.wake, OS_EVENT_TYPE_AUTO);
+	os_event_init(&ms.events_wake, OS_EVENT_TYPE_AUTO);
 	os_atomic_set_bool(&ms.alive, true);
 	load_settings(); /* no default server: nothing is contacted until the user types one */
 	ms.link = ms.token ? MS_CONNECTED : MS_DISCONNECTED;
@@ -2346,6 +2362,7 @@ void ms_shutdown(void)
 	os_atomic_set_bool(&ms.alive, false);
 	os_atomic_set_bool(&ms.stopping, true);
 	os_event_signal(ms.wake);
+	os_event_signal(ms.events_wake);
 	if (ms.thread_running) {
 		pthread_join(ms.thread, NULL);
 		ms.thread_running = false;
@@ -2356,6 +2373,7 @@ void ms_shutdown(void)
 	}
 	library_mirror_shutdown();
 	os_event_destroy(ms.wake);
+	os_event_destroy(ms.events_wake);
 	pthread_mutex_destroy(&ms.mutex);
 	clear_pairing();
 	release_array(&ms.profiles);
@@ -2730,5 +2748,5 @@ void ms_refresh(void)
 	ms.token_refused = false;
 	pthread_mutex_unlock(&ms.mutex);
 	os_event_signal(ms.wake);
-	os_atomic_set_bool(&ms.events_restart, true);
+	events_restart_now();
 }

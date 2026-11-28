@@ -106,6 +106,7 @@ struct scene_list {
 	bool truncated; /* more scenes than MAX_LISTED_SCENES */
 };
 
+/* array is NULL for a hash-only pass (the change check every round); only a posted list is built into obs_data */
 static bool add_scene(void *param, obs_source_t *source)
 {
 	struct scene_list *list = param;
@@ -113,14 +114,16 @@ static bool add_scene(void *param, obs_source_t *source)
 		return true;
 	const char *name = obs_source_get_name(source);
 	const char *uuid = obs_source_get_uuid(source);
-	if (obs_data_array_count(list->array) < MAX_LISTED_SCENES) {
-		obs_data_t *item = obs_data_create();
-		obs_data_set_string(item, "name", name ? name : "");
-		obs_data_set_string(item, "uuid", uuid ? uuid : "");
-		obs_data_array_push_back(list->array, item);
-		obs_data_release(item);
-	} else {
-		list->truncated = true;
+	if (list->array) {
+		if (obs_data_array_count(list->array) < MAX_LISTED_SCENES) {
+			obs_data_t *item = obs_data_create();
+			obs_data_set_string(item, "name", name ? name : "");
+			obs_data_set_string(item, "uuid", uuid ? uuid : "");
+			obs_data_array_push_back(list->array, item);
+			obs_data_release(item);
+		} else {
+			list->truncated = true;
+		}
 	}
 	for (const char *s = name; s && *s; s++) /* FNV-1a over names and uuids */
 		list->hash = (list->hash ^ (unsigned char)*s) * 1099511628211ull;
@@ -172,27 +175,33 @@ static bool watch_canvas(void *param, obs_canvas_t *canvas)
 	canvas_label(canvas, label, sizeof(label));
 	const char *scene = obs_source_get_name(source);
 	const char *uuid = obs_source_get_uuid(source);
-	struct scene_list list = {obs_data_array_create(), 14695981039346656037ull, false};
-	obs_canvas_enum_scenes(canvas, add_scene, &list);
+	/* the change check first, from plain strings: no obs_data unless something is posted */
+	struct scene_list check = {NULL, 14695981039346656037ull, false};
+	obs_canvas_enum_scenes(canvas, add_scene, &check);
 	pthread_mutex_lock(&watch.scenes_mutex);
 	struct tracked *t = find(watch.scenes, &watch.scene_count, label);
 	const bool changed = t && strcmp(t->value, scene) != 0;
-	const bool list_changed = t && t->list_hash != list.hash;
+	const bool list_changed = t && t->list_hash != check.hash;
 	char previous[160] = "";
 	const bool post = t && (watch.resend || changed || list_changed);
-	if (post) {
+	if (post)
 		snprintf(previous, sizeof(previous), "%s", changed ? t->value : "");
+	pthread_mutex_unlock(&watch.scenes_mutex);
+	if (post) {
+		/* only this thread writes a tracked entry, so t is safe to use between the locks */
+		struct scene_list list = {obs_data_array_create(), 14695981039346656037ull, false};
+		obs_canvas_enum_scenes(canvas, add_scene, &list); /* list and its hash from the same pass */
+		pthread_mutex_lock(&watch.scenes_mutex);
 		snprintf(t->value, sizeof(t->value), "%s", scene);
 		snprintf(t->uuid, sizeof(t->uuid), "%s", uuid ? uuid : "");
 		t->list_hash = list.hash;
 		obs_data_array_release(t->list);
 		t->list = list.array;
 		obs_data_array_addref(t->list);
-	}
-	pthread_mutex_unlock(&watch.scenes_mutex);
-	if (post)
+		pthread_mutex_unlock(&watch.scenes_mutex);
 		post_scene(label, scene, uuid ? uuid : "", previous, changed, &list);
-	obs_data_array_release(list.array);
+		obs_data_array_release(list.array);
+	}
 	obs_source_release(source);
 	return true;
 }
