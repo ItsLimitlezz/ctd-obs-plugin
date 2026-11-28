@@ -1007,7 +1007,8 @@ private:
 
 	void refresh()
 	{
-		multitrackWarning_->setVisible(obsMultitrackEnabled());
+		/* only for someone using CTD Relay: multitrack goes to Twitch directly instead of through it */
+		multitrackWarning_->setVisible(connected_ && obsMultitrackEnabled());
 		checkRelayStream(false);
 		showProfiles_->refresh();
 		struct ms_snapshot s;
