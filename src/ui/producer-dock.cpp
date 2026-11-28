@@ -562,7 +562,23 @@ public:
 		refresh(true);
 	}
 
-	~ProducerDock() override { producer_chat_destroy(model_); }
+	/* Qt deletes child widgets after this destructor and the members are gone: a scroll bar or the chat signalling
+	 * then (a resize, a range change, an event to our filter) would reach a dock that no longer exists. So everything
+	 * that calls back into this dock is cut first, the chat is deleted while the dock is still whole, and the chat
+	 * model goes last (lessons/ctd-obs.md: the Producer dock crash on close, 2026-11-22). */
+	~ProducerDock() override
+	{
+		timer_->stop();
+		scrollCheck_->stop();
+		if (chat_) {
+			chat_->removeEventFilter(this);
+			QObject::disconnect(chat_->verticalScrollBar(), nullptr, this, nullptr);
+			delete chat_;
+			chat_ = nullptr;
+		}
+		producer_chat_destroy(model_);
+		model_ = nullptr;
+	}
 
 	/* the dock in view (the CTD Relay dock's button, CTD OBS's ctd_producer_show proc) */
 	void showDockWindow() { showDock(kProducerDockId); }

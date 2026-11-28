@@ -2323,6 +2323,21 @@ static void *ms_thread(void *unused)
 
 /* ------------------------------------------------------------- API --- */
 
+/* proc "ctd_relay_paired(out bool paired)": this OBS holds a CTD Relay token (paired), whether or not CTD Relay can be
+ * reached right now. CTD OBS asks it to keep Relay-only behaviour (the Show Profiles switch guard, the default
+ * stream service) away from people who never use CTD Relay. Any thread; never blocks on the network. */
+static void proc_relay_paired(void *data, calldata_t *cd)
+{
+	UNUSED_PARAMETER(data);
+	bool paired = false;
+	if (os_atomic_load_bool(&ms.alive)) {
+		pthread_mutex_lock(&ms.mutex);
+		paired = ms.token && *ms.token && ms.server && *ms.server && !ms.token_refused;
+		pthread_mutex_unlock(&ms.mutex);
+	}
+	calldata_set_bool(cd, "paired", paired);
+}
+
 void ms_init(void)
 {
 	pthread_mutex_init(&ms.mutex, NULL);
@@ -2335,6 +2350,7 @@ void ms_init(void)
 	ms.refresh_requested = true;
 	ms.events_boot_ms = epoch_ms();
 	library_mirror_init();
+	proc_handler_add(obs_get_proc_handler(), "void ctd_relay_paired(out bool paired)", proc_relay_paired, NULL);
 	if (pthread_create(&ms.thread, NULL, ms_thread, NULL) == 0)
 		ms.thread_running = true;
 	if (pthread_create(&ms.events_thread, NULL, ms_events_thread, NULL) == 0)

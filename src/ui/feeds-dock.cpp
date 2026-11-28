@@ -24,6 +24,8 @@
 #include <QPointer>
 #include <QHBoxLayout>
 #include <QHeaderView>
+#include <QHideEvent>
+#include <QShowEvent>
 #include <QLabel>
 #include <QMenu>
 #include <QPainter>
@@ -66,6 +68,8 @@ QString uiText(const char *key)
 {
 	return QString::fromUtf8(obs_module_text(key));
 }
+
+constexpr int kHostRole = Qt::UserRole + 1; /* a profile's host, on its combo item */
 
 constexpr int kHistory = 60; /* bitrate samples kept per stream for its sparkline (2 minutes at 2 s) */
 
@@ -378,7 +382,10 @@ public:
 			loadProfiles();
 		});
 		connect(addAll_, &QPushButton::clicked, this, [this] { addAllLive(); });
-		connect(autoAdd_, &QCheckBox::toggled, this, [this](bool) { saveAutoAdd(); });
+		connect(autoAdd_, &QCheckBox::toggled, this, [this](bool) {
+			saveAutoAdd();
+			updatePoller(); /* auto-add works while the dock is hidden */
+		});
 		connect(autoScene_, QOverload<int>::of(&QComboBox::activated), this, [this](int) { saveAutoAdd(); });
 		connect(createPath_, &QPushButton::clicked, this, [this] { createPath(); });
 		connect(table_, &QTableWidget::customContextMenuRequested, this,
@@ -428,6 +435,7 @@ private:
 			if (!servers_get_index(i, &s))
 				continue;
 			profile_->addItem(QString("%1 (%2)").arg(qs(s.name), qs(s.host)), qs(s.id));
+			profile_->setItemData(profile_->count() - 1, qs(s.host), kHostRole);
 			if (qs(s.id) == keep || (keep.isEmpty() && s.is_default))
 				select = profile_->count() - 1;
 			ctd_server_free(&s);
@@ -445,7 +453,8 @@ private:
 			return;
 		profileId_ = id;
 		mtx_poller_release(poller_);
-		poller_ = mtx_poller_acquire(id.c_str());
+		poller_ = nullptr;
+		updatePoller();
 		lastSeq_ = 0;
 		autoSeq_ = 0;
 		seenLive_.clear();
@@ -454,6 +463,35 @@ private:
 		table_->setRowCount(0);
 		loadAutoAdd();
 		refresh();
+	}
+
+	/* The profile's poller asks its MediaMTX API every 2 s. The dock holds it only while it shows, or while H13
+	 * auto-add is on (that works hidden), so a CTD OBS that never uses a feed server never asks one. CTD Live Sources
+	 * hold their own. */
+	void updatePoller()
+	{
+		const bool want = !profileId_.empty() && (isVisible() || autoAdd_->isChecked());
+		if (want && !poller_) {
+			poller_ = mtx_poller_acquire(profileId_.c_str());
+			lastSeq_ = 0;
+			autoSeq_ = 0;
+		} else if (!want && poller_) {
+			mtx_poller_release(poller_);
+			poller_ = nullptr;
+		}
+	}
+
+	void showEvent(QShowEvent *event) override
+	{
+		QWidget::showEvent(event);
+		updatePoller();
+		refresh();
+	}
+
+	void hideEvent(QHideEvent *event) override
+	{
+		QWidget::hideEvent(event);
+		updatePoller();
 	}
 
 	/* ------------------------------------------------------- H13 auto-add -- */
@@ -1028,9 +1066,15 @@ private:
 		case MTX_API_NOT_FOUND:
 			status_->setText(uiText("Feeds.Status.NoApi"));
 			break;
-		default:
-			status_->setText(uiText("Feeds.Status.Unreachable"));
+		default: {
+			/* nothing answering on this computer is the usual state of a CTD OBS that uses no feed server: say
+			 * so plainly rather than as an error */
+			const QString host = profile_->currentData(kHostRole).toString();
+			const bool local = host == "127.0.0.1" || host == "localhost" || host == "::1";
+			status_->setText(
+				uiText(local && !seenInit_ ? "Feeds.Status.NothingLocal" : "Feeds.Status.Unreachable"));
 			break;
+		}
 		}
 	}
 
