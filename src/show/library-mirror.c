@@ -280,8 +280,9 @@ static void sync_library(const char *api_base, const char *token, const char *pr
 		if (status != HTTP_ABORTED && !run_interrupt(&run)) {
 			/* the cache stays as it is: what was mirrored keeps working offline */
 			if (status == HTTP_FORBIDDEN)
-				blog(LOG_INFO, "[CTD] show: Library mirror: this CTD Relay connection can't read the "
-					       "library (pair again to enable Show Profiles)");
+				blog(LOG_INFO,
+				     "[CTD] show: Library mirror: this CTD Relay connection can't read the "
+				     "library (it lacks show:read: ask for it with Allow in the dock, CTD Relay 0.2.100+)");
 			else
 				blog(LOG_WARNING, "[CTD] show: Library mirror: couldn't read the library: %s",
 				     http_status_text(status));

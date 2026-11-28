@@ -50,14 +50,14 @@ enum ms_summary {
 	MS_SUMMARY_UNKNOWN,     /* not asked yet */
 	MS_SUMMARY_OK,          /* overlay_summaries holds the answer (maybe no items: no CTD Overlay sent one) */
 	MS_SUMMARY_UNSUPPORTED, /* this CTD Relay has no such route (older than the CTD Overlays dock) */
-	MS_SUMMARY_NEED_SCOPE,  /* the token lacks apps:read: pair again */
+	MS_SUMMARY_NEED_SCOPE,  /* the token lacks apps:read: ask for it (ms_request_scopes) */
 };
 
 /* Sending OBS events to the hub (API v1.4) */
 enum ms_events {
 	MS_EVENTS_IDLE,        /* nothing sent yet */
 	MS_EVENTS_OK,          /* the last batch was accepted */
-	MS_EVENTS_NEED_SCOPE,  /* the token lacks obs:write: pair again */
+	MS_EVENTS_NEED_SCOPE,  /* the token lacks obs:write: ask for it (ms_request_scopes) */
 	MS_EVENTS_FAILING,     /* the last batch failed; it is retried */
 	MS_EVENTS_UNSUPPORTED, /* this CTD Relay has no events endpoint (before API v1.4) */
 };
@@ -167,7 +167,8 @@ void ms_request_scopes(const char *scopes, const char *reason);
 /* "nas.local:30080", "http://192.0.2.10:30080" or a full ".../api/v1" URL. Changing it disconnects. */
 void ms_set_server(const char *server);
 /* Asks CTD Relay for a pairing code (H18). While a token is held it stays in use until the new pairing is approved
- * ("pair again" for more permissions): the snapshot's pairing_code and approve_url are set while one is pending, also
+ * (a fresh pairing replaces the token; for more permissions on the same token use ms_request_scopes instead): the
+ * snapshot's pairing_code and approve_url are set while one is pending, also
  * when link has gone back to MS_CONNECTED. */
 void ms_start_pairing(void);
 /* Forgets the token. */

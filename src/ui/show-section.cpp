@@ -3,6 +3,7 @@
 #include "brand.hpp"
 #include "device-map-dialog.hpp"
 #include "../show/show.h"
+#include "../multistream.h"
 #include "../show/sync.h"
 
 #include <obs-frontend-api.h>
@@ -17,6 +18,7 @@
 #include <QPushButton>
 #include <QTimer>
 #include <QSignalBlocker>
+#include <QUrl>
 #include <QVBoxLayout>
 
 namespace {
@@ -139,6 +141,17 @@ ShowProfilesSection::ShowProfilesSection(QWidget *parent) : QGroupBox(uiText("Sh
 	progress_->setMaximumHeight(18);
 	progress_->hide();
 	layout->addWidget(progress_);
+	/* this connection may not use Show Profiles (show:read, show:write): ask CTD Relay for them */
+	allowNote_ = new QLabel(this);
+	allowNote_->setWordWrap(true);
+	allowNote_->setOpenExternalLinks(true);
+	allowNote_->setTextInteractionFlags(Qt::TextBrowserInteraction);
+	allowNote_->setProperty("ctdRole", "muted");
+	allowNote_->hide();
+	layout->addWidget(allowNote_);
+	allow_ = ctd::button(new QPushButton(uiText("Show.Allow"), this), ctd::Role::Primary);
+	allow_->hide();
+	layout->addWidget(allow_);
 	auto *sync = new QVBoxLayout();
 	sync->setSpacing(6);
 	saveUp_ = new QPushButton(uiText("Show.SaveUp"), this);
@@ -181,6 +194,11 @@ ShowProfilesSection::ShowProfilesSection(QWidget *parent) : QGroupBox(uiText("Sh
 	QObject::connect(updateNow_, &QPushButton::clicked, this, [this] { askUpdateNow(); });
 	QObject::connect(devices_, &QPushButton::clicked, this, [this] { openDevices(); });
 	QObject::connect(pull_, &QPushButton::clicked, this, [this] { askPull(); });
+	QObject::connect(allow_, &QPushButton::clicked, this, [this] {
+		/* doesn't wait: the request's state shows from the next refresh on */
+		ms_request_scopes("show:read,show:write", obs_module_text("Show.Allow.Reason"));
+		showAllow();
+	});
 	QObject::connect(remote_, &QListWidget::itemSelectionChanged, this, [this] { updateButtons(); });
 
 	/* M4: the "Fix mapping" dialog opens itself after a switch when a device needs a look */
@@ -272,8 +290,57 @@ void ShowProfilesSection::refresh()
 	}
 
 	setVisible(true);
+	showAllow();
 	updateButtons();
 	show_state_free(&s);
+}
+
+/* The line above the sync buttons: which Show Profiles permission this connection lacks, with the button to ask CTD
+ * Relay for it (the same token gets it once it is approved), or where to approve it. Nothing while connected with both. */
+void ShowProfilesSection::showAllow()
+{
+	struct ms_snapshot snap;
+	ms_snapshot_get(&snap);
+	QStringList missing;
+	if (snap.link == MS_CONNECTED) {
+		if (!ms_snapshot_has_scope(&snap, "show:read"))
+			missing << "show:read";
+		if (!ms_snapshot_has_scope(&snap, "show:write"))
+			missing << "show:write";
+	}
+	QString text;
+	bool rich = false;
+	bool enabled = true;
+	if (!missing.isEmpty()) {
+		const QString approve = QString::fromUtf8(snap.upgrade_approve_url);
+		const QUrl url(approve);
+		if (snap.upgrade_state == MS_UPGRADE_PENDING && url.isValid() &&
+		    (url.scheme() == "http" || url.scheme() == "https")) {
+			text = uiText("Show.Allow.Pending").arg(approve.toHtmlEscaped());
+			rich = true;
+		} else {
+			text = uiText("Show.Allow.Missing").arg(missing.join(", ")).toHtmlEscaped();
+			rich = true;
+			if (snap.upgrade_state == MS_UPGRADE_DENIED)
+				text += " " + uiText("RelayFeed.Allow.Denied").toHtmlEscaped();
+			else if (snap.upgrade_state == MS_UPGRADE_EXPIRED)
+				text += " " + uiText("RelayFeed.Allow.Expired").toHtmlEscaped();
+			else if (snap.upgrade_state == MS_UPGRADE_FAILED) {
+				/* a CTD Relay older than 0.2.100 says so here */
+				const QString why = QString::fromUtf8(snap.upgrade_message);
+				text += " " + (why.isEmpty() ? uiText("RelayFeed.Allow.Failed") : why).toHtmlEscaped();
+			}
+		}
+		/* asking, or pending: one request at a time */
+		enabled = snap.upgrade_state != MS_UPGRADE_ASKING && snap.upgrade_state != MS_UPGRADE_PENDING;
+	}
+	ms_snapshot_free(&snap);
+	if (text != allowNote_->text())
+		allowNote_->setText(text);
+	allowNote_->setTextFormat(rich ? Qt::RichText : Qt::PlainText);
+	allowNote_->setVisible(!missing.isEmpty());
+	allow_->setVisible(!missing.isEmpty());
+	allow_->setEnabled(enabled);
 }
 
 void ShowProfilesSection::updateButtons()

@@ -21,7 +21,7 @@ const char *show_relay_result_text(enum show_relay_result r)
 	case SHOW_RELAY_OFFLINE:
 		return "CTD Relay can't be reached";
 	case SHOW_RELAY_DENIED:
-		return "CTD Relay refused this machine's token (pair again to enable Show Profiles)";
+		return "CTD Relay refused this machine's token (it lacks show:read or show:write: ask for them with Allow in the dock, CTD Relay 0.2.100+)";
 	case SHOW_RELAY_NOT_FOUND:
 		return "not found on CTD Relay";
 	case SHOW_RELAY_BAD:

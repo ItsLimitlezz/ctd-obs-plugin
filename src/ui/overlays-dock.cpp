@@ -614,9 +614,13 @@ private:
 			const bool listChanged = lastOverlays_.changed(s.overlays) |
 						 lastSummaries_.changed(s.overlay_summaries);
 			if (force || listChanged || connected != connected_ ||
-			    s.overlay_summary_state != summaryState_ || QString::fromUtf8(s.profile_id) != profileId_) {
+			    s.overlay_summary_state != summaryState_ || QString::fromUtf8(s.profile_id) != profileId_ ||
+			    s.upgrade_state != upgradeState_ ||
+			    QString::fromUtf8(s.upgrade_approve_url) != upgradeUrl_) {
 				connected_ = connected;
 				summaryState_ = s.overlay_summary_state;
+				upgradeState_ = s.upgrade_state;
+				upgradeUrl_ = QString::fromUtf8(s.upgrade_approve_url);
 				profileId_ = QString::fromUtf8(s.profile_id);
 				buildRows(s);
 				scanCollection();
@@ -1051,6 +1055,38 @@ private:
 		updates_->addWidget(c);
 	}
 
+	/* This connection may not read connected apps: ask CTD Relay for it (the same token gets it once it is
+	 * approved), or show where to approve it. Rich text, so what comes from the server is escaped. */
+	void needScope(const ms_snapshot &s)
+	{
+		const QUrl url(upgradeUrl_);
+		if (s.upgrade_state == MS_UPGRADE_PENDING && url.isValid() &&
+		    (url.scheme() == "http" || url.scheme() == "https")) {
+			const QString shown = upgradeUrl_.toHtmlEscaped();
+			message(uiText("Overlays.Updates.Allow.Pending").arg(shown), "warning");
+			return;
+		}
+		QString text = uiText("Overlays.Updates.NeedScope").toHtmlEscaped();
+		if (s.upgrade_state == MS_UPGRADE_DENIED)
+			text += " " + uiText("RelayFeed.Allow.Denied").toHtmlEscaped();
+		else if (s.upgrade_state == MS_UPGRADE_EXPIRED)
+			text += " " + uiText("RelayFeed.Allow.Expired").toHtmlEscaped();
+		else if (s.upgrade_state == MS_UPGRADE_FAILED) {
+			/* a CTD Relay older than 0.2.100 says so here */
+			const QString why = QString::fromUtf8(s.upgrade_message);
+			text += " " + (why.isEmpty() ? uiText("RelayFeed.Allow.Failed") : why).toHtmlEscaped();
+		}
+		message(text, "warning");
+		auto *allow = ctd::button(new QPushButton(uiText("Overlays.Updates.Allow"), this));
+		allow->setEnabled(s.upgrade_state != MS_UPGRADE_ASKING && s.upgrade_state != MS_UPGRADE_PENDING);
+		QObject::connect(allow, &QPushButton::clicked, this, [this] {
+			/* doesn't wait: the request's state shows from the next snapshot on */
+			ms_request_scopes("apps:read", obs_module_text("Overlays.Updates.Allow.Reason"));
+			refresh(true);
+		});
+		updates_->addWidget(allow, 0, Qt::AlignLeft);
+	}
+
 	void rebuildUpdates(const ms_snapshot &s)
 	{
 		clearLayout(updates_);
@@ -1060,7 +1096,7 @@ private:
 		} else if (s.overlay_summary_state == MS_SUMMARY_UNSUPPORTED) {
 			message(uiText("Overlays.Updates.OldRelay"), "warning");
 		} else if (s.overlay_summary_state == MS_SUMMARY_NEED_SCOPE) {
-			message(uiText("Overlays.Updates.NeedScope"), "warning");
+			needScope(s);
 		} else {
 			const size_t apps = s.overlay_summaries ? obs_data_array_count(s.overlay_summaries) : 0;
 			if (!apps)
@@ -1455,6 +1491,8 @@ private:
 	bool connected_ = false;
 	enum ms_summary summaryState_ = MS_SUMMARY_UNKNOWN;
 	QString profileId_;
+	enum ms_upgrade upgradeState_ = MS_UPGRADE_IDLE;
+	QString upgradeUrl_;
 	uint64_t lastSeq_ = UINT64_MAX;
 	std::shared_ptr<bool> alive_ = std::make_shared<bool>(true);
 };

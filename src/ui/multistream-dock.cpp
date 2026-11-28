@@ -703,6 +703,10 @@ public:
 		layout->addWidget(fixStream_);
 		approve_ = ctd::button(new QPushButton(uiText("Relay.OpenApproval"), this), ctd::Role::Primary);
 		layout->addWidget(approve_);
+		/* ask CTD Relay for the OBS permission this connection lacks (API v1.18); hidden unless it does */
+		allow_ = ctd::button(new QPushButton(uiText("Relay.Allow"), this), ctd::Role::Primary);
+		allow_->hide();
+		layout->addWidget(allow_);
 
 		/* profile (H19) */
 		auto *profileRow = new QFormLayout();
@@ -850,6 +854,12 @@ public:
 				 [this] { ms_set_server(server_->text().trimmed().toUtf8().constData()); });
 		QObject::connect(approve_, &QPushButton::clicked, this,
 				 [this] { QDesktopServices::openUrl(QUrl(approveUrl_)); });
+		QObject::connect(allow_, &QPushButton::clicked, this, [this] {
+			/* doesn't wait: the request's state shows from the next snapshot on */
+			ms_request_scopes("obs:write", obs_module_text("Relay.Allow.Reason"));
+			lastSeq_ = UINT64_MAX;
+			refresh();
+		});
 		QObject::connect(shareObsws_, &QCheckBox::clicked, this, [this](bool on) { shareClicked(on); });
 		QObject::connect(profile_, QOverload<int>::of(&QComboBox::activated), this, [this](int index) {
 			ms_set_profile(profile_->itemData(index).toString().toUtf8().constData());
@@ -1217,6 +1227,12 @@ private:
 		 * server, which unpaired OBS mid-show (Disconnect first, as in Settings) */
 		server_->setReadOnly(s.link != MS_DISCONNECTED);
 		QString text = QString::fromUtf8(s.message);
+		approveUrl_ = QString::fromUtf8(s.approve_url);
+		bool approvable = s.link == MS_PAIRING && !approveUrl_.isEmpty();
+		/* sending OBS events, or sharing OBS's WebSocket, needs obs:write, which the token may lack */
+		const bool needWrite = s.link == MS_CONNECTED &&
+				       (s.events_state == MS_EVENTS_NEED_SCOPE ||
+					QString::fromUtf8(s.obs_websocket_message) == uiText("Relay.Share.NoScope"));
 		if (s.link == MS_CONNECTED) {
 			text += " · " + uiText(s.events_live ? "Relay.LiveUpdates" : "Relay.ReconnectingLiveUpdates");
 			/* API v1.4: OBS's own events going to the hub */
@@ -1229,9 +1245,30 @@ private:
 			else if (s.events_state == MS_EVENTS_NEED_SCOPE)
 				text += "\n" + uiText("Relay.Events.NeedScope");
 		}
+		if (needWrite) {
+			const QString approve = QString::fromUtf8(s.upgrade_approve_url);
+			const QUrl url(approve);
+			if (s.upgrade_state == MS_UPGRADE_PENDING && url.isValid() &&
+			    (url.scheme() == "http" || url.scheme() == "https")) {
+				/* the same button opens the page where it is approved */
+				text += "\n" + uiText("Relay.Allow.Pending");
+				approveUrl_ = approve;
+				approvable = true;
+			} else if (s.upgrade_state == MS_UPGRADE_DENIED) {
+				text += "\n" + uiText("RelayFeed.Allow.Denied");
+			} else if (s.upgrade_state == MS_UPGRADE_EXPIRED) {
+				text += "\n" + uiText("RelayFeed.Allow.Expired");
+			} else if (s.upgrade_state == MS_UPGRADE_FAILED) {
+				/* a CTD Relay older than 0.2.100 says so here */
+				const QString why = QString::fromUtf8(s.upgrade_message);
+				text += "\n" + (why.isEmpty() ? uiText("RelayFeed.Allow.Failed") : why);
+			}
+		}
 		status_->setText(text);
-		approveUrl_ = QString::fromUtf8(s.approve_url);
-		approve_->setVisible(s.link == MS_PAIRING && !approveUrl_.isEmpty());
+		approve_->setVisible(approvable);
+		allow_->setVisible(needWrite);
+		/* asking, or pending: one request at a time */
+		allow_->setEnabled(s.upgrade_state != MS_UPGRADE_ASKING && s.upgrade_state != MS_UPGRADE_PENDING);
 		connect_->setText(uiText(s.link != MS_DISCONNECTED ? "Relay.Disconnect" : "Relay.Connect"));
 		const bool connected = s.link == MS_CONNECTED;
 		shareObsws_->setChecked(s.share_obs_websocket);
@@ -1464,7 +1501,12 @@ private:
 	void applyIngest(obs_data_t *ingest)
 	{
 		if (!ingest) {
-			QMessageBox::warning(this, uiText("Common.DialogTitle"), uiText("Relay.Ingest.NoAccess"));
+			/* the token may lack ingest:read: offer to ask CTD Relay for it */
+			if (QMessageBox::question(this, uiText("Common.DialogTitle"),
+						  uiText("Relay.Ingest.NoAccess")) == QMessageBox::Yes) {
+				ms_request_scopes("ingest:read", obs_module_text("Relay.Ingest.Reason"));
+				action_->setText(uiText("Relay.Ingest.Asked"));
+			}
 			return;
 		}
 		if (streamingBlocked()) {
@@ -1791,6 +1833,7 @@ private:
 	bool preflightBad_ = false;
 	std::string verticalOwnVideo_; /* the codec of a vertical stream that wasn't H.264 though the profile's is */
 	QPushButton *approve_;
+	QPushButton *allow_;
 	QCheckBox *shareObsws_;
 	QLabel *shareStatus_;
 	QComboBox *profile_;
