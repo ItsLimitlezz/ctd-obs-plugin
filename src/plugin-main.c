@@ -26,6 +26,7 @@ OBS_MODULE_USE_DEFAULT_LOCALE("obs-ctd-live-source", "en-US")
 
 extern struct obs_source_info ctd_live_source_info;
 extern struct obs_source_info ctd_live_audio_source_info;
+extern struct obs_source_info ctd_relay_feed_source_info;
 
 /* src/ui/multistream-dock.cpp, src/ui/feeds-dock.cpp */
 void ctd_multistream_dock_register(void);
@@ -62,6 +63,7 @@ bool obs_module_load(void)
 	servers_init();      /* before any source is created */
 	obs_register_source(&ctd_live_source_info);
 	obs_register_source(&ctd_live_audio_source_info);
+	obs_register_source(&ctd_relay_feed_source_info);
 	ms_init();
 	obs_watch_start();
 	ctd_multistream_dock_register();

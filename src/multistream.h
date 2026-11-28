@@ -62,6 +62,17 @@ enum ms_events {
 	MS_EVENTS_UNSUPPORTED, /* this CTD Relay has no events endpoint (before API v1.4) */
 };
 
+/* Asking CTD Relay for more permissions on the token this OBS already holds (API v1.18, docs/API.md §9.3.1) */
+enum ms_upgrade {
+	MS_UPGRADE_IDLE,     /* nothing asked */
+	MS_UPGRADE_ASKING,   /* sending the request */
+	MS_UPGRADE_PENDING,  /* waiting for someone to approve it in CTD Relay (upgrade_approve_url) */
+	MS_UPGRADE_APPROVED, /* the same token now has them */
+	MS_UPGRADE_DENIED,   /* refused in CTD Relay: don't ask again by ourselves */
+	MS_UPGRADE_EXPIRED,  /* not answered in 10 minutes, replaced, or CTD Relay restarted */
+	MS_UPGRADE_FAILED,   /* couldn't ask (an older CTD Relay, or no answer); see upgrade_message */
+};
+
 struct ms_snapshot {
 	enum ms_link link;
 	char *message;              /* one line for the dock, e.g. "Connected" or "Can't reach nas.local:30080" */
@@ -98,8 +109,23 @@ struct ms_snapshot {
 	long long events_sent;    /* events the hub accepted since OBS started */
 	bool share_obs_websocket; /* API v1.6: OBS's WebSocket settings are shared with the hub (the user ticked it) */
 	char *obs_websocket_message; /* the outcome of the last share, for the dock */
-	uint64_t seq;                /* goes up whenever anything changes */
+	/* the token's scopes as CTD Relay reports them (GET /api/v1/), comma-separated; empty while unknown (an older
+	 * CTD Relay, or not asked yet): then only a 403 tells */
+	char *scopes;
+	enum ms_upgrade upgrade_state;
+	char *upgrade_approve_url; /* while pending: where to approve (Settings → API in CTD Relay) */
+	char *upgrade_adding;      /* while pending: the scopes being added, comma-separated */
+	char *upgrade_message;     /* MS_UPGRADE_FAILED: why */
+	/* Extra feeds ("guest feeds", docs/API.md §18) per profile, as GET /profiles/{id}/guest-feeds returns them:
+	 * { "<profile id>": { maxSlots, maxViewers, guestFeeds: [ { slot, name, online, video, problem, … } ] } }.
+	 * Every profile's list is refreshed every minute; the chosen profile's is kept current by its events. A profile
+	 * missing here isn't known yet (or this CTD Relay has no extra feeds, before 0.2.90). NULL until the first. */
+	obs_data_t *guest_feeds;
+	uint64_t seq; /* goes up whenever anything changes */
 };
+
+/* The snapshot says the token holds scope. Unknown scopes (an older CTD Relay) count as held: the call will say. */
+bool ms_snapshot_has_scope(const struct ms_snapshot *snapshot, const char *scope);
 
 /* The hub's shared clock (GET /clock), synced NTP-style and run locally between samples. */
 struct ms_clock {
@@ -125,6 +151,18 @@ void ms_snapshot_free(struct ms_snapshot *snapshot);
  * (NULL when none), all freed with bfree. False (all NULL) unless connected with a token CTD Relay accepted. The token
  * is never logged or shown. */
 bool ms_show_access(char **api_base, char **token, char **profile_id);
+
+/* The same for anything else that calls CTD Relay itself (the CTD Relay Feed source). */
+bool ms_api_access(char **api_base, char **token, char **profile_id);
+/* Goes up whenever the token or its scopes change (connected, paired again, an upgrade approved): a cheap check for
+ * callers that keep their own connection, such as the CTD Relay Feed source's player. */
+long ms_access_generation(void);
+
+/* API v1.18 (§9.3.1): asks CTD Relay to add scopes (comma-separated, e.g. "feeds:watch") to the token this OBS holds,
+ * with reason shown to whoever approves (may be NULL). No new code, no new token: once approved, the same token works
+ * with them, and the event stream reconnects to receive what they add. One request at a time: a new one replaces it.
+ * The outcome is in the snapshot (upgrade_state). Without a connection it does nothing. */
+void ms_request_scopes(const char *scopes, const char *reason);
 
 /* "nas.local:30080", "http://192.0.2.10:30080" or a full ".../api/v1" URL. Changing it disconnects. */
 void ms_set_server(const char *server);

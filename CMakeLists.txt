@@ -63,6 +63,8 @@ if(CMAKE_PROJECT_NAME STREQUAL "obs-studio")
       src/overlay-scenes.c
       src/overlays-core.c
       src/plugin-main.c
+      src/obs/relay-feed-core.c
+      src/obs/relay-feed-source.c
       src/relay-encoder.c
       src/show/apply.c
       src/show/assets.c
@@ -188,6 +190,9 @@ target_sources(${CMAKE_PROJECT_NAME} PRIVATE src/api/poller.c src/ui/feeds-dock.
 target_sources(${CMAKE_PROJECT_NAME} PRIVATE src/obs/issues.c src/obs/sync-groups.c src/obs/webhook.c)
 target_sources(${CMAKE_PROJECT_NAME} PRIVATE src/obs/obs-watch.c src/obs/servers.c src/ui/servers-dialog.cpp)
 target_sources(${CMAKE_PROJECT_NAME} PRIVATE src/obs/ctd-settings.c)
+# The CTD Relay Feed source (CTD OBS F1): a Relay feed or extra feed as an OBS source. relay-feed-core.c is pure C with
+# its own tests: test/relay-feed
+target_sources(${CMAKE_PROJECT_NAME} PRIVATE src/obs/relay-feed-source.c src/obs/relay-feed-core.c)
 # A source per CTD Overlay scene in the CTD Relay dock; pure C, tested on its own: test/overlay-scenes
 target_sources(${CMAKE_PROJECT_NAME} PRIVATE src/overlay-scenes.c)
 # What a stream to CTD Relay has to be (H.264 + AAC) and which encoder "Send stream" switches to; pure C, tested on
@@ -284,4 +289,5 @@ enable_testing()
 add_subdirectory(test/show)
 add_subdirectory(test/keep-live)
 add_subdirectory(test/failover)
+add_subdirectory(test/relay-feed)
 add_subdirectory(test/producer)

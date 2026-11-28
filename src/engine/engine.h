@@ -123,6 +123,10 @@ struct ctd_engine_config {
 	const char *passphrase;
 	bool audio_only; /* never read, decode or output video */
 	bool no_audio;   /* A6: never read, decode or output audio (video only) */
+	/* Hand pictures and sound out at their own pace, through the delay queue (S2, bounded by its memory cap), even
+	 * with no delay set. For inputs that arrive in bursts: an HLS segment decodes in a fraction of its length, and
+	 * OBS's async video queue drops frames once it holds more than about 30. */
+	bool pace;
 };
 
 /* what the feed carries, for the host's stats (R16) */
@@ -151,6 +155,15 @@ struct ctd_engine_callbacks {
 	void (*input)(void *opaque, const struct ctd_input *input);
 	void (*log)(void *opaque, enum ctd_log_level level, const char *message);
 	void (*tick)(void *opaque);
+	/* Optional: read an http(s) URL instead of SRT (CTD Relay's live feeds as HLS, API v1.14 and v1.17). Called on
+	 * the worker thread before every connection attempt, with the failed attempts in a row. Fill url (it is logged:
+	 * no secrets in it) and headers ("Name: value\r\n" lines, sent on the playlist and every segment request, never
+	 * logged) and return true to connect now; return false to skip this attempt and wait *wait_ms (100 to 60000)
+	 * first. *wait_ms is also the wait after this attempt if it fails (the host backs off by failures); the loss
+	 * picture is applied meanwhile. While it is set, the config's host, port, path and SRT
+	 * settings are ignored. */
+	bool (*open_url)(void *opaque, unsigned failures, char *url, size_t url_size, char *headers,
+			 size_t headers_size, int *wait_ms);
 };
 
 /* numbers for the stats line (R6, R16); every field is read atomically, together only roughly */

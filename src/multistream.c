@@ -7,6 +7,7 @@
 #include "obsws-config.h"
 #include "show/library-mirror.h"
 #include "obs/ctd-settings.h"
+#include "show/json.h"
 
 #include <obs-module.h>
 #include <plugin-support.h>
@@ -35,8 +36,12 @@
 #define CHAT_KEEP 500 /* what GET /chat returns at most, and what the CTD Producer dock shows */
 #define ALERTS_KEEP 30
 #define EVENTS_IDLE_TIMEOUT_S 45 /* the server pings every 15 s */
-#define EVENT_TYPES \
-	"chat.*,destination.*,feed.status,stream.status,profile.*,profiles.changed,app.*,system.*,show.changed,library.changed"
+#define EVENT_TYPES                                                                                     \
+	"chat.*,destination.*,feed.status,stream.status,profile.*,profiles.changed,app.*,system.*,show.changed," \
+	"library.changed,guest.*"
+#define GUEST_FEEDS_EVERY_NS (60 * NS_PER_S) /* every profile's extra feeds; the chosen one's events keep it current */
+#define WHOAMI_EVERY_NS (10 * 60 * NS_PER_S) /* the token's scopes: on connecting, after an upgrade, and now and then */
+#define UPGRADE_KEEP_NS (60 * NS_PER_S)      /* an answered upgrade stays in the snapshot this long */
 /* the shared clock: a burst of samples a second apart, the lowest-delay one wins; a fresh burst every few minutes */
 #define CLOCK_SAMPLES 8
 #define CLOCK_BURST 6
@@ -170,6 +175,26 @@ static struct {
 	uint64_t obsws_sent; /* the fingerprint of the settings last sent (a change is sent at once) */
 	char *obsws_message; /* the outcome, for the dock */
 
+	/* the token's scopes (GET /api/v1/), comma-separated; NULL while unknown */
+	char *scopes;
+	bool whoami_dirty;
+	volatile long access_generation; /* ms_access_generation */
+	/* API v1.18 scope upgrade (§9.3.1) */
+	bool upgrade_requested;
+	char *upgrade_want;   /* the scopes to ask for */
+	char *upgrade_reason; /* shown to whoever approves */
+	char *upgrade_id;
+	int upgrade_interval_s;
+	uint64_t upgrade_expires_ns;
+	uint64_t upgrade_done_ns; /* when it was answered: the answer stays shown for a while */
+	enum ms_upgrade upgrade_state;
+	char *upgrade_approve_url;
+	char *upgrade_adding;
+	char *upgrade_message;
+	/* §18: every profile's extra feeds, by profile id */
+	obs_data_t *guest_feeds;
+	bool guest_feeds_dirty; /* guest.feeds.changed, or a reset */
+
 	bool refresh_requested;
 	bool reset_requested; /* the server or profile changed: start over */
 	uint64_t seq;
@@ -276,6 +301,9 @@ static void app_id(char *out, size_t size)
 }
 
 static void save_settings(void);
+static char *string_array_csv(const char *text, const char *object_key, const char *key);
+static void set_scopes(const char *scopes);
+static void clear_access_state(void);
 
 /* call with the mutex held: a new id (at most 40 characters, [a-z0-9-]), saved with the connection */
 static void renew_app_id(void)
@@ -442,6 +470,24 @@ static void clear_profile_state(void)
 	os_atomic_set_bool(&ms.events_restart, true);
 }
 
+/* call with the mutex held: the token changed (or went), so what we knew about it goes too */
+static void clear_access_state(void)
+{
+	set_string(&ms.scopes, NULL);
+	ms.upgrade_requested = false;
+	set_string(&ms.upgrade_want, NULL);
+	set_string(&ms.upgrade_reason, NULL);
+	set_string(&ms.upgrade_id, NULL);
+	set_string(&ms.upgrade_approve_url, NULL);
+	set_string(&ms.upgrade_adding, NULL);
+	set_string(&ms.upgrade_message, NULL);
+	ms.upgrade_state = MS_UPGRADE_IDLE;
+	release_data(&ms.guest_feeds);
+	ms.guest_feeds_dirty = true;
+	ms.whoami_dirty = true;
+	os_atomic_inc_long(&ms.access_generation);
+}
+
 static void clear_pairing(void)
 {
 	ms.pairing_requested = false;
@@ -486,7 +532,7 @@ static void start_pairing(const char *base)
 		&json,
 		"{\"appName\":\"CTD OBS plugin (%s)\",\"kind\":\"ctd-obs-plugin\",\"scopes\":[\"status:read\","
 		"\"chat:read\",\"ingest:read\",\"apps:read\",\"apps:write\",\"obs:write\",\"show:read\",\"show:write\","
-		"\"show:secrets\"],\"profileId\":null}",
+		"\"show:secrets\",\"feeds:watch\"],\"profileId\":null}",
 		*machine ? machine : "this PC");
 	struct dstr url = {0};
 	dstr_printf(&url, "%s/pairing", base);
@@ -527,8 +573,13 @@ static void poll_pairing(const char *base, const char *pairing_id, const char *p
 	dstr_printf(&url, "%s/pairing/%s/token", base, pairing_id);
 	obs_data_t *body = obs_data_create();
 	obs_data_set_string(body, "pollSecret", poll_secret);
-	obs_data_t *reply = NULL;
-	const enum http_status status = call("POST", url.array, NULL, obs_data_get_json(body), &reply);
+	struct http_call c = {.method = "POST",
+			      .url = url.array,
+			      .body = obs_data_get_json(body),
+			      .interrupt = interrupt_cb};
+	char *reply_text = NULL;
+	const enum http_status status = http_call_text(&c, &reply_text);
+	obs_data_t *reply = reply_text ? obs_data_create_from_json(reply_text) : NULL;
 	obs_data_release(body);
 	dstr_free(&url);
 
@@ -549,6 +600,10 @@ static void poll_pairing(const char *base, const char *pairing_id, const char *p
 		ms.events_state = MS_EVENTS_IDLE;
 		clear_pairing();
 		clear_profile_state();
+		clear_access_state();
+		char *scopes = reply_text ? string_array_csv(reply_text, NULL, "scopes") : NULL;
+		set_scopes(scopes);
+		bfree(scopes);
 		save_settings();
 		set_link(MS_CONNECTED, obs_module_text("Relay.Status.Connected"));
 		ms.refresh_requested = true;
@@ -567,6 +622,10 @@ static void poll_pairing(const char *base, const char *pairing_id, const char *p
 	}
 	pthread_mutex_unlock(&ms.mutex);
 	obs_data_release(reply);
+	if (reply_text) {
+		memset(reply_text, 0, strlen(reply_text)); /* it holds the token */
+		bfree(reply_text);
+	}
 }
 
 /* ------------------------------------------------------------- polling --- */
@@ -781,6 +840,346 @@ static void fetch_chat(const char *base, const char *token, const char *profile)
 	pthread_mutex_unlock(&ms.mutex);
 	obs_data_array_release(items);
 	obs_data_release(reply);
+}
+
+/* ------------------------------------------- scopes and their upgrade --- */
+
+/* A JSON array of strings at key in text ("scopes": [...]) as "a,b,c" (only [a-z:_-], the shape of scope names), or
+ * NULL when text has no such array. obs_data can't hold an array of strings, so this reads the reply itself. */
+static char *string_array_csv(const char *text, const char *object_key, const char *key)
+{
+	if (!text)
+		return NULL;
+	cj *root = cj_parse(text, strlen(text), NULL, 0);
+	if (!root)
+		return NULL;
+	const cj *holder = object_key ? cj_get(root, object_key) : root;
+	const cj *array = holder ? cj_get(holder, key) : NULL;
+	char *out = NULL;
+	if (cj_is_array(array)) {
+		struct dstr csv = {0};
+		dstr_copy(&csv, "");
+		for (size_t i = 0; i < cj_size(array); i++) {
+			const char *v = cj_str(cj_at(array, i));
+			bool ok = v && *v && strlen(v) < 64;
+			for (const char *c = v; ok && *c; c++)
+				ok = (*c >= 'a' && *c <= 'z') || *c == ':' || *c == '_' || *c == '-';
+			if (!ok)
+				continue;
+			if (csv.len)
+				dstr_cat(&csv, ",");
+			dstr_cat(&csv, v);
+		}
+		out = bstrdup(csv.array ? csv.array : "");
+		dstr_free(&csv);
+	}
+	cj_free(root);
+	return out;
+}
+
+static bool csv_has(const char *csv, const char *item)
+{
+	if (!csv || !item || !*item)
+		return false;
+	const size_t len = strlen(item);
+	for (const char *c = csv; *c;) {
+		const char *end = strchr(c, ',');
+		const size_t n = end ? (size_t)(end - c) : strlen(c);
+		if (n == len && strncmp(c, item, len) == 0)
+			return true;
+		if (!end)
+			break;
+		c = end + 1;
+	}
+	return false;
+}
+
+/* call with the mutex held */
+static void set_scopes(const char *scopes)
+{
+	if (same(ms.scopes, scopes))
+		return;
+	set_string(&ms.scopes, scopes);
+	os_atomic_inc_long(&ms.access_generation);
+	ms.seq++;
+}
+
+/* GET /api/v1/: who this token is, and its scopes (any valid token) */
+static void fetch_whoami(const char *base, const char *token)
+{
+	struct dstr url = {0};
+	dstr_printf(&url, "%s/", base);
+	struct http_call c = {.method = "GET", .url = url.array, .bearer = token, .interrupt = interrupt_cb};
+	char *text = NULL;
+	const enum http_status status = http_call_text(&c, &text);
+	dstr_free(&url);
+	if (status != HTTP_OK) {
+		bfree(text);
+		return;
+	}
+	char *scopes = string_array_csv(text, "token", "scopes");
+	bfree(text);
+	pthread_mutex_lock(&ms.mutex);
+	if (same(ms.token, token))
+		set_scopes(scopes); /* NULL: this CTD Relay doesn't say (before API v1.2): unknown */
+	pthread_mutex_unlock(&ms.mutex);
+	bfree(scopes);
+}
+
+/* call with the mutex held */
+static void set_upgrade(enum ms_upgrade state, const char *message)
+{
+	ms.upgrade_state = state;
+	set_string(&ms.upgrade_message, message);
+	if (state != MS_UPGRADE_PENDING) {
+		set_string(&ms.upgrade_id, NULL);
+		set_string(&ms.upgrade_approve_url, NULL);
+		set_string(&ms.upgrade_adding, NULL);
+	}
+	ms.upgrade_done_ns = state == MS_UPGRADE_APPROVED || state == MS_UPGRADE_DENIED ||
+					     state == MS_UPGRADE_EXPIRED || state == MS_UPGRADE_FAILED
+				     ? os_gettime_ns()
+				     : 0;
+	ms.seq++;
+}
+
+/* call with the mutex held: the same token now has more scopes */
+static void upgrade_approved(const char *scopes)
+{
+	set_upgrade(MS_UPGRADE_APPROVED, NULL);
+	if (scopes)
+		set_scopes(scopes);
+	os_atomic_inc_long(&ms.access_generation);
+	/* what failed for want of a scope may work now; the event stream reconnects (resuming with Last-Event-ID) to
+	 * receive the event types the new scopes add */
+	ms.chat_need_scope = ms.status_need_scope = false;
+	ms.events_need_scope = false;
+	if (ms.events_state == MS_EVENTS_NEED_SCOPE)
+		ms.events_state = MS_EVENTS_IDLE;
+	if (ms.overlay_summary_state == MS_SUMMARY_NEED_SCOPE)
+		ms.overlay_summary_state = MS_SUMMARY_UNKNOWN;
+	ms.whoami_dirty = true;
+	ms.refresh_requested = true;
+	os_atomic_set_bool(&ms.events_restart, true);
+	blog(LOG_INFO, "[CTD] relay: more permissions approved for this connection");
+}
+
+static void start_upgrade(const char *base, const char *token, const char *want, const char *reason)
+{
+	char machine[64];
+	machine_name(machine, sizeof(machine));
+
+	/* the body by hand: obs_data can't hold an array of strings. want is checked to be scope-shaped below. */
+	struct dstr json = {0};
+	dstr_copy(&json, "{\"scopes\":[");
+	bool first = true;
+	for (const char *c = want; c && *c;) {
+		const char *end = strchr(c, ',');
+		const size_t n = end ? (size_t)(end - c) : strlen(c);
+		bool ok = n > 0 && n < 64;
+		for (size_t i = 0; ok && i < n; i++)
+			ok = (c[i] >= 'a' && c[i] <= 'z') || c[i] == ':' || c[i] == '_' || c[i] == '-';
+		if (ok) {
+			dstr_catf(&json, "%s\"%.*s\"", first ? "" : ",", (int)n, c);
+			first = false;
+		}
+		if (!end)
+			break;
+		c = end + 1;
+	}
+	dstr_cat(&json, "]");
+	/* appName and reason are strings: obs_data escapes them */
+	obs_data_t *extra = obs_data_create();
+	struct dstr name = {0};
+	dstr_printf(&name, "CTD OBS plugin (%s)", *machine ? machine : "this PC");
+	obs_data_set_string(extra, "appName", name.array);
+	if (reason && *reason)
+		obs_data_set_string(extra, "reason", reason);
+	const char *extra_json = obs_data_get_json(extra); /* {"appName":…,"reason":…} */
+	if (extra_json && extra_json[0] == '{' && extra_json[1] && extra_json[1] != '}')
+		dstr_catf(&json, ",%s", extra_json + 1);
+	else
+		dstr_cat(&json, "}");
+	dstr_free(&name);
+
+	struct dstr url = {0};
+	dstr_printf(&url, "%s/pairing/upgrade", base);
+	struct http_call c = {.method = "POST",
+			      .url = url.array,
+			      .bearer = token,
+			      .body = json.array,
+			      .interrupt = interrupt_cb};
+	char *text = NULL;
+	const enum http_status status = first ? HTTP_BAD_REQUEST : http_call_text(&c, &text);
+	obs_data_release(extra);
+	dstr_free(&url);
+	dstr_free(&json);
+
+	obs_data_t *reply = text ? obs_data_create_from_json(text) : NULL;
+	char *scopes = text ? string_array_csv(text, NULL, "scopes") : NULL;
+	char *adding = text ? string_array_csv(text, NULL, "adding") : NULL;
+	pthread_mutex_lock(&ms.mutex);
+	if (!same(ms.token, token)) {
+		/* disconnected or paired again meanwhile */
+	} else if (status == HTTP_OK && reply && strcmp(obs_data_get_string(reply, "status"), "approved") == 0) {
+		upgrade_approved(scopes); /* it already had them */
+	} else if (status == HTTP_OK && reply && *obs_data_get_string(reply, "upgradeId")) {
+		set_string(&ms.upgrade_id, obs_data_get_string(reply, "upgradeId"));
+		set_string(&ms.upgrade_approve_url, obs_data_get_string(reply, "approveUrl"));
+		set_string(&ms.upgrade_adding, adding ? adding : want);
+		const int interval = (int)obs_data_get_int(reply, "interval");
+		ms.upgrade_interval_s = interval > 0 && interval < 60 ? interval : 3;
+		const long long expires = obs_data_get_int(reply, "expiresIn");
+		ms.upgrade_expires_ns = os_gettime_ns() + (uint64_t)(expires > 0 ? expires : 600) * NS_PER_S;
+		set_upgrade(MS_UPGRADE_PENDING, NULL);
+		blog(LOG_INFO, "[CTD] relay: asked CTD Relay for more permissions (%s); waiting for approval",
+		     ms.upgrade_adding);
+	} else {
+		/* 404: a CTD Relay before API v1.18, which can only pair again */
+		struct dstr message = {0};
+		if (status == HTTP_NOT_FOUND)
+			dstr_copy(&message, obs_module_text("Relay.Upgrade.Unsupported"));
+		else
+			dstr_printf(&message, obs_module_text("Relay.Upgrade.Failed"), http_status_text(status));
+		set_upgrade(MS_UPGRADE_FAILED, message.array);
+		dstr_free(&message);
+	}
+	pthread_mutex_unlock(&ms.mutex);
+	obs_data_release(reply);
+	bfree(scopes);
+	bfree(adding);
+	bfree(text);
+}
+
+static void poll_upgrade(const char *base, const char *token, const char *upgrade_id)
+{
+	struct dstr url = {0};
+	dstr_printf(&url, "%s/pairing/upgrade/%s", base, upgrade_id);
+	struct http_call c = {.method = "GET", .url = url.array, .bearer = token, .interrupt = interrupt_cb};
+	char *text = NULL;
+	const enum http_status status = http_call_text(&c, &text);
+	dstr_free(&url);
+
+	obs_data_t *reply = text ? obs_data_create_from_json(text) : NULL;
+	char *scopes = text ? string_array_csv(text, NULL, "scopes") : NULL;
+	pthread_mutex_lock(&ms.mutex);
+	if (!same(ms.upgrade_id, upgrade_id) || !same(ms.token, token)) {
+		/* replaced or cancelled meanwhile */
+	} else if (status == HTTP_OK && reply && strcmp(obs_data_get_string(reply, "status"), "approved") == 0) {
+		upgrade_approved(scopes);
+	} else if (status == HTTP_OK) {
+		/* 202 pending (FFmpeg reports every 2xx as OK) */
+		if (os_gettime_ns() > ms.upgrade_expires_ns + 30 * NS_PER_S)
+			set_upgrade(MS_UPGRADE_EXPIRED, NULL);
+	} else if (status == HTTP_FORBIDDEN) {
+		set_upgrade(MS_UPGRADE_DENIED, NULL);
+		blog(LOG_INFO, "[CTD] relay: CTD Relay denied the request for more permissions");
+	} else if (status == HTTP_OTHER_4XX || status == HTTP_NOT_FOUND) {
+		set_upgrade(MS_UPGRADE_EXPIRED, NULL); /* 410 expired, replaced or restarted; 404 forgotten */
+	} else if (os_gettime_ns() > ms.upgrade_expires_ns + 30 * NS_PER_S) {
+		set_upgrade(MS_UPGRADE_EXPIRED, NULL);
+	}
+	pthread_mutex_unlock(&ms.mutex);
+	obs_data_release(reply);
+	bfree(scopes);
+	bfree(text);
+}
+
+/* ------------------------------------------------- extra feeds (§18) --- */
+
+/* call with the mutex held: ms.guest_feeds[profile] = list (NULL removes it). Copy on write: snapshots share the old
+ * object, which never changes once handed out. */
+static void set_guest_list(const char *profile, obs_data_t *list)
+{
+	obs_data_t *copy = clone_data(ms.guest_feeds);
+	if (list) {
+		obs_data_t *mine = clone_data(list);
+		obs_data_set_obj(copy, profile, mine);
+		obs_data_release(mine);
+	} else {
+		obs_data_erase(copy, profile);
+	}
+	release_data(&ms.guest_feeds);
+	ms.guest_feeds = copy;
+	ms.seq++;
+}
+
+/* GET /profiles/{id}/guest-feeds into ms.guest_feeds[id]. A 404 (a CTD Relay before 0.2.90, or no such profile) and a
+ * 403 (not allowed) leave the profile out. */
+static void fetch_guest_feeds(const char *base, const char *token, const char *profile)
+{
+	struct dstr path = {0};
+	dstr_printf(&path, "/profiles/%s/guest-feeds", profile);
+	obs_data_t *reply = NULL;
+	const enum http_status status = get_json(base, path.array, token, &reply);
+	dstr_free(&path);
+	pthread_mutex_lock(&ms.mutex);
+	if (!same(ms.token, token)) {
+		/* stale */
+	} else if (status == HTTP_OK && reply) {
+		set_guest_list(profile, reply);
+	} else if (status == HTTP_NOT_FOUND || status == HTTP_FORBIDDEN) {
+		if (ms.guest_feeds && obs_data_has_user_value(ms.guest_feeds, profile))
+			set_guest_list(profile, NULL);
+	}
+	pthread_mutex_unlock(&ms.mutex);
+	obs_data_release(reply);
+}
+
+static void fetch_all_guest_feeds(const char *base, const char *token)
+{
+	/* the profile ids first, so no call is made with the mutex held */
+	pthread_mutex_lock(&ms.mutex);
+	const size_t count = ms.profiles ? obs_data_array_count(ms.profiles) : 0;
+	char **ids = count ? bzalloc(count * sizeof(char *)) : NULL;
+	for (size_t i = 0; i < count; i++) {
+		obs_data_t *item = obs_data_array_item(ms.profiles, i);
+		const char *id = obs_data_get_string(item, "id");
+		if (safe_id(id))
+			ids[i] = bstrdup(id);
+		obs_data_release(item);
+	}
+	pthread_mutex_unlock(&ms.mutex);
+	for (size_t i = 0; i < count && !os_atomic_load_bool(&ms.stopping); i++) {
+		if (ids[i])
+			fetch_guest_feeds(base, token, ids[i]);
+		bfree(ids[i]);
+	}
+	bfree(ids);
+}
+
+/* call with the mutex held: guest.feed.status replaces one entry of profile's list, by slot */
+static void update_guest_feed(const char *profile, obs_data_t *feed)
+{
+	const char *slot = obs_data_get_string(feed, "slot");
+	if (!*slot || !safe_id(profile) || !ms.guest_feeds)
+		return;
+	obs_data_t *current = obs_data_get_obj(ms.guest_feeds, profile);
+	if (!current) {
+		ms.guest_feeds_dirty = true; /* a profile we haven't listed yet */
+		return;
+	}
+	obs_data_t *list = clone_data(current);
+	obs_data_release(current);
+	obs_data_array_t *items = obs_data_get_array(list, "guestFeeds");
+	bool found = false;
+	for (size_t i = 0; items && i < obs_data_array_count(items) && !found; i++) {
+		obs_data_t *item = obs_data_array_item(items, i);
+		if (strcmp(obs_data_get_string(item, "slot"), slot) == 0) {
+			obs_data_t *fresh = clone_data(feed);
+			obs_data_array_erase(items, i);
+			obs_data_array_insert(items, i, fresh);
+			obs_data_release(fresh);
+			found = true;
+		}
+		obs_data_release(item);
+	}
+	obs_data_array_release(items);
+	if (found)
+		set_guest_list(profile, list);
+	else
+		ms.guest_feeds_dirty = true; /* a slot we don't know: refetch the list */
+	obs_data_release(list);
 }
 
 static double mono_ms(void)
@@ -1499,6 +1898,19 @@ static void handle_event(const char *type, obs_data_t *envelope)
 		handle_app_message(data);
 	} else if (strcmp(type, "system.reset") == 0) {
 		ms.resync_needed = true;
+		ms.guest_feeds_dirty = true;
+	} else if (strcmp(type, "guest.feed.status") == 0) {
+		obs_data_t *src = obs_data_get_obj(envelope, "src");
+		update_guest_feed(src ? obs_data_get_string(src, "profile") : NULL, data);
+		obs_data_release(src);
+	} else if (strcmp(type, "guest.feeds.changed") == 0) {
+		obs_data_t *src = obs_data_get_obj(envelope, "src");
+		const char *profile = src ? obs_data_get_string(src, "profile") : "";
+		if (!*profile)
+			profile = obs_data_get_string(data, "profileId");
+		if (safe_id(profile))
+			set_guest_list(profile, data);
+		obs_data_release(src);
 	}
 
 	pthread_mutex_unlock(&ms.mutex);
@@ -1665,6 +2077,7 @@ static void *ms_thread(void *unused)
 	uint64_t next_clock = 0, next_clock_burst = 0, next_events = 0, last_events = 0;
 	uint64_t next_obsws_check = 0, next_obsws_send = 0; /* v1.6: every 30 s for changes, every 5 min anyway */
 	uint64_t next_release = 0;
+	uint64_t next_guest_feeds = 0, next_whoami = 0, next_upgrade_poll = 0;
 	bool registered = false; /* this connection's latest registration (heartbeat) went through */
 	bool events_backing_off = false;
 	int clock_burst_left = 0;
@@ -1697,6 +2110,18 @@ static void *ms_thread(void *unused)
 		const bool clock_reset = ms.clock_reset;
 		const bool events_urgent = ms.events_urgent;
 		ms.events_urgent = false;
+		const bool guest_feeds_dirty = ms.guest_feeds_dirty;
+		const bool whoami_dirty = ms.whoami_dirty;
+		const bool upgrade_requested = ms.upgrade_requested;
+		char *upgrade_want = upgrade_requested ? bstrdup(ms.upgrade_want) : NULL;
+		char *upgrade_reason = upgrade_requested && ms.upgrade_reason ? bstrdup(ms.upgrade_reason) : NULL;
+		char *upgrade_id = ms.upgrade_state == MS_UPGRADE_PENDING && ms.upgrade_id ? bstrdup(ms.upgrade_id)
+											   : NULL;
+		const int upgrade_interval = ms.upgrade_interval_s;
+		ms.guest_feeds_dirty = ms.whoami_dirty = ms.upgrade_requested = false;
+		/* an answered upgrade shows for a while, then the snapshot goes back to idle */
+		if (ms.upgrade_done_ns && os_gettime_ns() > ms.upgrade_done_ns + UPGRADE_KEEP_NS)
+			set_upgrade(MS_UPGRADE_IDLE, NULL);
 		ms.clock_dirty = ms.clock_reset = false;
 		ms.refresh_requested = ms.reset_requested = ms.resync_needed = false;
 		ms.profiles_dirty = ms.overlays_dirty = ms.ingest_requested = ms.overlay_send = false;
@@ -1723,9 +2148,28 @@ static void *ms_thread(void *unused)
 		}
 
 		if (base && token) {
-			if (profiles_dirty || now >= next_profiles) {
+			if (refresh || whoami_dirty || now >= next_whoami) {
+				fetch_whoami(base, token);
+				next_whoami = now + WHOAMI_EVERY_NS;
+			}
+			/* API v1.18: more scopes for the same token (§9.3.1) */
+			if (upgrade_requested && upgrade_want) {
+				start_upgrade(base, token, upgrade_want, upgrade_reason);
+				next_upgrade_poll = now + 2 * NS_PER_S;
+			} else if (upgrade_id && now >= next_upgrade_poll) {
+				poll_upgrade(base, token, upgrade_id);
+				next_upgrade_poll =
+					now + (uint64_t)(upgrade_interval > 0 ? upgrade_interval : 3) * NS_PER_S;
+			}
+			const bool profiles_due = profiles_dirty || now >= next_profiles;
+			if (profiles_due) {
 				fetch_profiles(base, token, server);
 				next_profiles = now + PROFILES_EVERY_NS;
+			}
+			/* §18: every profile's extra feeds, for the CTD Relay Feed source and the Feeds dock */
+			if (refresh || profiles_due || guest_feeds_dirty || now >= next_guest_feeds) {
+				fetch_all_guest_feeds(base, token);
+				next_guest_feeds = now + GUEST_FEEDS_EVERY_NS;
 			}
 			if (profile) {
 				if (refresh || resync || now >= next_status) {
@@ -1828,9 +2272,12 @@ static void *ms_thread(void *unused)
 				ms.events_urgent = true;
 				pthread_mutex_unlock(&ms.mutex);
 			}
-		} else if (overlay_send) {
+		} else {
 			pthread_mutex_lock(&ms.mutex);
-			set_overlay_request(MS_OVERLAY_FAILED, obs_module_text("Relay.Request.ConnectFirst"));
+			if (overlay_send)
+				set_overlay_request(MS_OVERLAY_FAILED, obs_module_text("Relay.Request.ConnectFirst"));
+			if (upgrade_requested)
+				set_upgrade(MS_UPGRADE_FAILED, obs_module_text("Relay.Request.ConnectFirst"));
 			pthread_mutex_unlock(&ms.mutex);
 		}
 
@@ -1846,6 +2293,9 @@ static void *ms_thread(void *unused)
 		bfree(poll_secret);
 		bfree(overlay_template);
 		bfree(overlay_canvas);
+		bfree(upgrade_want);
+		bfree(upgrade_reason);
+		bfree(upgrade_id);
 	}
 	bfree(library_key);
 	return NULL;
@@ -1905,6 +2355,8 @@ void ms_shutdown(void)
 	set_string(&ms.overlay_canvas, NULL);
 	set_string(&ms.overlay_message_id, NULL);
 	set_string(&ms.overlay_message, NULL);
+	clear_access_state();
+	release_data(&ms.guest_feeds);
 	set_string(&ms.server, NULL);
 	set_string(&ms.token, NULL);
 	set_string(&ms.profile_id, NULL);
@@ -1959,8 +2411,43 @@ void ms_snapshot_get(struct ms_snapshot *out)
 	out->events_sent = ms.events_sent;
 	out->share_obs_websocket = ms.share_obsws;
 	out->obs_websocket_message = bstrdup(ms.obsws_message ? ms.obsws_message : "");
+	out->scopes = copy_or_empty(ms.scopes);
+	out->upgrade_state = ms.upgrade_state;
+	out->upgrade_approve_url = copy_or_empty(ms.upgrade_approve_url);
+	out->upgrade_adding = copy_or_empty(ms.upgrade_adding);
+	out->upgrade_message = copy_or_empty(ms.upgrade_message);
+	out->guest_feeds = ms.guest_feeds;
+	obs_data_addref(out->guest_feeds);
 	out->seq = ms.seq;
 	pthread_mutex_unlock(&ms.mutex);
+}
+
+bool ms_snapshot_has_scope(const struct ms_snapshot *snapshot, const char *scope)
+{
+	return !snapshot->scopes || !*snapshot->scopes || csv_has(snapshot->scopes, scope);
+}
+
+long ms_access_generation(void)
+{
+	return os_atomic_load_long(&ms.access_generation);
+}
+
+void ms_request_scopes(const char *scopes, const char *reason)
+{
+	if (!os_atomic_load_bool(&ms.alive) || !scopes || !*scopes)
+		return;
+	pthread_mutex_lock(&ms.mutex);
+	set_string(&ms.upgrade_want, scopes);
+	set_string(&ms.upgrade_reason, reason && *reason ? reason : NULL);
+	ms.upgrade_requested = true;
+	set_upgrade(MS_UPGRADE_ASKING, NULL);
+	pthread_mutex_unlock(&ms.mutex);
+	os_event_signal(ms.wake);
+}
+
+bool ms_api_access(char **api_base_out, char **token_out, char **profile_out)
+{
+	return ms_show_access(api_base_out, token_out, profile_out);
 }
 
 bool ms_show_access(char **api_base_out, char **token_out, char **profile_out)
@@ -1994,6 +2481,11 @@ void ms_snapshot_free(struct ms_snapshot *snapshot)
 	bfree(snapshot->profile_id);
 	bfree(snapshot->overlay_message);
 	bfree(snapshot->obs_websocket_message);
+	bfree(snapshot->scopes);
+	bfree(snapshot->upgrade_approve_url);
+	bfree(snapshot->upgrade_adding);
+	bfree(snapshot->upgrade_message);
+	obs_data_release(snapshot->guest_feeds);
 	obs_data_array_release(snapshot->profiles);
 	obs_data_release(snapshot->status);
 	obs_data_array_release(snapshot->overlays);
@@ -2031,6 +2523,7 @@ void ms_set_server(const char *server)
 	clear_pairing();
 	release_array(&ms.profiles);
 	clear_profile_state();
+	clear_access_state();
 	save_settings();
 	set_link(MS_DISCONNECTED, obs_module_text("Relay.Status.NotConnected"));
 	ms.reset_requested = true;
@@ -2068,6 +2561,7 @@ void ms_disconnect(void)
 	clear_pairing();
 	release_array(&ms.profiles);
 	clear_profile_state();
+	clear_access_state();
 	save_settings();
 	set_link(MS_DISCONNECTED, obs_module_text("Relay.Status.NotConnected"));
 	pthread_mutex_unlock(&ms.mutex);
