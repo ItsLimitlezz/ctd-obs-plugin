@@ -2023,6 +2023,10 @@ static void *ms_events_thread(void *unused)
 				/* without a cursor the stream starts from now: chat and status come from the REST calls */
 				if (!cursor)
 					ms.resync_needed = true;
+				/* what may have changed while the stream was down, in case Relay no longer holds the events
+				 * to replay: the asset library (LUTs; the mirror deletes what is gone) and the extra feeds */
+				ms.library_dirty = true;
+				ms.guest_feeds_dirty = true;
 				ms.seq++;
 				pthread_mutex_unlock(&ms.mutex);
 				os_event_signal(ms.wake);
