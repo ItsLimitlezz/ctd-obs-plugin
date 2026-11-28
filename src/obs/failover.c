@@ -173,6 +173,17 @@ static obs_data_t *config_to_data(const struct fo_config *c)
 	return data;
 }
 
+/* Nothing the operator ever set: a missing block loads as exactly this (config_from_data starts from the defaults). */
+static bool config_is_default(const struct fo_config *c)
+{
+	struct fo_config d;
+	fo_config_defaults(&d);
+	return c->enabled == d.enabled && c->delay_ms == d.delay_ms && c->frozen_ms == d.frozen_ms &&
+	       c->tolerance == d.tolerance && c->return_when_back == d.return_when_back &&
+	       c->return_after_ms == d.return_after_ms && c->watch_all == d.watch_all && c->scene_count == 0 &&
+	       c->rule_count == 0;
+}
+
 /* The scene collection is being saved (write ours into it) or was just loaded (read ours, or the defaults). */
 static void save_cb(obs_data_t *save_data, bool saving, void *unused)
 {
@@ -180,6 +191,8 @@ static void save_cb(obs_data_t *save_data, bool saving, void *unused)
 	static struct fo_config scratch; /* UI thread only; too big for a stack */
 	if (saving) {
 		failover_get_config(&scratch);
+		if (config_is_default(&scratch))
+			return; /* untouched: no block in the collection, and the defaults on load */
 		obs_data_t *data = config_to_data(&scratch);
 		obs_data_set_obj(save_data, SAVE_KEY, data);
 		obs_data_release(data);
