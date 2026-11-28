@@ -349,6 +349,13 @@ static bool walk_item(obs_scene_t *scene, obs_sceneitem_t *item, void *param)
 	return true;
 }
 
+static bool count_live_source(void *param, obs_source_t *source)
+{
+	if (is_live_source(source))
+		++*(size_t *)param;
+	return true;
+}
+
 static bool collect_scene(void *param, obs_source_t *source)
 {
 	struct collected *all = param;
@@ -495,15 +502,25 @@ static void check(void)
 	da_init(all.scenes);
 	all.config = &fo.tick_config;
 	/* off: no feed is read (and the timers start over, so turning it on never acts before a full wait) */
+	size_t live_sources = 0;
 	if (fo.tick_config.enabled) {
 		obs_enum_sources(collect_source, &all);
+		live_sources = all.sources.num;
 		for (size_t i = 0; i < all.sources.num; i++) {
 			sample_source(&all, all.sources.array[i]);
 			obs_source_release(all.sources.array[i]);
 		}
 		da_free(all.sources);
+	} else {
+		obs_enum_sources(count_live_source, &live_sources); /* a count only: no refs, no scene walk */
 	}
-	obs_enum_scenes(collect_scene, &all);
+	/*
+	 * The scene walk only finds CTD Live Sources (for the rules, and for which are on program), so with none it is
+	 * skipped. A failover still in flight (or an operator override) keeps it: the decision then looks scenes up by name.
+	 */
+	const bool idle = !fo.state.active && !*fo.state.overridden;
+	if (live_sources || (fo.tick_config.enabled && !idle))
+		obs_enum_scenes(collect_scene, &all);
 	char program[FO_NAME_MAX];
 	program_scene(program, sizeof(program));
 
