@@ -321,8 +321,22 @@ struct VerticalOutput {
 	bool active = false;
 	QString name;
 	QString server;
+	bool ownEncoder = false; /* the canvas's own encoder settings are on (newer canvases only) */
+	QString videoEncoder;    /* the encoder id its stream uses at the next start; empty on older canvases */
 	/* the output "Send stream" set, switched on */
 	bool toRelay() const { return configured && enabled && name == kCtdVerticalOutputName; }
+	/* the codec of the canvas's own encoder when it isn't H.264; empty when it follows the profile, is H.264, or
+	 * isn't known */
+	std::string ownNonH264Codec() const
+	{
+		if (!ownEncoder || videoEncoder.isEmpty())
+			return std::string();
+		const char *codec = obs_get_encoder_codec(videoEncoder.toUtf8().constData());
+		return codec && *codec && strcmp(codec, "h264") != 0 ? std::string(codec) : std::string();
+	}
+	/* only a canvas that sends video_encoder also has ctd_vertical_use_profile_encoder, and a proc can't be looked
+	 * up here without calling it */
+	bool canFollowProfile() const { return !videoEncoder.isEmpty(); }
 };
 
 VerticalOutput ctdVerticalOutput()
@@ -335,9 +349,25 @@ VerticalOutput ctdVerticalOutput()
 		out.active = calldata_bool(&cd, "active");
 		out.name = QString::fromUtf8(calldata_string(&cd, "name"));
 		out.server = QString::fromUtf8(calldata_string(&cd, "server"));
+		out.ownEncoder = calldata_bool(&cd, "own_encoder");
+		out.videoEncoder = QString::fromUtf8(calldata_string(&cd, "video_encoder"));
 	}
 	calldata_free(&cd);
 	return out;
+}
+
+/* Has the vertical canvas follow the profile's stream encoder (it keeps its own settings for later). The canvas
+ * refuses while its stream is live. False when this canvas doesn't have the proc. */
+bool ctdVerticalUseProfileEncoder(bool &success, QString &error)
+{
+	calldata_t cd = {};
+	const bool found = proc_handler_call(obs_get_proc_handler(), "ctd_vertical_use_profile_encoder", &cd);
+	if (found) {
+		success = calldata_bool(&cd, "success");
+		error = QString::fromUtf8(calldata_string(&cd, "error"));
+	}
+	calldata_free(&cd);
+	return found;
 }
 
 /* The codecs on the vertical canvas's stream while it runs; empty when it doesn't. The canvas hands out its outputs
@@ -1062,9 +1092,13 @@ private:
 		const unsigned mainIssues = streamIssues(main);
 		const unsigned verticalIssues = streamIssues(verticalCodecs);
 		const bool live = streamingBlocked();
-		/* "Fix it" changes the profile's settings and has OBS rebuild its encoders: no use for a canvas with
-		 * settings of its own */
-		const bool fixable = mainIssues != 0 || ((mainToRelay || vertical.toRelay()) && configuredIssues != 0);
+		/* a canvas with its own non-H.264 encoder, known before it goes live (newer canvases) */
+		const std::string ownCodec = vertical.toRelay() ? vertical.ownNonH264Codec() : std::string();
+		/* "Fix it" changes the profile's settings and has OBS rebuild its encoders, and has a canvas with
+		 * settings of its own follow the profile where it can */
+		const bool fixable = mainIssues != 0 ||
+				     ((mainToRelay || vertical.toRelay()) && configuredIssues != 0) ||
+				     (!ownCodec.empty() && vertical.canFollowProfile());
 
 		QStringList lines;
 		if (mainIssues & RELAY_ISSUE_VIDEO)
@@ -1078,13 +1112,21 @@ private:
 									     ? main.audio
 									     : verticalCodecs.audio)
 						      .toUpper());
+		bool liveShown = false;
 		if (!lines.isEmpty()) {
 			lines << uiText("Relay.Preflight.Why");
-			if (live && fixable)
+			if (live && fixable) {
 				lines << uiText("Relay.Preflight.Live");
+				liveShown = true;
+			}
 		}
-		if (!verticalOwnVideo_.empty() && !(configuredIssues & RELAY_ISSUE_VIDEO))
+		if (!ownCodec.empty()) {
+			lines << uiText("Relay.Preflight.VerticalOwn").arg(codecLabel(ownCodec));
+			if (live && fixable && !liveShown)
+				lines << uiText("Relay.Preflight.Live");
+		} else if (!verticalOwnVideo_.empty() && !(configuredIssues & RELAY_ISSUE_VIDEO)) {
 			lines << uiText("Relay.Preflight.VerticalOwn").arg(codecLabel(verticalOwnVideo_));
+		}
 
 		const QString text = lines.join("\n");
 		if (text != preflight_->text())
@@ -1094,9 +1136,10 @@ private:
 		fixStream_->setEnabled(!live);
 
 		/* the log: once per change, and at every stream start */
-		const bool bad = (mainIssues | verticalIssues) != 0;
+		const bool bad = (mainIssues | verticalIssues) != 0 || !ownCodec.empty();
 		const std::string state = main.video + "/" + main.audio + " " + verticalCodecs.video + "/" +
-					  verticalCodecs.audio + (live ? " live" : "");
+					  verticalCodecs.audio + (ownCodec.empty() ? "" : " own " + ownCodec) +
+					  (live ? " live" : "");
 		if (state == preflightState_ && !atStart)
 			return;
 		const bool was = preflightBad_;
@@ -1129,7 +1172,27 @@ private:
 			action_->setText(uiText("Relay.Preflight.Live"));
 			return;
 		}
-		const QString note = relayFixNote(makeStreamRelayCompatible());
+		QString note = relayFixNote(makeStreamRelayCompatible());
+		/* a canvas with its own non-H.264 encoder follows the profile's, which is H.264 now */
+		const VerticalOutput vertical = ctdVerticalOutput();
+		bool success = false;
+		QString error;
+		if (vertical.toRelay() && !vertical.ownNonH264Codec().empty() &&
+		    !(streamIssues(configuredStreamCodecs()) & RELAY_ISSUE_VIDEO) &&
+		    ctdVerticalUseProfileEncoder(success, error)) {
+			QString part = success ? uiText("Relay.Fix.VerticalFollowsProfile")
+					       : uiText("Relay.Fix.VerticalRefused").arg(error);
+			if (success && !error.isEmpty())
+				part += " " + error;
+			note = note.isEmpty() ? part : note + " " + part;
+			if (success)
+				blog(LOG_INFO,
+				     "[CTD] relay: the vertical canvas now uses the profile's stream encoder%s%s",
+				     error.isEmpty() ? "" : ": ", error.toUtf8().constData());
+			else
+				blog(LOG_WARNING, "[CTD] relay: the vertical canvas kept its own encoder: %s",
+				     error.toUtf8().constData());
+		}
 		action_->setText(note.isEmpty() ? uiText("Relay.Fix.AlreadyOk") : note);
 		checkRelayStream(false);
 		updateRoute();
