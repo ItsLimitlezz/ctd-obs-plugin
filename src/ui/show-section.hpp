@@ -41,6 +41,7 @@ private:
 	void askConflict();
 	void showProgress(const show_sync_state &sync);
 	void showRemotes(const show_sync_state &sync);
+	void showAllow();
 
 	QLabel *status_;
 	QListWidget *list_;
@@ -51,6 +52,8 @@ private:
 	QPushButton *saveUp_;
 	QPushButton *updateNow_;
 	QPushButton *devices_;
+	QLabel *allowNote_;
+	QPushButton *allow_;
 	QProgressBar *progress_;
 	QLabel *remoteTitle_;
 	QListWidget *remote_;

@@ -17,6 +17,7 @@
 #include <util/platform.h>
 
 #include <QAbstractButton>
+#include <QByteArray>
 #include <QDesktopServices>
 #include <QDockWidget>
 #include <QEvent>
@@ -607,7 +608,7 @@ private:
 
 	/* ------------------------------------------------------------- connection and permissions --- */
 
-	enum class Banner { None, Approve, NotConnected, PairAgain };
+	enum class Banner { None, Approve, NotConnected, Allow };
 
 	void showBanner(const ms_snapshot &s)
 	{
@@ -631,23 +632,47 @@ private:
 			button = uiText("Producer.OpenRelay");
 		} else if (s.chat_need_scope || s.status_need_scope) {
 			/* connected, but whoever approved the pairing left a permission out (or the pairing is older than
-			 * it): say which, and offer the pairing again. The connection stays up until the new one is approved. */
-			banner = Banner::PairAgain;
+			 * it): say which, and offer to ask CTD Relay for it. The same token gets it once it is approved. */
+			banner = Banner::Allow;
 			if (s.chat_need_scope && s.status_need_scope) {
 				text = uiText("Producer.Scope.Both");
 				button = uiText("Producer.Scope.Both.Button");
+				allowScopes_ = "chat:read,status:read";
 			} else if (s.chat_need_scope) {
 				text = uiText("Producer.Scope.Chat");
 				button = uiText("Producer.Scope.Chat.Button");
+				allowScopes_ = "chat:read";
 			} else {
 				text = uiText("Producer.Scope.Status");
 				button = uiText("Producer.Scope.Status.Button");
+				allowScopes_ = "status:read";
+			}
+			const QString approve = QString::fromUtf8(s.upgrade_approve_url);
+			const QUrl url(approve);
+			if (s.upgrade_state == MS_UPGRADE_PENDING && url.isValid() &&
+			    (url.scheme() == "http" || url.scheme() == "https")) {
+				/* waiting for someone to approve it in CTD Relay: the same button opens that page */
+				banner = Banner::Approve;
+				approveUrl_ = approve;
+				text = uiText("Producer.Allow.Pending");
+				button = uiText("Relay.OpenApproval");
+			} else if (s.upgrade_state == MS_UPGRADE_DENIED) {
+				text += "\n" + uiText("RelayFeed.Allow.Denied");
+			} else if (s.upgrade_state == MS_UPGRADE_EXPIRED) {
+				text += "\n" + uiText("RelayFeed.Allow.Expired");
+			} else if (s.upgrade_state == MS_UPGRADE_FAILED) {
+				/* a CTD Relay older than 0.2.100 says so here */
+				const QString why = QString::fromUtf8(s.upgrade_message);
+				text += "\n" + (why.isEmpty() ? uiText("RelayFeed.Allow.Failed") : why);
 			}
 		}
 		bannerKind_ = banner;
 		bannerText_->setText(text);
 		bannerButton_->setText(button);
 		bannerButton_->setVisible(!button.isEmpty() && (banner != Banner::Approve || !approveUrl_.isEmpty()));
+		/* asking, or pending without an address yet: one request at a time */
+		bannerButton_->setEnabled(s.upgrade_state != MS_UPGRADE_ASKING &&
+					  !(banner == Banner::Allow && s.upgrade_state == MS_UPGRADE_PENDING));
 		banner_->setVisible(banner != Banner::None);
 		/* the banner above already says why there is no chat */
 		const bool blocked = s.link != MS_CONNECTED || s.chat_need_scope;
@@ -664,10 +689,11 @@ private:
 		case Banner::NotConnected:
 			showDock(kRelayDockId);
 			break;
-		case Banner::PairAgain:
-			/* the same pairing as the CTD Relay dock's Connect: it asks for chat and status among the rest */
-			blog(LOG_INFO, "[CTD] producer: pairing again for the missing permission");
-			ms_start_pairing();
+		case Banner::Allow:
+			/* doesn't wait: the request's state shows from the next snapshot on */
+			blog(LOG_INFO, "[CTD] producer: asking CTD Relay for %s", allowScopes_.constData());
+			ms_request_scopes(allowScopes_.constData(), obs_module_text("Producer.Allow.Reason"));
+			refresh(true);
 			break;
 		case Banner::None:
 			break;
@@ -1167,6 +1193,7 @@ private:
 	QPushButton *bannerButton_;
 	Banner bannerKind_ = Banner::None;
 	QString approveUrl_;
+	QByteArray allowScopes_; /* what the Allow button asks for */
 
 	QWidget *filtersHost_;
 	FlowLayout *filters_;

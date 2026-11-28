@@ -668,7 +668,8 @@ static void note_scope(bool *need_scope, enum http_status status, const char *sc
 		*need_scope = need;
 		ms.seq++;
 		if (need)
-			blog(LOG_WARNING, "[CTD] relay: this connection may not read this (%s); pair again to allow it",
+			blog(LOG_WARNING,
+			     "[CTD] relay: this connection may not read this (%s); ask for it with Allow in the dock (CTD Relay 0.2.100+)",
 			     scope);
 	}
 	pthread_mutex_unlock(&ms.mutex);
@@ -1035,7 +1036,7 @@ static void start_upgrade(const char *base, const char *token, const char *want,
 		blog(LOG_INFO, "[CTD] relay: asked CTD Relay for more permissions (%s); waiting for approval",
 		     ms.upgrade_adding);
 	} else {
-		/* 404: a CTD Relay before API v1.18, which can only pair again */
+		/* 404: a CTD Relay before API v1.18, which cannot add permissions to a token */
 		struct dstr message = {0};
 		if (status == HTTP_NOT_FOUND)
 			dstr_copy(&message, obs_module_text("Relay.Upgrade.Unsupported"));
@@ -1565,12 +1566,12 @@ static uint64_t send_events(const char *base, const char *token, const char *pro
 		if (before != MS_EVENTS_OK)
 			blog(LOG_INFO, "[CTD] relay: sending OBS events");
 	} else if (status == HTTP_FORBIDDEN) {
-		/* the token predates obs:write: stop until the user pairs again */
+		/* the token predates obs:write: stop until the user asks for it (Allow in the dock) */
 		ms.events_need_scope = true;
 		ms.events_state = MS_EVENTS_NEED_SCOPE;
 		release_array(&ms.events);
 		blog(LOG_WARNING, "[CTD] relay: this connection may not send OBS events (obs:write); "
-				  "pair again to send them");
+				  "ask for it with Allow in the dock (CTD Relay 0.2.100+)");
 	} else if (status == HTTP_BAD_REQUEST || status == HTTP_BAD_RESPONSE) {
 		ms.events_state = MS_EVENTS_FAILING; /* this batch can't be fixed by sending it again */
 	} else if (status == HTTP_NOT_FOUND && ms.events_not_found) {
