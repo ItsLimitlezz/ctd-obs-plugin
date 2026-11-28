@@ -909,13 +909,29 @@ public:
 		obs_frontend_add_event_callback(frontendEvent, this);
 		auto *timer = new QTimer(this);
 		QObject::connect(timer, &QTimer::timeout, this, [this] { refresh(); });
-		timer->start(500);
-		auto *clockTimer = new QTimer(this);
-		QObject::connect(clockTimer, &QTimer::timeout, this, [this] { showClock(); });
-		clockTimer->start(40); /* a little faster than the frames, so the frame count doesn't stutter */
+		timer->start(500); /* refresh() does nothing while the dock is hidden, unless an answer is pending */
+		/* the clock only runs while the dock is in view (showEvent / hideEvent) */
+		clockTimer_ = new QTimer(this);
+		QObject::connect(clockTimer_, &QTimer::timeout, this, [this] { showClock(); });
 		/* the readout changes every tick: kept at a fixed size (its own, set in showClock) so a new text doesn't ask
 		 * the whole main window to lay out again 25 times a second */
 		refresh();
+	}
+
+	/* in view: catch up on what changed while hidden, and run the clock (a little faster than the frames, so the
+	 * frame count doesn't stutter) */
+	void showEvent(QShowEvent *event) override
+	{
+		QWidget::showEvent(event);
+		refresh();
+		showClock();
+		clockTimer_->start(40);
+	}
+
+	void hideEvent(QHideEvent *event) override
+	{
+		QWidget::hideEvent(event);
+		clockTimer_->stop();
 	}
 
 	/* ctd_relay_show_pairing (CTD OBS's first-run step): the dock in view, ready for CTD Relay's address */
@@ -1007,6 +1023,14 @@ private:
 
 	void refresh()
 	{
+		/*
+		 * Hidden, there is nothing to draw (showEvent catches up), and the pre-flight check also runs at stream start
+		 * and stop (frontendEvent). Two things still need the snapshot while hidden, because they act on it rather
+		 * than draw it: the route (ingest) request, which sets up OBS's stream, and the overlay CTD Overlay was asked
+		 * for, which is added to its canvas. They run until their answer is in.
+		 */
+		if (!isVisible() && !wantIngest_ && !wantCreated_)
+			return;
 		multitrackWarning_->setVisible(obsMultitrackEnabled());
 		checkRelayStream(false);
 		showProfiles_->refresh();
@@ -1840,6 +1864,7 @@ private:
 	ShowProfilesSection *showProfiles_;
 	QLabel *session_;
 	QLabel *clock_;
+	QTimer *clockTimer_ = nullptr;
 	QListWidget *destinations_;
 	QListWidget *alerts_;
 	QPushButton *route_;
