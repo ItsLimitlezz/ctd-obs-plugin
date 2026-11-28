@@ -31,6 +31,7 @@
 #include <QPointer>
 #include <QPushButton>
 #include <QTableWidget>
+#include <QTextDocumentFragment>
 #include <QTimer>
 #include <QTreeWidget>
 #include <QDesktopServices>
@@ -50,7 +51,9 @@
 #include <vector>
 
 #include "../api/poller.h"
+#include "../multistream.h"
 #include "../obs/issues.h"
+#include "../obs/relay-feed-core.h"
 #include "../obs/sync-groups.h"
 #include "../obs/servers.h"
 #include "icons.hpp"
@@ -71,6 +74,57 @@ enum Column { ColLive, ColName, ColPublisher, ColTracks, ColBitrate, ColLink, Co
 QString qs(const char *value)
 {
 	return QString::fromUtf8(value ? value : "");
+}
+
+/* the "%s" of a printf-style locale string (the RelayFeed.* ones, shared with the C source), filled in order */
+QString fillPercentS(QString text, const QStringList &values)
+{
+	qsizetype from = 0;
+	for (const QString &value : values) {
+		const qsizetype at = text.indexOf("%s", from);
+		if (at < 0)
+			break;
+		text.replace(at, 2, value);
+		from = at + value.size();
+	}
+	return text;
+}
+
+/* F1: the "From CTD Relay" list */
+enum RelayColumn { RelayColFeed, RelayColState, RelayColInObs, RelayColAdd, RelayColCount };
+
+constexpr const char *kRelayFeedSource = "ctd_relay_feed_source";
+constexpr const char *kRelayFeedScope = "feeds:watch";
+
+/* one feed of a CTD Relay profile, as the list shows it */
+struct RelayRow {
+	std::string feed;   /* the source's "feed" setting: "landscape", "vertical" or "guest/<slot>" */
+	QString label;      /* its name, e.g. "Remote cam 1" */
+	QString source;     /* the name a new source gets, before "(CTD Relay)"; also its feed_label */
+	bool known = false; /* online is known */
+	bool online = false;
+	QString problem;
+	bool blocking = false;
+	QString warning; /* the bitrate warning, or empty */
+	QString detail;  /* for the tooltip: codec and size */
+};
+
+/* a CTD Relay Feed source in OBS, for one profile and feed */
+struct RelayInObs {
+	std::string source;
+	std::string state; /* its proc's: "live", "offline", "hidden", … */
+	QString text;      /* what that means, for people */
+};
+
+/* "<profile>\t<feed>" with the feed in its one spelling, or empty if either is unusable */
+std::string relayKey(const char *profile, const char *feed)
+{
+	struct rf_feed parsed;
+	if (!profile || !rf_safe_profile_id(profile) || !rf_parse_feed(feed, &parsed))
+		return std::string();
+	char setting[32];
+	rf_feed_setting(&parsed, setting, sizeof(setting));
+	return std::string(profile) + "\t" + setting;
 }
 
 /* "srtConn" → "SRT" */
@@ -220,6 +274,55 @@ public:
 		table_->setShowGrid(false);
 		table_->setMinimumHeight(110);
 		layout->addWidget(table_, 1);
+
+		/* F1: a CTD Relay profile's feeds, each one click from a CTD Relay Feed source */
+		layout->addWidget(ctd::eyebrow(uiText("Feeds.Relay.Title"), this));
+		relayNote_ = new QLabel(this);
+		relayNote_->setWordWrap(true);
+		relayNote_->setOpenExternalLinks(true);
+		relayNote_->setTextInteractionFlags(Qt::TextBrowserInteraction);
+		layout->addWidget(relayNote_);
+		auto *relayTop = new QHBoxLayout();
+		relayProfile_ = new QComboBox(this);
+		relayProfile_->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
+		relayProfile_->setMinimumContentsLength(10);
+		relayAllow_ = ctd::button(new QPushButton(uiText("RelayFeed.Allow.Button"), this));
+		relayTop->addWidget(relayProfile_, 1);
+		relayTop->addWidget(relayAllow_);
+		layout->addLayout(relayTop);
+		relayFeeds_ = new QTreeWidget(this);
+		relayFeeds_->setColumnCount(RelayColCount);
+		relayFeeds_->setHeaderLabels({uiText("Feeds.Relay.Column.Feed"), uiText("Feeds.Relay.Column.State"),
+					      uiText("Feeds.Column.InObs"), ""});
+		relayFeeds_->setRootIsDecorated(false);
+		relayFeeds_->setIndentation(14);
+		relayFeeds_->setSelectionMode(QAbstractItemView::NoSelection);
+		relayFeeds_->setMinimumHeight(70);
+		relayFeeds_->setMaximumHeight(190);
+		relayFeeds_->header()->setStretchLastSection(false);
+		relayFeeds_->header()->setSectionResizeMode(QHeaderView::ResizeToContents);
+		relayFeeds_->header()->setSectionResizeMode(RelayColState, QHeaderView::Stretch);
+		relayFeeds_->header()->setFont(ctd::font(ctd::Face::Mono, 10, QFont::Bold, true, 1.0));
+		layout->addWidget(relayFeeds_);
+		relayAction_ = new QLabel(this);
+		relayAction_->setWordWrap(true);
+		relayAction_->setProperty("ctdRole", "muted");
+		layout->addWidget(relayAction_);
+		connect(relayAllow_, &QPushButton::clicked, this, [this] {
+			/* doesn't wait: the request's state shows from the next snapshot on */
+			ms_request_scopes(kRelayFeedScope, obs_module_text("RelayFeed.Allow.Reason"));
+			relaySeq_ = kRelayRebuild;
+			refreshRelay();
+		});
+		connect(relayProfile_, QOverload<int>::of(&QComboBox::activated), this, [this](int) {
+			relayPicked_ = relayProfile_->currentData().toString().toStdString();
+			relaySeq_ = kRelayRebuild;
+			relayAction_->clear();
+			refreshRelay();
+		});
+		auto *relayTimer = new QTimer(this);
+		connect(relayTimer, &QTimer::timeout, this, [this] { refreshRelay(); });
+		relayTimer->start(1000);
 
 		/* D2: the issues panel; hover one for its likely cause */
 		layout->addWidget(ctd::eyebrow(uiText("Feeds.Issues"), this));
@@ -1101,6 +1204,487 @@ private:
 		menu.exec(table_->viewport()->mapToGlobal(pos));
 	}
 
+	/* ------------------------------------------------ F1 from CTD Relay -- */
+
+	static constexpr uint64_t kRelayRebuild = UINT64_MAX; /* a seq no snapshot has: rebuild at the next tick */
+
+	/* Once a second while the dock shows. The snapshot is a copy (no network); the list is rebuilt only when it
+	 * changed, the "In CTD OBS" column every time (a source's state changes without the snapshot changing). */
+	void refreshRelay()
+	{
+		if (!isVisible())
+			return;
+		struct ms_snapshot snap;
+		ms_snapshot_get(&snap);
+		if (snap.seq != relaySeq_) {
+			relaySeq_ = snap.seq;
+			showRelay(snap);
+		}
+		ms_snapshot_free(&snap);
+		showRelayInObs();
+	}
+
+	static QString relayProfileName(const struct ms_snapshot &snap, const std::string &id)
+	{
+		for (size_t i = 0; snap.profiles && i < obs_data_array_count(snap.profiles); i++) {
+			obs_data_t *item = obs_data_array_item(snap.profiles, i);
+			const bool match = id == obs_data_get_string(item, "id");
+			const QString name = qs(obs_data_get_string(item, "name"));
+			obs_data_release(item);
+			if (match)
+				return name.isEmpty() ? QString::fromStdString(id) : name;
+		}
+		return QString::fromStdString(id);
+	}
+
+	/* the profiles this connection may watch. Selected: the one chosen here, else the one OBS sends to, else the
+	 * first. */
+	void fillRelayProfiles(const struct ms_snapshot &snap)
+	{
+		const std::string sends = snap.profile_id ? snap.profile_id : "";
+		std::vector<std::pair<QString, QString>> wanted; /* name, id */
+		int select = -1, sendsAt = -1;
+		for (size_t i = 0; snap.profiles && i < obs_data_array_count(snap.profiles); i++) {
+			obs_data_t *item = obs_data_array_item(snap.profiles, i);
+			const std::string id = obs_data_get_string(item, "id");
+			const QString name = qs(obs_data_get_string(item, "name"));
+			obs_data_release(item);
+			/* a token limited to one profile may watch only that one */
+			if (!rf_safe_profile_id(id.c_str()) || (snap.profile_locked && id != sends))
+				continue;
+			wanted.emplace_back(name.isEmpty() ? QString::fromStdString(id) : name,
+					    QString::fromStdString(id));
+			if (id == relayPicked_)
+				select = (int)wanted.size() - 1;
+			if (id == sends)
+				sendsAt = (int)wanted.size() - 1;
+		}
+		if (select < 0)
+			select = sendsAt >= 0 ? sendsAt : (wanted.empty() ? -1 : 0);
+		/* the same list: left alone, so an open drop-down stays open */
+		bool same = (int)wanted.size() == relayProfile_->count();
+		for (int i = 0; same && i < relayProfile_->count(); i++)
+			same = relayProfile_->itemText(i) == wanted[i].first &&
+			       relayProfile_->itemData(i).toString() == wanted[i].second;
+		if (!same) {
+			relayProfile_->clear();
+			for (const auto &[name, id] : wanted)
+				relayProfile_->addItem(name, id);
+		}
+		if (relayProfile_->currentIndex() != select)
+			relayProfile_->setCurrentIndex(select);
+	}
+
+	/* Why asking failed. upgrade_message is "Couldn't ask CTD Relay: <why>", or for a Relay too old to add
+	 * permissions a line that says to pair again, which isn't the way here: that one says to update CTD Relay. */
+	static QString relayUpgradeFailed(const QString &message)
+	{
+		if (message == uiText("Relay.Upgrade.Unsupported"))
+			return uiText("RelayFeed.Allow.Failed") + " " + uiText("RelayFeed.State.Unsupported");
+		return message.isEmpty() ? uiText("RelayFeed.Allow.Failed") : message;
+	}
+
+	/* the line above the list: not connected, or why video may not play and what to do */
+	void showRelayAccess(const struct ms_snapshot &snap)
+	{
+		relayNote_->setTextFormat(Qt::PlainText);
+		relayAllow_->hide();
+		if (snap.link != MS_CONNECTED) {
+			relayNote_->setText(uiText("RelayFeed.State.NotConnected"));
+			relayNote_->show();
+			return;
+		}
+		if (ms_snapshot_has_scope(&snap, kRelayFeedScope)) {
+			relayNote_->clear();
+			relayNote_->hide();
+			return;
+		}
+		relayNote_->show();
+		const QString approve = qs(snap.upgrade_approve_url);
+		if (snap.upgrade_state == MS_UPGRADE_PENDING && !approve.isEmpty()) {
+			const QUrl url(approve);
+			const QString shown = approve.toHtmlEscaped();
+			const QString html = fillPercentS(uiText("RelayFeed.Allow.Pending"), {shown, shown});
+			/* a link only to a web page: the address comes from the server */
+			if (url.isValid() && (url.scheme() == "http" || url.scheme() == "https")) {
+				relayNote_->setTextFormat(Qt::RichText);
+				relayNote_->setText(html);
+			} else {
+				relayNote_->setText(QTextDocumentFragment::fromHtml(html).toPlainText());
+			}
+			return;
+		}
+		QString text = uiText("RelayFeed.State.NeedVideo");
+		if (snap.upgrade_state == MS_UPGRADE_DENIED)
+			text += " " + uiText("RelayFeed.Allow.Denied");
+		else if (snap.upgrade_state == MS_UPGRADE_EXPIRED)
+			text += " " + uiText("RelayFeed.Allow.Expired");
+		else if (snap.upgrade_state == MS_UPGRADE_FAILED)
+			text += " " + relayUpgradeFailed(qs(snap.upgrade_message));
+		relayNote_->setText(text);
+		relayAllow_->show();
+		/* asking, or pending without an address yet: one request at a time */
+		relayAllow_->setEnabled(snap.upgrade_state != MS_UPGRADE_ASKING &&
+					snap.upgrade_state != MS_UPGRADE_PENDING);
+	}
+
+	/* a feed's "problem": { message, blocking } or null */
+	static void readProblem(obs_data_t *item, RelayRow &row)
+	{
+		obs_data_t *problem = obs_data_get_obj(item, "problem");
+		if (problem) {
+			row.problem = qs(obs_data_get_string(problem, "message"));
+			row.blocking = obs_data_get_bool(problem, "blocking");
+		}
+		obs_data_release(problem);
+	}
+
+	/* Landscape or Vertical; their state is known only for the profile this OBS sends to (its GET /status) */
+	static RelayRow mainFeed(const struct ms_snapshot &snap, const std::string &profile, const QString &profileName,
+				 const char *feed, const char *labelKey, const char *sourceKey)
+	{
+		RelayRow row;
+		row.feed = feed;
+		row.label = uiText(labelKey);
+		/* "Main - Landscape", as the source's own properties name it */
+		row.source = fillPercentS(uiText(sourceKey), {profileName});
+		if (!snap.status || profile != (snap.profile_id ? snap.profile_id : ""))
+			return row;
+		obs_data_array_t *feeds = obs_data_get_array(snap.status, "feeds");
+		for (size_t i = 0; feeds && i < obs_data_array_count(feeds); i++) {
+			obs_data_t *item = obs_data_array_item(feeds, i);
+			if (strcmp(obs_data_get_string(item, "feed"), feed) == 0) {
+				row.known = true;
+				row.online = obs_data_get_bool(item, "online");
+				readProblem(item, row);
+			}
+			obs_data_release(item);
+		}
+		obs_data_array_release(feeds);
+		return row;
+	}
+
+	/* one of guest_feeds[profile].guestFeeds; false for a slot that can't be a setting */
+	static bool extraFeed(obs_data_t *item, RelayRow &row)
+	{
+		struct rf_feed feed = {RF_FEED_GUEST, ""};
+		snprintf(feed.slot, sizeof(feed.slot), "%s", obs_data_get_string(item, "slot"));
+		char setting[32];
+		rf_feed_setting(&feed, setting, sizeof(setting));
+		struct rf_feed check;
+		if (!rf_parse_feed(setting, &check))
+			return false;
+		row.feed = setting;
+		row.label = qs(obs_data_get_string(item, "name"));
+		if (row.label.isEmpty())
+			row.label = qs(feed.slot);
+		row.source = row.label;
+		row.known = true;
+		row.online = obs_data_get_bool(item, "online");
+		readProblem(item, row);
+		/* bitrateWarning: true, or (should Relay send one) the warning itself */
+		obs_data_item_t *warning = obs_data_item_byname(item, "bitrateWarning");
+		if (warning) {
+			if (obs_data_item_gettype(warning) == OBS_DATA_BOOLEAN && obs_data_item_get_bool(warning))
+				row.warning = uiText("Feeds.Relay.BitrateWarning");
+			else if (obs_data_item_gettype(warning) == OBS_DATA_STRING)
+				row.warning = qs(obs_data_item_get_string(warning));
+			obs_data_item_release(&warning);
+		}
+		obs_data_t *video = obs_data_get_obj(item, "video");
+		if (video && obs_data_get_int(video, "width") > 0)
+			row.detail = uiText("Feeds.Relay.Video")
+					     .arg(qs(obs_data_get_string(video, "codec")))
+					     .arg(obs_data_get_int(video, "width"))
+					     .arg(obs_data_get_int(video, "height"));
+		obs_data_release(video);
+		return true;
+	}
+
+	void addRelayRow(QTreeWidgetItem *parent, const RelayRow &row, const std::string &profile)
+	{
+		auto *item = parent ? new QTreeWidgetItem(parent) : new QTreeWidgetItem(relayFeeds_);
+		item->setText(RelayColFeed, row.label);
+		item->setData(RelayColFeed, Qt::UserRole,
+			      QString::fromStdString(relayKey(profile.c_str(), row.feed.c_str())));
+		QStringList state;
+		if (row.known)
+			state << (row.online ? "● " + uiText("Feeds.Relay.Online")
+					     : "○ " + uiText("Feeds.Relay.Offline"));
+		if (!row.problem.isEmpty())
+			state << row.problem;
+		if (!row.warning.isEmpty())
+			state << row.warning;
+		item->setText(RelayColState, state.join(" · "));
+		item->setToolTip(RelayColState,
+				 state.join("\n") + (row.detail.isEmpty() ? QString() : "\n" + row.detail));
+		if (!row.problem.isEmpty() && row.blocking)
+			item->setForeground(RelayColState, ctd::tallyRed());
+		else if (!row.problem.isEmpty() || !row.warning.isEmpty())
+			item->setForeground(RelayColState, ctd::magenta());
+		else if (!row.online)
+			item->setForeground(RelayColState, ctd::inkMuted());
+
+		auto *add = ctd::button(new QPushButton(uiText("Feeds.Relay.Add"), relayFeeds_));
+		const std::string feed = row.feed;
+		const QString label = row.source;
+		/* after the click has returned: the list may be rebuilt (deleting this button) while a dialog is up */
+		connect(add, &QPushButton::clicked, this, [this, profile, feed, label] {
+			QMetaObject::invokeMethod(
+				this, [this, profile, feed, label] { addRelayFeed(profile, feed, label); },
+				Qt::QueuedConnection);
+		});
+		relayFeeds_->setItemWidget(item, RelayColAdd, add);
+	}
+
+	/* what a row shows, to rebuild the list only when that changed: seq goes up on any change (chat, bitrates) */
+	static QString relaySignature(const RelayRow &row)
+	{
+		QStringList parts;
+		parts << QString::fromStdString(row.feed) << row.label << row.source << QString::number(row.known)
+		      << QString::number(row.online) << row.problem << QString::number(row.blocking) << row.warning
+		      << row.detail;
+		return parts.join(QChar(0x1f));
+	}
+
+	void showRelay(const struct ms_snapshot &snap)
+	{
+		showRelayAccess(snap);
+		const bool connected = snap.link == MS_CONNECTED;
+		if (connected)
+			fillRelayProfiles(snap);
+		const std::string profile = relayProfile_->currentData().toString().toStdString();
+		relayProfile_->setVisible(connected && relayProfile_->count() > 0);
+		relayFeeds_->setVisible(connected && !profile.empty());
+		if (!connected || profile.empty()) {
+			relayFeeds_->clear();
+			relaySignature_.clear();
+			if (connected)
+				relayAction_->setText(uiText("Feeds.Relay.NoProfiles"));
+			else
+				relayAction_->clear();
+			return;
+		}
+		if (relayAction_->text() == uiText("Feeds.Relay.NoProfiles"))
+			relayAction_->clear();
+
+		const QString profileName = relayProfile_->currentText();
+		const RelayRow landscape = mainFeed(snap, profile, profileName, "landscape", "Feeds.Relay.Landscape",
+						    "RelayFeed.Label.Landscape");
+		const RelayRow vertical = mainFeed(snap, profile, profileName, "vertical", "Feeds.Relay.Vertical",
+						   "RelayFeed.Label.Vertical");
+		std::vector<RelayRow> extras;
+		obs_data_t *list = snap.guest_feeds ? obs_data_get_obj(snap.guest_feeds, profile.c_str()) : nullptr;
+		const bool listKnown = list != nullptr;
+		obs_data_array_t *items = list ? obs_data_get_array(list, "guestFeeds") : nullptr;
+		for (size_t i = 0; items && i < obs_data_array_count(items); i++) {
+			obs_data_t *item = obs_data_array_item(items, i);
+			RelayRow row;
+			if (extraFeed(item, row))
+				extras.push_back(row);
+			obs_data_release(item);
+		}
+		obs_data_array_release(items);
+		obs_data_release(list);
+
+		QStringList signature{QString::fromStdString(profile), QString::number(listKnown),
+				      relaySignature(landscape), relaySignature(vertical)};
+		for (const RelayRow &row : extras)
+			signature << relaySignature(row);
+		const QString joined = signature.join(QChar(0x1e));
+		if (joined == relaySignature_)
+			return;
+		relaySignature_ = joined;
+
+		relayFeeds_->clear();
+		addRelayRow(nullptr, landscape, profile);
+		addRelayRow(nullptr, vertical, profile);
+		/* named as in CTD Relay's own pages */
+		auto *extra = new QTreeWidgetItem(relayFeeds_);
+		extra->setText(RelayColFeed, uiText("Feeds.Relay.Extra"));
+		extra->setFirstColumnSpanned(true);
+		extra->setFlags(Qt::ItemIsEnabled);
+		QFont bold = extra->font(RelayColFeed);
+		bold.setBold(true);
+		extra->setFont(RelayColFeed, bold);
+		for (const RelayRow &row : extras)
+			addRelayRow(extra, row, profile);
+		if (extras.empty()) {
+			auto *none = new QTreeWidgetItem(extra);
+			none->setText(RelayColFeed,
+				      uiText(listKnown ? "Feeds.Relay.Extra.None" : "Feeds.Relay.Extra.Unknown"));
+			none->setFirstColumnSpanned(true);
+			none->setFlags(Qt::ItemIsEnabled);
+			none->setForeground(RelayColFeed, ctd::inkMuted());
+		}
+		extra->setExpanded(true);
+	}
+
+	/* the CTD Relay Feed sources in OBS, by relayKey; the first of each, with what it is doing */
+	static std::map<std::string, RelayInObs> findRelayInObs()
+	{
+		std::vector<obs_source_t *> found;
+		obs_enum_sources(
+			[](void *param, obs_source_t *source) {
+				const char *id = obs_source_get_unversioned_id(source);
+				if (id && strcmp(id, kRelayFeedSource) == 0 && !obs_source_removed(source)) {
+					obs_source_t *ref = obs_source_get_ref(source);
+					if (ref)
+						static_cast<std::vector<obs_source_t *> *>(param)->push_back(ref);
+				}
+				return true;
+			},
+			&found);
+		std::map<std::string, RelayInObs> byFeed;
+		for (obs_source_t *source : found) {
+			obs_data_t *settings = obs_source_get_settings(source);
+			const std::string key = relayKey(obs_data_get_string(settings, "profile"),
+							 obs_data_get_string(settings, "feed"));
+			obs_data_release(settings);
+			if (!key.empty() && !byFeed.count(key)) {
+				RelayInObs in;
+				in.source = obs_source_get_name(source);
+				calldata_t cd = {};
+				if (proc_handler_call(obs_source_get_proc_handler(source), "ctd_relay_feed_state",
+						      &cd)) {
+					const char *state = nullptr, *text = nullptr;
+					calldata_get_string(&cd, "state", &state);
+					calldata_get_string(&cd, "text", &text);
+					in.state = state ? state : "";
+					in.text = qs(text);
+				}
+				calldata_free(&cd);
+				byFeed[key] = in;
+			}
+			obs_source_release(source);
+		}
+		return byFeed;
+	}
+
+	static void relayInObsCell(QTreeWidgetItem *item, const std::map<std::string, RelayInObs> &inObs)
+	{
+		const std::string key = item->data(RelayColFeed, Qt::UserRole).toString().toStdString();
+		const auto in = key.empty() ? inObs.end() : inObs.find(key);
+		if (in == inObs.end()) {
+			item->setText(RelayColInObs, QString());
+			item->setToolTip(RelayColInObs, QString());
+			return;
+		}
+		const std::string &state = in->second.state;
+		const bool fine = state == "live" || state == "hidden" || state == "connecting" ||
+				  state == "reconnecting";
+		const char *textKey = state == "live"     ? "Feeds.Relay.InObs.Live"
+				      : state == "hidden" ? "Feeds.Relay.InObs.Hidden"
+				      : fine              ? "Feeds.Relay.InObs.Connecting"
+							  : "Feeds.Relay.InObs.Problem";
+		item->setText(RelayColInObs, uiText(textKey).arg(QString::fromStdString(in->second.source)));
+		item->setToolTip(RelayColInObs, in->second.text);
+		item->setForeground(RelayColInObs, fine ? ctd::inkBody() : ctd::magenta());
+	}
+
+	void showRelayInObs()
+	{
+		if (!relayFeeds_->isVisible())
+			return;
+		const std::map<std::string, RelayInObs> inObs = findRelayInObs();
+		for (int i = 0; i < relayFeeds_->topLevelItemCount(); i++) {
+			QTreeWidgetItem *top = relayFeeds_->topLevelItem(i);
+			relayInObsCell(top, inObs);
+			for (int c = 0; c < top->childCount(); c++)
+				relayInObsCell(top->child(c), inObs);
+		}
+	}
+
+	/* "Add as source": the CTD Relay Feed source OBS already has for this feed, else a new one, in the current
+	 * scene. Relay counts every source as a player (two at most on an extra feed), so never a second source. */
+	void addRelayFeed(const std::string &profile, const std::string &feed, const QString &label)
+	{
+		struct rf_feed parsed;
+		if (!rf_safe_profile_id(profile.c_str()) || !rf_parse_feed(feed.c_str(), &parsed))
+			return;
+		/* this OBS's own Landscape feed in its main (landscape) canvas: the program inside itself */
+		struct ms_snapshot snap;
+		ms_snapshot_get(&snap);
+		const bool loop =
+			rf_is_feedback(profile.c_str(), &parsed, snap.profile_id ? snap.profile_id : "", "landscape");
+		const QString profileName = relayProfileName(snap, profile);
+		ms_snapshot_free(&snap);
+		if (loop) {
+			QMessageBox box(QMessageBox::Warning, uiText("Common.DialogTitle"),
+					fillPercentS(uiText("RelayFeed.Loop.Landscape"), {profileName}),
+					QMessageBox::Cancel, this);
+			QPushButton *anyway = box.addButton(uiText("Feeds.Relay.AddAnyway"), QMessageBox::AcceptRole);
+			box.setDefaultButton(QMessageBox::Cancel);
+			box.setEscapeButton(QMessageBox::Cancel);
+			box.exec();
+			if (box.clickedButton() != anyway)
+				return;
+		}
+
+		obs_source_t *sceneSource = currentScene(); /* after the question: the scene may have changed */
+		obs_scene_t *scene = obs_scene_from_source(sceneSource);
+		if (!scene) {
+			obs_source_release(sceneSource);
+			relayAction_->setText(uiText("Feeds.Relay.NoScene"));
+			return;
+		}
+		obs_source_t *source = nullptr;
+		const std::map<std::string, RelayInObs> inObs = findRelayInObs();
+		const auto in = inObs.find(relayKey(profile.c_str(), feed.c_str()));
+		if (in != inObs.end())
+			source = obs_get_source_by_name(in->second.source.c_str());
+		if (source && obs_scene_find_source(scene, obs_source_get_name(source))) {
+			relayAction_->setText(
+				uiText("Feeds.Relay.AlreadyInScene")
+					.arg(qs(obs_source_get_name(source)), qs(obs_source_get_name(sceneSource))));
+			obs_source_release(source);
+			obs_source_release(sceneSource);
+			return;
+		}
+		if (!source) {
+			const std::string base = uiText("Feeds.Relay.SourceName").arg(label).toStdString();
+			std::string name = base;
+			for (int n = 2;; n++) {
+				obs_source_t *existing = obs_get_source_by_name(name.c_str());
+				if (!existing)
+					break;
+				obs_source_release(existing);
+				name = base + " " + std::to_string(n);
+			}
+			/* nothing secret: the source uses CTD OBS's own connection to CTD Relay */
+			obs_data_t *settings = obs_data_create();
+			obs_data_set_string(settings, "profile", profile.c_str());
+			obs_data_set_string(settings, "feed", feed.c_str());
+			obs_data_set_string(settings, "feed_label", label.toUtf8().constData());
+			source = obs_source_create(kRelayFeedSource, name.c_str(), settings, nullptr);
+			obs_data_release(settings);
+		}
+		if (source) {
+			struct obs_video_info ovi = {};
+			obs_get_video_info(&ovi);
+			obs_sceneitem_t *item = obs_scene_add(scene, source);
+			if (item && ovi.base_width && ovi.base_height) {
+				const vec2 pos = {0.0f, 0.0f};
+				const vec2 bounds = {(float)ovi.base_width, (float)ovi.base_height};
+				obs_sceneitem_set_alignment(item, OBS_ALIGN_LEFT | OBS_ALIGN_TOP);
+				obs_sceneitem_set_pos(item, &pos);
+				obs_sceneitem_set_bounds_type(item, OBS_BOUNDS_SCALE_INNER);
+				obs_sceneitem_set_bounds_alignment(item, OBS_ALIGN_CENTER);
+				obs_sceneitem_set_bounds(item, &bounds);
+			}
+			blog(LOG_INFO, "[CTD] feeds: added CTD Relay Feed '%s' to '%s'", obs_source_get_name(source),
+			     obs_source_get_name(sceneSource));
+			relayAction_->setText(
+				uiText("Feeds.Relay.Added")
+					.arg(qs(obs_source_get_name(source)), qs(obs_source_get_name(sceneSource))));
+			obs_source_release(source);
+		} else {
+			relayAction_->setText(uiText("Feeds.Relay.CreateFailed"));
+		}
+		obs_source_release(sceneSource);
+		showRelayInObs();
+	}
+
 	QComboBox *profile_;
 	QLabel *status_;
 	QPushButton *addAll_;
@@ -1124,6 +1708,14 @@ private:
 	uint64_t autoSeq_ = 0;
 	std::set<std::string> seenLive_;
 	bool seenInit_ = false;
+	QLabel *relayNote_;
+	QComboBox *relayProfile_;
+	QPushButton *relayAllow_;
+	QTreeWidget *relayFeeds_;
+	QLabel *relayAction_;
+	std::string relayPicked_; /* the CTD Relay profile chosen here, or empty: the one this OBS sends to */
+	uint64_t relaySeq_ = kRelayRebuild;
+	QString relaySignature_; /* what the list shows now (relaySignature) */
 };
 
 } // namespace

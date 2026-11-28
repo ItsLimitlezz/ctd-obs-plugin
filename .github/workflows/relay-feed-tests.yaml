@@ -1,0 +1,51 @@
+name: Relay Feed Tests
+on:
+  pull_request:
+    paths:
+      - src/obs/relay-feed-core.*
+      - src/engine/**
+      - src/http-client.*
+      - test/relay-feed/**
+      - .github/workflows/relay-feed-tests.yaml
+  push:
+    branches: [main]
+    paths:
+      - src/obs/relay-feed-core.*
+      - src/engine/**
+      - src/http-client.*
+      - test/relay-feed/**
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  unit:
+    name: ctd-relay-feed-tests (${{ matrix.os }}) 🧪
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-2022, macos-15]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build and run the CTD Relay Feed rules tests 🧪
+        shell: bash
+        run: |
+          cmake -S test/relay-feed -B build-relay-feed-tests -DCMAKE_BUILD_TYPE=Debug
+          cmake --build build-relay-feed-tests --config Debug
+          ctest --test-dir build-relay-feed-tests -C Debug --output-on-failure
+
+  e2e:
+    name: Relay feed player, end to end (ubuntu-24.04) 📺
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install FFmpeg, libcurl and libobs 📦
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ffmpeg pkg-config libavformat-dev libavcodec-dev \
+            libavutil-dev libswresample-dev libcurl4-openssl-dev libobs-dev
+
+      - name: Play live HLS through a Relay stand-in, token in the header only 📺
+        run: test/relay-feed/e2e/hls-e2e.sh

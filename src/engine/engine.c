@@ -55,6 +55,7 @@ struct ctd_engine {
 	char *path;
 	int latency_ms;
 	int64_t drift_cap_ns;
+	bool pace; /* everything through the delay queue (config.pace) */
 	int reconnect_s;
 	int stall_s;
 	enum ctd_decoder_mode decoder;
@@ -893,7 +894,7 @@ static void put_picture(struct ctd_engine *e, const AVFrame *picture, uint64_t t
 		return;
 	}
 	timestamp += (uint64_t)e->video_delay_ns;
-	if (e->video_delay_ns <= 0 && !e->delay.pictures) {
+	if (e->video_delay_ns <= 0 && !e->delay.pictures && !e->pace) {
 		publish_delay(e);
 		hand_out_picture(e, picture, timestamp);
 		return;
@@ -952,7 +953,7 @@ static void output_audio(struct ctd_engine *e, const float *left, const float *r
 		return;
 	const float *const out[2] = {left, right};
 	/* S2: delayed audio waits in the queue, and so does everything after it until the queue has drained */
-	if (e->audio_delay_ns > 0 || e->delay.sounds) {
+	if (e->audio_delay_ns > 0 || e->delay.sounds || e->pace) {
 		if (!delay_push_sound(&e->delay, out, frames, ts))
 			hand_out_sound(e, out, frames, ts);
 		release_delayed(e);
@@ -1404,8 +1405,8 @@ static const char *discontinuity(struct timeline *timeline, const AVPacket *pack
  * and says whether it got as far as playing. Failures to connect are logged only when log_failures is set.
  * Everything allocated here is freed here.
  */
-static bool run_session(struct ctd_engine *e, const char *url, const char *streamid, const char *shown_url,
-			bool log_failures)
+static bool run_session(struct ctd_engine *e, const char *url, const char *streamid, const char *http_headers,
+			const char *shown_url, bool log_failures)
 {
 	AVFormatContext *format = avformat_alloc_context();
 	AVCodecContext *vdec = NULL, *adec = NULL;
@@ -1441,10 +1442,24 @@ static bool run_session(struct ctd_engine *e, const char *url, const char *strea
 	 * The decoders pick up the rest (sizes, SPS/PPS) from the stream itself. */
 	av_dict_set(&options, "analyzeduration", "500000", 0); /* microseconds */
 	av_dict_set(&options, "probesize", "500000", 0);
-	/* the srt protocol's own options: kept out of the URL (see build_urls) */
-	av_dict_set(&options, "streamid", streamid, 0);
-	if (*e->passphrase)
-		av_dict_set(&options, "passphrase", e->passphrase, 0);
+	if (http_headers) {
+		/* HLS from CTD Relay (open_url): the hls demuxer passes headers, rw_timeout and tls_verify on to every
+		 * playlist and segment request. Start at the newest segment, not three back: a live source should be live. */
+		av_dict_set(&options, "headers", http_headers, 0);
+		av_dict_set(&options, "live_start_index", "-1", 0);
+		av_dict_set(&options, "rw_timeout", "5000000", 0); /* microseconds */
+		av_dict_set(&options, "tls_verify", "1", 0);
+		av_dict_set(&options, "max_redirects", "0", 0); /* the token would follow a redirect */
+		av_dict_set(&options, "http_persistent", "1", 0);
+		av_dict_set(&options, "seg_max_retry", "2", 0);
+		/* fMP4 parts name their codecs in the init segment; one segment (1 s) is enough to find the rest */
+		av_dict_set(&options, "probesize", "2000000", 0);
+	} else {
+		/* the srt protocol's own options: kept out of the URL (see build_urls) */
+		av_dict_set(&options, "streamid", streamid, 0);
+		if (*e->passphrase)
+			av_dict_set(&options, "passphrase", e->passphrase, 0);
+	}
 
 	if (avformat_open_input(&format, url, NULL, &options) < 0) {
 		av_dict_free(&options);
@@ -1736,24 +1751,41 @@ void ctd_engine_run(struct ctd_engine *e)
 
 	while (!stopping(e)) {
 		bool retry_now = false;
-		if (*e->path) {
-			char url[1024], streamid[1024], shown[1024];
-			build_urls(e, url, sizeof(url), streamid, sizeof(streamid), shown, sizeof(shown));
+		int wait_ms = e->reconnect_s * 1000;
+		bool skipped = false;
+		if (*e->path || e->cb.open_url) {
+			char url[1024], streamid[1024], shown[1024], headers[2048];
+			headers[0] = '\0';
+			streamid[0] = '\0';
+			if (e->cb.open_url) {
+				url[0] = '\0';
+				int asked_ms = wait_ms;
+				skipped = !e->cb.open_url(e->cb.opaque, failures, url, sizeof(url), headers,
+							  sizeof(headers), &asked_ms) ||
+					  !*url;
+				wait_ms = asked_ms < 100 ? 100 : asked_ms > 60000 ? 60000 : asked_ms;
+				snprintf(shown, sizeof(shown), "%s", url);
+			} else {
+				build_urls(e, url, sizeof(url), streamid, sizeof(streamid), shown, sizeof(shown));
+			}
 			/* a feed that isn't up yet is retried forever, quietly: its first failure is logged, then one line a
 			 * minute until it connects */
 			const unsigned per_minute =
 				e->reconnect_s > 0 && e->reconnect_s < 60 ? 60u / (unsigned)e->reconnect_s : 1u;
 			const bool log_failure = failures % per_minute == 0;
-			const bool connected = run_session(e, url, streamid, shown, log_failure);
+			const bool connected =
+				!skipped &&
+				run_session(e, url, streamid, e->cb.open_url ? headers : NULL, shown, log_failure);
 			memset(streamid, 0, sizeof(streamid)); /* it may hold a password */
+			memset(headers, 0, sizeof(headers));   /* and this a token */
 			failures = connected ? 0 : failures + 1;
 			/* The first try after a session ends, or after the first failure, goes at once. MediaMTX keeps a
 			 * publisher that vanished (a phone losing Wi-Fi) on the path until it returns, and then cuts every
 			 * reader, including one that just attached to the dead publisher: waiting out the reconnect delay
 			 * there only adds a second to the outage. Failures after that wait, so a dead server isn't hammered. */
-			retry_now = failures <= 1;
+			retry_now = failures <= 1 && !skipped && !e->cb.open_url;
 
-			if (!stopping(e)) {
+			if (!stopping(e) && !skipped) {
 				eng_inc_long(&e->reconnects);
 				const long state = eng_load_long(&e->state);
 				if (state == CTD_FEED_LIVE || state == CTD_FEED_STALLED)
@@ -1774,7 +1806,8 @@ void ctd_engine_run(struct ctd_engine *e)
 		/* backoff, cut short by stopping and skipped for "Reconnect now"; the loss picture keeps being applied
 		 * meanwhile */
 		eng_store_bool(&e->reconnect_now, false);
-		for (int waited = 0; !retry_now && (waited < e->reconnect_s * 1000 || !*e->path); waited += 100) {
+		for (int waited = 0; !retry_now && (waited < wait_ms || (!*e->path && !e->cb.open_url));
+		     waited += 100) {
 			if (stopping(e) || eng_exchange_long(&e->reconnect_now, 0))
 				break;
 			av_usleep(100000);
@@ -1814,6 +1847,7 @@ struct ctd_engine *ctd_engine_create(const struct ctd_engine_config *config, con
 	e->decoder = config->decoder;
 	e->audio_only = config->audio_only;
 	e->no_audio = config->no_audio && !config->audio_only;
+	e->pace = config->pace;
 	e->fill_gaps = 1;      /* A2: on by default */
 	e->delay_cap_mb = 512; /* S2 */
 	e->channel_override = -1;

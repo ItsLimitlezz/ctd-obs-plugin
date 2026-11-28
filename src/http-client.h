@@ -81,4 +81,21 @@ enum http_status http_get_file(const char *url, const char *bearer, const char *
 enum http_status http_put_file(const char *url, const char *bearer, const char *path, char sha256_out[65],
 			       int (*interrupt)(void *), http_progress_cb progress, void *opaque);
 
+/*
+ * A GET whose error answers matter: CTD Relay explains a refusal in an RFC 9457 problem document (its "code" says why:
+ * missing_scope, feed_offline, viewer_cap…), which FFmpeg's http protocol throws away. This goes through libcurl, with
+ * the same safety as the file transfers (https checked, no redirects, the token only in the header). A 2xx body is
+ * read and dropped (at most 64 KB); an error body is parsed for the problem's code and detail. Blocks for at most
+ * about 10 s; run it on a worker thread. Needs curl_global_init() like the file transfers.
+ */
+struct http_probe {
+	enum http_status status;
+	long http_code;    /* the answer's HTTP status, or 0 when nothing answered */
+	char code[48];     /* the problem's "code" ([a-z_]), or empty */
+	char detail[256];  /* the problem's "detail", for people, or empty */
+	int retry_after_s; /* Retry-After in seconds, or 0 */
+};
+void http_probe_get(const char *url, const char *bearer, int (*interrupt)(void *), void *opaque,
+		    struct http_probe *out);
+
 const char *http_status_text(enum http_status status);

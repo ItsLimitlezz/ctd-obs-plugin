@@ -468,6 +468,133 @@ enum http_status http_put_file(const char *url, const char *bearer, const char *
 	return status;
 }
 
+/* ---- A GET that reads the problem document of an error (http_probe_get) ---- */
+
+#define PROBE_BODY_MAX 16384
+
+struct probe {
+	struct dstr body; /* error answers only, at most PROBE_BODY_MAX */
+	size_t seen;      /* bytes received, kept or not */
+	int retry_after_s;
+	int (*interrupt)(void *);
+	void *opaque;
+	struct transfer t; /* for status_from_curl */
+};
+
+static size_t on_probe_body(char *data, size_t size, size_t count, void *opaque)
+{
+	struct probe *p = opaque;
+	const size_t len = size * count;
+	p->seen += len;
+	if (p->seen > 65536)
+		return 0; /* a playlist is a few KB: something else is answering */
+	if (p->body.len + len <= PROBE_BODY_MAX)
+		dstr_ncat(&p->body, data, len);
+	return len;
+}
+
+static size_t on_probe_header(char *line, size_t size, size_t count, void *opaque)
+{
+	struct probe *p = opaque;
+	const size_t len = size * count;
+	static const char name[] = "retry-after:";
+	if (len > sizeof(name) - 1 && av_strncasecmp(line, name, sizeof(name) - 1) == 0) {
+		long value = 0;
+		const char *v = line + sizeof(name) - 1;
+		const char *end = line + len;
+		while (v < end && (*v == ' ' || *v == '\t'))
+			v++;
+		while (v < end && *v >= '0' && *v <= '9' && value < 100000)
+			value = value * 10 + (*v++ - '0');
+		p->retry_after_s = (int)value;
+	}
+	return len;
+}
+
+static int on_probe_progress(void *opaque, curl_off_t dltotal, curl_off_t dlnow, curl_off_t ultotal, curl_off_t ulnow)
+{
+	struct probe *p = opaque;
+	(void)dltotal;
+	(void)dlnow;
+	(void)ultotal;
+	(void)ulnow;
+	return p->interrupt && p->interrupt(p->opaque) ? 1 : 0;
+}
+
+static void copy_field(char *out, size_t size, const char *value, bool code)
+{
+	size_t n = 0;
+	for (const char *c = value ? value : ""; *c && n + 1 < size; c++) {
+		const unsigned char ch = (unsigned char)*c;
+		if (code ? ((ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') || ch == '_' || ch == '-')
+			 : (ch >= 0x20 && ch != 0x7f))
+			out[n++] = (char)ch;
+	}
+	out[n] = 0;
+}
+
+void http_probe_get(const char *url, const char *bearer, int (*interrupt)(void *), void *opaque, struct http_probe *out)
+{
+	memset(out, 0, sizeof(*out));
+	out->status = HTTP_UNREACHABLE;
+	CURL *curl = curl_easy_init();
+	if (!curl)
+		return;
+
+	struct probe p = {.interrupt = interrupt, .opaque = opaque};
+	struct curl_slist *headers = NULL;
+	char auth[1024];
+	auth[0] = 0;
+	if (bearer && *bearer) {
+		snprintf(auth, sizeof(auth), "Authorization: Bearer %s", bearer);
+		headers = curl_slist_append(headers, auth);
+	}
+	headers = curl_slist_append(headers, "Accept: application/vnd.apple.mpegurl, application/problem+json");
+
+	curl_easy_setopt(curl, CURLOPT_URL, url);
+	curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headers);
+#if LIBCURL_VERSION_NUM >= 0x075500
+	curl_easy_setopt(curl, CURLOPT_PROTOCOLS_STR, "http,https");
+#else
+	curl_easy_setopt(curl, CURLOPT_PROTOCOLS, (long)(CURLPROTO_HTTP | CURLPROTO_HTTPS));
+#endif
+	curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 0L);
+	curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
+	curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 5L);
+	curl_easy_setopt(curl, CURLOPT_TIMEOUT, 10L);
+	curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 1L);
+	curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 2L);
+	curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, on_probe_body);
+	curl_easy_setopt(curl, CURLOPT_WRITEDATA, &p);
+	curl_easy_setopt(curl, CURLOPT_HEADERFUNCTION, on_probe_header);
+	curl_easy_setopt(curl, CURLOPT_HEADERDATA, &p);
+	curl_easy_setopt(curl, CURLOPT_NOPROGRESS, 0L);
+	curl_easy_setopt(curl, CURLOPT_XFERINFOFUNCTION, on_probe_progress);
+	curl_easy_setopt(curl, CURLOPT_XFERINFODATA, &p);
+
+	const CURLcode res = curl_easy_perform(curl);
+	long code = 0;
+	curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &code);
+	curl_easy_cleanup(curl);
+	curl_slist_free_all(headers);
+	memset(auth, 0, sizeof(auth));
+
+	/* a 2xx cut short by the size check is still an answer */
+	const CURLcode effective = res == CURLE_WRITE_ERROR && code >= 200 && code < 300 ? CURLE_OK : res;
+	out->status = status_from_curl(effective, code, &p.t);
+	out->http_code = code;
+	out->retry_after_s = p.retry_after_s;
+	if (code >= 400 && p.body.array) {
+		obs_data_t *problem = obs_data_create_from_json(p.body.array);
+		if (problem) {
+			copy_field(out->code, sizeof(out->code), obs_data_get_string(problem, "code"), true);
+			copy_field(out->detail, sizeof(out->detail), obs_data_get_string(problem, "detail"), false);
+			obs_data_release(problem);
+		}
+	}
+	dstr_free(&p.body);
+}
+
 const char *http_status_text(enum http_status status)
 {
 	switch (status) {
