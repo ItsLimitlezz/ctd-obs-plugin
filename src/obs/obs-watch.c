@@ -2,7 +2,9 @@
  * OBS's outputs and program scenes, for CTD Relay (API v1.4): obs.output when the main stream, the recording or
  * another streaming output (Aitum Vertical's) goes live, reconnects or stops, and obs.scene when a canvas's program
  * scene changes. Scene changes also go to obs-websocket as the vendor event ProgramSceneChanged, so an overlay can
- * follow the vertical canvas too (OBS's own CurrentProgramSceneChanged only covers the main one). See obs-watch.h.
+ * follow the vertical canvas too (OBS's own CurrentProgramSceneChanged only covers the main one), and output changes as
+ * OutputStateChanged, with the canvas each output sends (a CTD app can tell the vertical stream is live). See
+ * obs-watch.h.
  *
  * One thread polls libobs: scenes ten times a second (an overlay should switch with the cut, and a transition counts
  * from the moment it starts: its destination is the program from then on), outputs once a second. Outputs and canvases
@@ -32,6 +34,8 @@ struct tracked {
 	char key[160];   /* output: its name; scene: its canvas label */
 	char value[160]; /* output: its state; scene: the scene's name */
 	char uuid[48];   /* scene: its uuid */
+	char canvas[64]; /* output: the label of the canvas it sends ("" if none matched yet) */
+	bool stream;     /* output: a streaming output (OBS_OUTPUT_SERVICE), not a recording */
 	bool active_once;
 	uint64_t list_hash;     /* scene: the canvas's scene list, to notice a scene added, renamed or removed */
 	obs_data_array_t *list; /* scene: that list, [{name, uuid}] (for GetProgramScenes) */
@@ -47,7 +51,7 @@ static struct {
 	size_t scene_count;
 	uint64_t resent_ns;
 	bool resend;
-	pthread_mutex_t scenes_mutex; /* scenes: the thread writes, GetProgramScenes reads */
+	pthread_mutex_t scenes_mutex; /* scenes and outputs: the thread writes, GetProgramScenes reads */
 } watch;
 
 static struct tracked *find(struct tracked *list, size_t *count, const char *key)
@@ -224,20 +228,32 @@ static const char *output_label(obs_output_t *output)
 	return NULL; /* the virtual camera, the replay buffer, ... */
 }
 
-static void post_output(const char *label, obs_output_t *output, const char *state, bool with_error)
+/* the label of the canvas an output sends, "" if none matches (the virtual camera's, a canvas since removed) */
+static void output_canvas(obs_output_t *output, char *out, size_t size)
 {
-	obs_data_t *data = obs_data_create();
-	obs_data_set_string(data, "output", label);
 	struct canvas_for_video find_video = {.video = obs_output_video(output)};
 	if (find_video.video)
 		obs_enum_canvases(match_canvas, &find_video);
-	if (*find_video.label)
-		obs_data_set_string(data, "canvas", find_video.label);
+	snprintf(out, size, "%s", find_video.label);
+}
+
+/* To CTD Relay always (obs.output), to obs-websocket only on a real change (OutputStateChanged, with previous) */
+static void post_output(const char *label, const char *canvas, obs_output_t *output, const char *state,
+			const char *previous, bool with_error)
+{
+	obs_data_t *data = obs_data_create();
+	obs_data_set_string(data, "output", label);
+	if (*canvas)
+		obs_data_set_string(data, "canvas", canvas);
 	obs_data_set_string(data, "state", state);
 	const char *error = with_error ? obs_output_get_last_error(output) : NULL;
 	if (error && *error)
 		obs_data_set_string(data, "error", error);
 	ms_post_event("obs.output", data);
+	if (previous) {
+		obs_data_set_string(data, "previous", previous);
+		ws_vendor_emit("OutputStateChanged", data);
+	}
 	obs_data_release(data);
 }
 
@@ -249,16 +265,35 @@ static bool watch_output(void *param, obs_output_t *output)
 		return true;
 	const bool active = obs_output_active(output);
 	const char *state = !active ? "stopped" : obs_output_reconnecting(output) ? "reconnecting" : "live";
+	pthread_mutex_lock(&watch.scenes_mutex);
 	struct tracked *t = find(watch.outputs, &watch.output_count, label);
+	const bool changed = t && strcmp(t->value, state) != 0;
+	const bool was_active = t && t->active_once;
+	char previous[160] = "";
+	if (t)
+		snprintf(previous, sizeof(previous), "%s", t->value);
+	pthread_mutex_unlock(&watch.scenes_mutex);
 	if (!t)
 		return true;
-	const bool changed = strcmp(t->value, state) != 0;
-	const bool was_active = t->active_once;
+	/* the canvas while it runs, not every second for idle ones; an output that lost its encoder keeps the last one */
+	char canvas[64];
+	snprintf(canvas, sizeof(canvas), "%s", t->canvas);
+	if (active || changed) {
+		char now[64];
+		output_canvas(output, now, sizeof(now));
+		if (*now)
+			snprintf(canvas, sizeof(canvas), "%s", now);
+	}
+	pthread_mutex_lock(&watch.scenes_mutex);
 	snprintf(t->value, sizeof(t->value), "%s", state);
+	snprintf(t->canvas, sizeof(t->canvas), "%s", canvas);
+	t->stream = (obs_output_get_flags(output) & OBS_OUTPUT_SERVICE) != 0;
 	t->active_once |= active;
+	pthread_mutex_unlock(&watch.scenes_mutex);
 	/* an output that has never run is left out: OBS has several idle ones */
 	if (t->active_once && (changed || watch.resend))
-		post_output(label, output, state, changed && !active && was_active);
+		post_output(label, canvas, output, state, changed && *previous ? previous : NULL,
+			    changed && !active && was_active);
 	return true;
 }
 
@@ -321,6 +356,25 @@ obs_data_t *obs_watch_program_scenes(void)
 			obs_data_set_string(item, "sceneUuid", watch.scenes[i].uuid);
 			if (watch.scenes[i].list)
 				obs_data_set_array(item, "scenes", watch.scenes[i].list);
+			/* the canvas's outputs that have run since OBS started (streams and OBS's recording), and whether
+			 * any stream is on air (live or reconnecting) */
+			bool streaming = false;
+			obs_data_array_t *outputs = obs_data_array_create();
+			for (size_t k = 0; k < watch.output_count; k++) {
+				const struct tracked *o = &watch.outputs[k];
+				if (!o->active_once || strcmp(o->canvas, watch.scenes[i].key) != 0)
+					continue;
+				obs_data_t *entry = obs_data_create();
+				obs_data_set_string(entry, "output", o->key);
+				obs_data_set_string(entry, "state", o->value);
+				obs_data_set_string(entry, "kind", o->stream ? "stream" : "record");
+				obs_data_array_push_back(outputs, entry);
+				obs_data_release(entry);
+				streaming = streaming || (o->stream && strcmp(o->value, "stopped") != 0);
+			}
+			obs_data_set_bool(item, "streaming", streaming);
+			obs_data_set_array(item, "outputs", outputs);
+			obs_data_array_release(outputs);
 			obs_data_array_push_back(list, item);
 			obs_data_release(item);
 		}

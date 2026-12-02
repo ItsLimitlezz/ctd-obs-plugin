@@ -4,7 +4,8 @@
  * Requests (CallVendorRequest, vendorName "ctd"): GetServers, GetStreams {serverId?}, GetFeeds, GetFeed {sourceName},
  * ReconnectFeed {sourceName}, GetIssues, KeepScenesLive {clientId, scenes, leaseSeconds?}, ReleaseScenesLive {clientId},
  * GetKeepScenesLive (src/obs/keep-live.h). Events (VendorEvent): FeedStateChanged {sourceName, path, state, previous},
- * IssueRaised and IssueCleared {id, rule, severity, source, path, title, cause, firstSeen}.
+ * IssueRaised and IssueCleared {id, rule, severity, source, path, title, cause, firstSeen}, ProgramSceneChanged and
+ * OutputStateChanged (src/obs/obs-watch.c). docs/api.md has them all.
  */
 
 #pragma once
