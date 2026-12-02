@@ -39,6 +39,7 @@ state = {
     "fail_chunk_in": 0,
     "evil_login": False,
     "mtimes": {},
+    "etags": {},  # files path -> etag
 }
 
 
@@ -137,7 +138,7 @@ class Handler(BaseHTTPRequestHandler):
         q = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
         with lock:
             if path == "/test/state":
-                files = {k: {"size": len(v), "sha256": hashlib.sha256(v).hexdigest()}
+                files = {k: {"size": len(v), "sha256": hashlib.sha256(v).hexdigest(), "etag": state["etags"].get(k)}
                          for k, v in state["files"].items()}
                 out = {"files": files, "dirs": sorted(state["dirs"]), "uploads": list(state["uploads"].keys()),
                        "requests": state["requests"], "chunk_puts": state["chunk_puts"],
@@ -151,6 +152,7 @@ class Handler(BaseHTTPRequestHandler):
                 data = bytearray(state["files"][p])
                 data[len(data) // 2] ^= 0xFF
                 state["files"][p] = bytes(data)
+                state["etags"][p] = secrets.token_hex(8)
                 return self.send(200)
             if path == "/test/evil-login":
                 state["evil_login"] = True
@@ -197,12 +199,14 @@ class Handler(BaseHTTPRequestHandler):
     # ---- WebDAV ------------------------------------------------------------------------------------------------
     def multistatus(self, items):
         parts = ['<?xml version="1.0"?><d:multistatus xmlns:d="DAV:" xmlns:oc="http://owncloud.org/ns">']
-        for href, is_dir, size in items:
+        for item in items:
+            href, is_dir, size = item[:3]
+            etag = item[3] if len(item) > 3 else secrets.token_hex(4)
             props = "<d:resourcetype><d:collection/></d:resourcetype>" if is_dir else \
                 "<d:resourcetype/><d:getcontentlength>%d</d:getcontentlength><oc:size>%d</oc:size>" % (size, size)
             parts.append("<d:response><d:href>%s</d:href><d:propstat><d:prop>%s<d:getetag>&quot;%s&quot;"
                          "</d:getetag></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>"
-                         % (urllib.parse.quote(href), props, secrets.token_hex(4)))
+                         % (urllib.parse.quote(href), props, etag))
         parts.append("</d:multistatus>")
         return self.send(207, "".join(parts), "application/xml; charset=utf-8")
 
@@ -222,7 +226,7 @@ class Handler(BaseHTTPRequestHandler):
             if cmd == "PROPFIND":
                 self.body()
                 if p in state["files"]:
-                    return self.multistatus([(base + p, False, len(state["files"][p]))])
+                    return self.multistatus([(base + p, False, len(state["files"][p]), state["etags"][p])])
                 if p in state["dirs"]:
                     items = [(base + p + "/", True, 0)]
                     if self.headers.get("Depth") == "1":
@@ -238,7 +242,13 @@ class Handler(BaseHTTPRequestHandler):
             elif cmd == "PUT":
                 pass
             elif cmd == "DELETE":
+                if p not in state["files"]:
+                    return self.send(404)
+                want = self.headers.get("If-Match")
+                if want is not None and want.strip('"') != state["etags"][p]:
+                    return self.send(412)
                 state["files"].pop(p, None)
+                state["etags"].pop(p, None)
                 return self.send(204)
             else:
                 self.body()
@@ -253,9 +263,12 @@ class Handler(BaseHTTPRequestHandler):
             if total is not None and int(total) != len(data):
                 return self.send(400, "OC-Total-Length")
             existed = p in state["files"]
+            if existed and self.headers.get("If-None-Match") == "*":
+                return self.send(412)
             state["files"][p] = data
             state["mtimes"][p] = self.headers.get("X-OC-Mtime")
-        return self.send(204 if existed else 201)
+            etag = state["etags"][p] = secrets.token_hex(8)
+        return self.send(204 if existed else 201, headers={"ETag": '"%s"' % etag, "OC-ETag": '"%s"' % etag})
 
     def uploads(self, p):
         cmd = self.command
@@ -316,10 +329,13 @@ class Handler(BaseHTTPRequestHandler):
                 if parent not in state["dirs"]:
                     return self.send(409)
                 existed = target in state["files"]
+                if existed and self.headers.get("Overwrite") == "F":
+                    return self.send(412)
                 state["files"][target] = assembled
                 state["mtimes"][target] = self.headers.get("X-OC-Mtime")
+                etag = state["etags"][target] = secrets.token_hex(8)
                 del state["uploads"][upload_id]
-                return self.send(204 if existed else 201)
+                return self.send(204 if existed else 201, headers={"ETag": '"%s"' % etag, "OC-ETag": '"%s"' % etag})
             if cmd == "DELETE" and not name:
                 del state["uploads"][upload_id]
                 return self.send(204)

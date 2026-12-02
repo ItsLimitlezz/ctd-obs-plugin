@@ -33,6 +33,7 @@
 #include <QPointer>
 #include <QPushButton>
 #include <QUrl>
+#include <QVector>
 #include <QVBoxLayout>
 
 #include <atomic>
@@ -104,28 +105,42 @@ public:
 		reload();
 	}
 
-	/* the list as the worker has it now (checked items keep their tick) */
+	/*
+	 * The list as the worker has it now. Rebuilt only when the set of files changed; ticks are kept. The files
+	 * listed when the dialog opens are ticked; files that arrive while it is open are added unticked, so nothing
+	 * the person hasn't looked at goes because they pressed Move to Trash.
+	 */
 	void reload()
 	{
-		QStringList unticked;
-		for (int i = 0; i < list_->count(); i++)
-			if (list_->item(i)->checkState() != Qt::Checked)
-				unticked << list_->item(i)->data(Qt::UserRole).toString();
-		list_->clear();
+		if (busy_)
+			return;
 		struct nextcloud_offer *offers = nullptr;
 		const size_t n = nextcloud_offers_get(&offers);
-		for (size_t i = 0; i < n; i++) {
-			const QString path = QString::fromUtf8(offers[i].path);
-			const QString name = path.section('/', -1).section('\\', -1);
-			auto *item = new QListWidgetItem(text("Nextcloud.Offer.Item")
-								 .arg(name, QLocale().formattedDataSize(offers[i].size),
-								      QString::fromUtf8(offers[i].target)),
-							 list_);
-			item->setData(Qt::UserRole, QString::fromUtf8(offers[i].id));
-			item->setData(Qt::UserRole + 1, path);
-			item->setFlags(item->flags() | Qt::ItemIsUserCheckable);
-			item->setCheckState(unticked.contains(QString::fromUtf8(offers[i].id)) ? Qt::Unchecked
-											       : Qt::Checked);
+		QStringList ids;
+		for (size_t i = 0; i < n; i++)
+			ids << QString::fromUtf8(offers[i].id);
+		if (ids != shown_) {
+			QStringList ticked;
+			for (int i = 0; i < list_->count(); i++)
+				if (list_->item(i)->checkState() == Qt::Checked)
+					ticked << list_->item(i)->data(Qt::UserRole).toString();
+			const bool first = shown_.isEmpty() && list_->count() == 0;
+			list_->clear();
+			for (size_t i = 0; i < n; i++) {
+				const QString id = QString::fromUtf8(offers[i].id);
+				const QString path = QString::fromUtf8(offers[i].path);
+				const QString name = path.section('/', -1).section('\\', -1);
+				auto *item = new QListWidgetItem(
+					text("Nextcloud.Offer.Item")
+						.arg(name, QLocale().formattedDataSize(offers[i].size),
+						     QString::fromUtf8(offers[i].target)),
+					list_);
+				item->setData(Qt::UserRole, id);
+				item->setData(Qt::UserRole + 1, path);
+				item->setFlags(item->flags() | Qt::ItemIsUserCheckable);
+				item->setCheckState(first || ticked.contains(id) ? Qt::Checked : Qt::Unchecked);
+			}
+			shown_ = ids;
 		}
 		nextcloud_offers_free(offers, n);
 		trash_->setEnabled(n > 0);
@@ -138,32 +153,48 @@ private:
 	/* trash: the ticked files go to the Trash, the others are kept */
 	void answer(bool trash)
 	{
-		QStringList problems;
+		/* everything this needs, copied out first: answering notifies, and nothing below may touch the list */
+		struct Choice {
+			QByteArray id;
+			QString path;
+			bool ticked;
+		};
+		QVector<Choice> choices;
 		for (int i = 0; i < list_->count(); i++) {
 			const QListWidgetItem *item = list_->item(i);
-			const QByteArray id = item->data(Qt::UserRole).toString().toUtf8();
-			const QString path = item->data(Qt::UserRole + 1).toString();
-			const QString name = path.section('/', -1).section('\\', -1);
-			if (!trash || item->checkState() != Qt::Checked) {
-				nextcloud_offer_answered(id.constData(), false);
+			choices.push_back({item->data(Qt::UserRole).toString().toUtf8(),
+					   item->data(Qt::UserRole + 1).toString(), item->checkState() == Qt::Checked});
+		}
+		busy_ = true;
+		hide();
+		QPointer<OfferDialog> self(this);
+		QStringList problems;
+		for (const Choice &c : choices) {
+			const QString name = c.path.section('/', -1).section('\\', -1);
+			if (!trash || !c.ticked) {
+				nextcloud_offer_answered(c.id.constData(), false);
 				continue;
 			}
 			/* only the exact file that was checked, unchanged since */
-			if (!nextcloud_offer_still_valid(id.constData())) {
+			if (!nextcloud_offer_still_valid(c.id.constData())) {
 				problems << text("Nextcloud.Offer.Changed").arg(name);
-				nextcloud_offer_answered(id.constData(), false);
+				nextcloud_offer_answered(c.id.constData(), false);
 				continue;
 			}
-			const bool moved = QFile::moveToTrash(path);
+			const bool moved = QFile::moveToTrash(c.path);
 			if (!moved)
 				problems << text("Nextcloud.Offer.TrashFailed").arg(name);
-			nextcloud_offer_answered(id.constData(), moved);
+			nextcloud_offer_answered(c.id.constData(), moved);
 		}
+		QWidget *parent = parentWidget();
+		if (self)
+			self->deleteLater();
 		if (!problems.isEmpty())
-			QMessageBox::information(parentWidget(), text("Nextcloud.Offer.Title"), problems.join("\n"));
-		close();
+			QMessageBox::information(parent, text("Nextcloud.Offer.Title"), problems.join("\n"));
 	}
 
+	bool busy_ = false;
+	QStringList shown_;
 	QListWidget *list_;
 	QPushButton *trash_, *keep_, *later_;
 };
@@ -198,7 +229,10 @@ public:
 			snoozedAt_ = -1; /* something new: ask again */
 		if (s.offers == 0)
 			snoozedAt_ = -1;
-		maybeOffer(s.offers);
+		if (s.offers_seq != offersSeq_ || !dialog_) {
+			offersSeq_ = s.offers_seq;
+			maybeOffer(s.offers); /* not on every progress tick */
+		}
 		const std::vector<NextcloudSection *> open = sections_;
 		for (NextcloudSection *section : open)
 			refreshSection(section);
@@ -252,6 +286,7 @@ private:
 	QString openedUrl_;
 	QPointer<OfferDialog> dialog_;
 	int snoozedAt_ = -1;
+	uint64_t offersSeq_ = UINT64_MAX;
 	std::vector<NextcloudSection *> sections_;
 };
 
@@ -474,12 +509,14 @@ private:
 			q << text("Nextcloud.Queue.Waiting").arg(s.waiting);
 		if (s.offers > 0)
 			q << text("Nextcloud.Queue.Offers").arg(s.offers);
+		if (s.retrying > 0)
+			q << text("Nextcloud.Queue.Retrying").arg(s.retrying).arg(QString::fromUtf8(s.retry_message));
 		if (s.failed > 0)
 			q << text("Nextcloud.Queue.Failed").arg(s.failed).arg(QString::fromUtf8(s.failed_message));
 		if (q.isEmpty())
 			q << text("Nextcloud.Queue.Idle");
 		queue_->setText(q.join("\n"));
-		retry_->setVisible(s.failed > 0);
+		retry_->setVisible(s.failed > 0 || s.retrying > 0);
 		review_->setVisible(s.offers > 0);
 	}
 

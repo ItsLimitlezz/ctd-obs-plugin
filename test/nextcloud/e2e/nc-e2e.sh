@@ -6,10 +6,11 @@ set -euo pipefail
 
 here="$(cd "$(dirname "$0")" && pwd)"
 work="$(mktemp -d)"
-trap 'kill "${stub_pid:-0}" 2>/dev/null || true; rm -rf "$work"' EXIT
+stub_pid=""
+trap 'if [ -n "$stub_pid" ]; then kill "$stub_pid" 2>/dev/null || true; fi; rm -rf "$work"' EXIT
 
 cmake -S "$here/.." -B "$work/build" -DCMAKE_BUILD_TYPE=Debug >/dev/null
-cmake --build "$work/build" --target ctd-nextcloud-e2e >/dev/null
+cmake --build "$work/build" --target ctd-nextcloud-e2e >"$work/build.log" 2>&1 || { cat "$work/build.log"; exit 1; }
 
 # a small file (one PUT) and a big one (3 chunks of 32 MB; the last one short)
 head -c 1048576 /dev/urandom >"$work/small take.mkv"

@@ -287,6 +287,7 @@ static void test_journal(void)
 	items[0].mtime = 1764670000;
 	strcpy(items[0].sha256, SHA_A);
 	items[0].chunk_size = NC_CHUNK_DEFAULT;
+	strcpy(items[0].etag, "5f3a9c0d1e2b");
 	items[0].state = NC_ST_UPLOADING;
 	items[0].failures = 2;
 	items[0].next_try = 1764670000123ll;
@@ -315,6 +316,8 @@ static void test_journal(void)
 		CHECK(back[0].chunk_size == NC_CHUNK_DEFAULT && back[0].state == NC_ST_UPLOADING);
 		CHECK(back[0].failures == 2 && back[0].next_try == items[0].next_try);
 		CHECK_STR(back[0].error, items[0].error);
+		CHECK_STR(back[0].etag, "5f3a9c0d1e2b");
+		CHECK(back[1].etag[0] == '\0');
 		CHECK(back[1].kind == NC_KIND_REPLAY && back[1].state == NC_ST_KEPT && back[1].sha256[0] == '\0');
 
 		/* done items older than a week go, the rest stay */

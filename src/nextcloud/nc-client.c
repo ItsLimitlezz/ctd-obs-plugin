@@ -51,6 +51,7 @@ struct req {
 	void *opaque;
 	int64_t progress_base, progress_total;
 	bool long_wait; /* MOVE: the server may assemble for minutes without sending a byte */
+	bool oc_etag_seen;
 	struct nc_conn *conn;
 	int (*interrupt)(void *);
 	void *iopaque;
@@ -98,11 +99,43 @@ static size_t on_read(char *data, size_t size, size_t count, void *opaque)
 	return got;
 }
 
+static bool strncasecmp_ascii(const char *s, const char *prefix, size_t n)
+{
+	for (size_t i = 0; i < n; i++)
+		if (tolower((unsigned char)s[i]) != prefix[i])
+			return false;
+	return true;
+}
+
 static size_t on_header(char *line, size_t size, size_t count, void *opaque)
 {
 	struct req *r = opaque;
 	const size_t n = size * count;
 	static const char ra[] = "retry-after:";
+	if (r->conn) {
+		/* OC-ETag (Nextcloud's, never weakened by a proxy) is preferred; ETag otherwise */
+		const bool oc = n > 8 && strncasecmp_ascii(line, "oc-etag:", 8);
+		const bool plain = n > 5 && strncasecmp_ascii(line, "etag:", 5);
+		if (oc || (plain && !r->oc_etag_seen)) {
+			const char *v = line + (oc ? 8 : 5);
+			const char *end = line + n;
+			while (v < end && (*v == ' ' || *v == '\t'))
+				v++;
+			if (end - v >= 2 && v[0] == 'W' && v[1] == '/')
+				v += 2; /* a weak tag: the same value as PROPFIND's */
+			if (v < end && *v == '"')
+				v++;
+			size_t len = 0;
+			while (v + len < end && v[len] != '"' && v[len] != '\r' && v[len] != '\n')
+				len++;
+			if (len && len < sizeof(r->conn->etag)) {
+				memcpy(r->conn->etag, v, len);
+				r->conn->etag[len] = '\0';
+				if (oc)
+					r->oc_etag_seen = true;
+			}
+		}
+	}
 	if (n > sizeof(ra) && r->conn) {
 		bool match = true;
 		for (size_t i = 0; i < sizeof(ra) - 1 && match; i++)
@@ -170,8 +203,9 @@ static enum nc_result result_from(CURLcode res, long code, const struct req *r)
 	case 404:
 		return NC_NOT_FOUND;
 	case 409:
-	case 412:
 		return NC_CONFLICT;
+	case 412:
+		return NC_EXISTS;
 	case 413:
 		return NC_TOO_LARGE;
 	case 423:
@@ -196,6 +230,7 @@ static enum nc_result perform(struct req *r)
 	if (c) {
 		c->http_code = 0;
 		c->retry_after_s = 0;
+		c->etag[0] = '\0';
 	}
 
 	r->headers = curl_slist_append(r->headers, "User-Agent: " NC_USER_AGENT);
@@ -511,11 +546,13 @@ static enum nc_result propfind(struct nc_conn *c, const char *url, int depth, st
 	return res;
 }
 
-enum nc_result nc_stat(struct nc_conn *c, const char *path, int64_t *size, bool *is_dir)
+enum nc_result nc_stat(struct nc_conn *c, const char *path, int64_t *size, bool *is_dir, char etag[80])
 {
 	*size = -1;
 	if (is_dir)
 		*is_dir = false;
+	if (etag)
+		etag[0] = '\0';
 	char url[3300];
 	if (!files_url(c, path, url, sizeof(url)))
 		return NC_BAD_ANSWER;
@@ -529,6 +566,8 @@ enum nc_result nc_stat(struct nc_conn *c, const char *path, int64_t *size, bool 
 			*size = e[0].collection ? 0 : e[0].size;
 			if (is_dir)
 				*is_dir = e[0].collection;
+			if (etag)
+				snprintf(etag, 80, "%s", e[0].etag);
 			if (!e[0].collection && e[0].size < 0)
 				res = NC_BAD_ANSWER;
 		}
@@ -537,10 +576,10 @@ enum nc_result nc_stat(struct nc_conn *c, const char *path, int64_t *size, bool 
 	return res;
 }
 
-enum nc_result nc_delete(struct nc_conn *c, const char *path)
+enum nc_result nc_delete(struct nc_conn *c, const char *path, const char *etag)
 {
 	char url[3300];
-	if (!files_url(c, path, url, sizeof(url)))
+	if (!etag || !*etag || strpbrk(etag, "\"\r\n") || !files_url(c, path, url, sizeof(url)))
 		return NC_BAD_ANSWER;
 	struct req r = {.method = "DELETE",
 			.url = url,
@@ -548,6 +587,9 @@ enum nc_result nc_delete(struct nc_conn *c, const char *path)
 			.conn = c,
 			.interrupt = c->interrupt,
 			.iopaque = c->opaque};
+	char cond[120];
+	snprintf(cond, sizeof(cond), "If-Match: \"%s\"", etag);
+	r.headers = curl_slist_append(NULL, cond); /* only this exact file */
 	const enum nc_result res = perform(&r);
 	req_done(&r);
 	return res;
@@ -601,6 +643,7 @@ enum nc_result nc_upload_file(struct nc_conn *c, const struct nc_upload *up)
 		/* one PUT */
 		struct curl_slist *h = header_i64(NULL, "OC-Total-Length", up->size);
 		h = header_i64(h, "X-OC-Mtime", up->mtime);
+		h = curl_slist_append(h, "If-None-Match: *"); /* never replaces a file */
 		res = put_range(c, dest, f, 0, up->size, h, up);
 		fclose(f);
 		if (res == NC_OK && !local_unchanged(up))
@@ -680,7 +723,7 @@ enum nc_result nc_upload_file(struct nc_conn *c, const struct nc_upload *up)
 	r.headers = header(NULL, "Destination", dest);
 	r.headers = header_i64(r.headers, "OC-Total-Length", up->size);
 	r.headers = header_i64(r.headers, "X-OC-Mtime", up->mtime);
-	r.headers = curl_slist_append(r.headers, "Overwrite: T");
+	r.headers = curl_slist_append(r.headers, "Overwrite: F"); /* never replaces a file: 412 instead */
 	res = perform(&r);
 	req_done(&r);
 	return res;
@@ -752,6 +795,8 @@ const char *nc_result_name(enum nc_result r)
 		return "not-found";
 	case NC_CONFLICT:
 		return "conflict";
+	case NC_EXISTS:
+		return "exists";
 	case NC_LOCKED:
 		return "locked";
 	case NC_TOO_LARGE:

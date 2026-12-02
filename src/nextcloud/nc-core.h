@@ -152,6 +152,8 @@ struct nc_item {
 	int64_t mtime;      /* when hashed (seconds since 1970; 0 before) */
 	char sha256[65];    /* "" before hashing */
 	int64_t chunk_size; /* 0 before the upload started */
+	char etag[80];      /* the ETag Nextcloud gave the file CTD OBS created at target: only a file with this ETag is
+			       taken as ours (resumed, or removed after a failed check). "" until it exists */
 	enum nc_state state;
 	unsigned failures;
 	int64_t next_try; /* ms since 1970: don't try before */

@@ -14,13 +14,22 @@ the address.
 | Queued | OBS reports the file: when a recording stops, at each split of a split recording (the output's `file_changed`), or when a replay clip is saved. Only while signed in, and only for the kinds that are ticked. |
 | Settling | It waits until the file's size and time haven't changed for 10 s, so a file that OBS is still finishing (or remuxing) is never sent half-written. |
 | Hashing | It reads the file once for its SHA-256 and notes its size and time. |
-| Uploading | It sends it to `<folder>/<OBS profile>/<YYYY-MM-DD>/<file>`, with replay clips in a `Clips` folder there. If a file with that name is already there, it uses `name (2).ext`. Files under 5 MB go in one PUT. Bigger files go in 32 MB chunks (Nextcloud's chunked upload v2), which survive a cut, a crash or quitting: next time, only the missing chunks are sent. The file keeps its time on Nextcloud (`X-OC-Mtime`). |
+| Uploading | It sends it to `<folder>/<OBS profile>/<YYYY-MM-DD>/<file>`, with replay clips in a `Clips` folder there. If a file with that name is already there, or another queued file has claimed the name, it uses `name (2).ext`. An upload never replaces a file: the PUT says `If-None-Match: *` and the assembly says `Overwrite: F`, so if another device took the name in the meantime, CTD OBS picks the next free name. Files under 5 MB go in one PUT. Bigger files go in 32 MB chunks (Nextcloud's chunked upload v2), which survive a cut, a crash or quitting: next time, only the missing chunks are sent. The file keeps its time on Nextcloud (`X-OC-Mtime`). |
 | Check 1 | The size Nextcloud reports for the file must equal the local size. |
 | Check 2 | It reads the file back from Nextcloud and its SHA-256 must equal the local one: the same bytes, end to end. This downloads the file once. |
 | Offer | With **offer to delete** ticked (the default), CTD OBS lists the checked files and asks: **Move to Trash**, **Keep all on this computer**, or **Ask me later**. |
 
-If a check fails, CTD OBS removes its own wrong copy from Nextcloud and sends the file again. If a check fails twice, the
-file is marked failed and stays on this computer.
+CTD OBS keeps the ETag Nextcloud gives the file its upload created. It takes a file at the target as its own (after a
+crash, or for the checks) only if it still has that ETag. If another file is there by then, CTD OBS leaves it alone
+and sends its file again under another name.
+
+If a check fails, CTD OBS removes its own wrong copy from Nextcloud (`DELETE` with `If-Match` on that ETag, so never
+anyone else's file) and sends the file again. If a check fails twice, the file is marked failed, its wrong copy is
+removed, and the local file stays on this computer.
+
+A network or server problem is retried by itself: after 5 s, then doubling up to 10 minutes, or after the server's
+`Retry-After`. The section shows the reason, and **Try again now** skips the wait. A file that was already hashed
+isn't read again for a retry.
 
 ## Deleting the local copy: the rules
 
@@ -51,7 +60,11 @@ during a stream, which only makes sense when the connection has plenty to spare.
   profile, a URL or the log. Requests send it only in the `Authorization` header, over https; `http://` is accepted
   only for a Nextcloud on this computer. Certificates are checked, redirects are never followed, and the sign-in's
   answers must come from the server the person typed.
-- **Sign out** revokes it on the server, then removes it from the keychain.
+- **Sign out** stops a transfer in progress at once, revokes the password on the server, then removes it from the
+  keychain. If CTD OBS quits first, or the server can't be reached, the sign-out is finished at the next start
+  (`nextcloud.json` names the server and login to revoke; the password stays in the keychain until then).
+- A sign-in that doesn't complete (the person cancelled, the account couldn't be read, the keychain refused) revokes
+  the app password it got, so none is left on the server unused.
 - If Nextcloud refuses it (401), uploads stop and the section asks the person to sign in again. Queued files wait.
 - On macOS, a CTD OBS build signed differently from the one that stored the password (an ad-hoc signed test build
   after an update) may make macOS ask once whether CTD OBS may read it.
@@ -60,8 +73,8 @@ during a stream, which only makes sense when the connection has plenty to spare.
 
 | File (CTD settings folder) | Holds |
 |---|---|
-| `nextcloud.json` | server, login name, user id, display name, folder, the four options |
-| `nextcloud-queue.json` | the queue: each file's path, target, size, time, SHA-256, chunk size and state. It is written before each step, so a crash or a quit resumes. Finished entries are dropped after 7 days. |
+| `nextcloud.json` | server, login name, user id, display name, folder, the four options; a pending sign-out (server and login only) |
+| `nextcloud-queue.json` | the queue: each file's path, target, size, time, SHA-256, chunk size, ETag and state. It is written before each step, so a crash or a quit resumes. Finished entries are dropped after 7 days. |
 
 ## Code
 
@@ -74,7 +87,8 @@ during a stream, which only makes sense when the connection has plenty to spare.
 | `src/ui/nextcloud-section.cpp` | the Settings ▸ CTD group and the delete offer |
 
 Threads: OBS's events only add files to the queue. Everything that touches the network or reads a whole file runs on
-one worker thread (`ctd-nextcloud`). The UI never waits on it.
+one worker thread (`ctd-nextcloud`). The UI never waits on it. The queue's lock is never held across a network call,
+a file read or a write to disk.
 
 ## Not in v1
 

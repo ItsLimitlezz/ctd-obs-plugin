@@ -3,7 +3,12 @@
  *
  * Threads: OBS's frontend events (UI thread) and the recording output's "file_changed" signal (the muxer's thread)
  * only add files to the queue. Everything that touches the network or reads a whole file runs on the one worker
- * thread, with nc.lock released. The lock guards everything in `nc` and is never held across a call that can block.
+ * thread. nc.lock guards everything in `nc` and is never held across anything that can block: no network, no file
+ * reads, no fsync. Saving the journal and the settings takes io_lock (always before nc.lock), copies the state under
+ * nc.lock, then writes with nc.lock released.
+ *
+ * Files on Nextcloud: uploads never replace a file (If-None-Match / Overwrite: F). CTD OBS takes a file at its target
+ * as its own only if it has the ETag CTD OBS's own upload got, and only deletes (If-Match) that exact file.
  */
 
 #include "nextcloud.h"
@@ -31,6 +36,8 @@
 #define LOGIN_FLOW_MS (20 * 60 * 1000)
 #define MISSING_GIVE_UP_MS (2 * 60 * 1000) /* a file that doesn't appear (remux, a moved folder) */
 #define MAX_CHECK_FAILURES 2               /* the two checks failed this often: give up, keep the local copy */
+#define REVOKE_RETRY_MS 60000
+#define MAX_WAIT_MS 600000 /* nc_retry_ms's longest wait */
 
 struct nc_queued {
 	struct nc_item it;
@@ -42,6 +49,7 @@ struct nc_queued {
 
 static struct {
 	pthread_mutex_t lock;
+	pthread_mutex_t io_lock; /* saving files; taken before lock */
 	pthread_t thread;
 	bool thread_started;
 	os_event_t *wake;
@@ -51,6 +59,7 @@ static struct {
 	char server[512], login[256], user[256], display[256], folder[512];
 	bool recordings, replays, pause_live, ask_delete;
 	char password[256];
+	uint64_t cred_gen; /* changes when the account does: work for the old one stops */
 
 	/* signing in */
 	enum nextcloud_login login_state;
@@ -58,13 +67,15 @@ static struct {
 	struct nc_login flow;
 	int64_t flow_deadline, flow_next_poll;
 	char message[300];
-	/* signing out: revoked in the background */
-	bool revoke_pending;
+	/* signing out: revoked in the background; server and login are saved so a quit doesn't skip it (the password
+	 * stays in the keychain until then) */
 	char revoke_server[512], revoke_login[256], revoke_password[256];
+	int64_t revoke_next;
 
 	/* the queue */
 	struct nc_queued *items;
 	size_t n, cap;
+	uint64_t offers_seq;
 	char active_name[256];
 	int active_step, active_percent;
 	char made_dir[1024]; /* the last folder made on Nextcloud, so each file doesn't MKCOL it again */
@@ -77,6 +88,8 @@ static struct {
 	/* is anything streaming? (checked at most once a second) */
 	bool live;
 	int64_t live_checked;
+
+	bool journal_dirty; /* changed on a thread that must not wait on a disk: the worker saves it */
 
 	uint64_t seq;
 	void (*notify)(void *);
@@ -98,7 +111,6 @@ static void copy(char *out, size_t size, const char *s)
 	snprintf(out, size, "%s", s ? s : "");
 }
 
-/* call with nc.lock held; returns the callback to run once it is released */
 static void changed_locked(void)
 {
 	nc.seq++;
@@ -121,7 +133,7 @@ static void account_key(char *out, size_t size, const char *login, const char *s
 
 /* ---- settings and journal ------------------------------------------------------------------------------------ */
 
-static void save_settings_locked(void)
+static obs_data_t *settings_data_locked(void)
 {
 	obs_data_t *d = obs_data_create();
 	obs_data_set_string(d, "server", nc.server);
@@ -133,11 +145,44 @@ static void save_settings_locked(void)
 	obs_data_set_bool(d, "replays", nc.replays);
 	obs_data_set_bool(d, "pause_live", nc.pause_live);
 	obs_data_set_bool(d, "ask_delete", nc.ask_delete);
-	char *path = ctd_settings_path(SETTINGS_FILE);
-	if (path && !obs_data_save_json_safe(d, path, "tmp", "bak"))
-		blog(LOG_WARNING, "[CTD] nextcloud: couldn't save %s", SETTINGS_FILE);
-	bfree(path);
-	obs_data_release(d);
+	obs_data_set_string(d, "revoke_server", nc.revoke_server);
+	obs_data_set_string(d, "revoke_login", nc.revoke_login);
+	return d;
+}
+
+static char *journal_text_locked(void)
+{
+	struct nc_item *flat = nc.n ? bzalloc(sizeof(*flat) * nc.n) : NULL;
+	for (size_t i = 0; i < nc.n; i++)
+		flat[i] = nc.items[i].it; /* shallow: the strings stay owned by nc.items */
+	char *text = nc_journal_print(flat, nc.n);
+	bfree(flat);
+	return text;
+}
+
+/* Saves the settings and/or the journal: a snapshot under nc.lock, written without it. Never call with nc.lock held. */
+static void persist(bool settings, bool journal)
+{
+	pthread_mutex_lock(&nc.io_lock);
+	pthread_mutex_lock(&nc.lock);
+	obs_data_t *d = settings ? settings_data_locked() : NULL;
+	char *text = journal ? journal_text_locked() : NULL;
+	pthread_mutex_unlock(&nc.lock);
+	if (d) {
+		char *path = ctd_settings_path(SETTINGS_FILE);
+		if (!path || !obs_data_save_json_safe(d, path, "tmp", "bak"))
+			blog(LOG_WARNING, "[CTD] nextcloud: couldn't save %s", SETTINGS_FILE);
+		bfree(path);
+		obs_data_release(d);
+	}
+	if (journal) {
+		char *path = ctd_settings_path(JOURNAL_FILE);
+		if (!text || !path || !sfs_write_atomic(path, text, strlen(text)))
+			blog(LOG_WARNING, "[CTD] nextcloud: couldn't save the upload queue");
+		bfree(path);
+	}
+	free(text);
+	pthread_mutex_unlock(&nc.io_lock);
 }
 
 static void load_settings(void)
@@ -161,21 +206,9 @@ static void load_settings(void)
 	nc.replays = obs_data_get_bool(d, "replays");
 	nc.pause_live = obs_data_get_bool(d, "pause_live");
 	nc.ask_delete = obs_data_get_bool(d, "ask_delete");
+	copy(nc.revoke_server, sizeof(nc.revoke_server), obs_data_get_string(d, "revoke_server"));
+	copy(nc.revoke_login, sizeof(nc.revoke_login), obs_data_get_string(d, "revoke_login"));
 	obs_data_release(d);
-}
-
-static void save_journal_locked(void)
-{
-	struct nc_item *flat = nc.n ? bzalloc(sizeof(*flat) * nc.n) : NULL;
-	for (size_t i = 0; i < nc.n; i++)
-		flat[i] = nc.items[i].it; /* shallow: the strings stay owned by nc.items */
-	char *text = nc_journal_print(flat, nc.n);
-	bfree(flat);
-	char *path = ctd_settings_path(JOURNAL_FILE);
-	if (!text || !path || !sfs_write_atomic(path, text, strlen(text)))
-		blog(LOG_WARNING, "[CTD] nextcloud: couldn't save the upload queue");
-	free(text);
-	bfree(path);
 }
 
 static void load_journal(void)
@@ -190,8 +223,12 @@ static void load_journal(void)
 			nc_journal_prune(items, &n, wall_ms());
 			nc.items = n ? bzalloc(sizeof(*nc.items) * n) : NULL;
 			nc.cap = nc.n = n;
+			const int64_t latest = wall_ms() + MAX_WAIT_MS;
 			for (size_t i = 0; i < n; i++) {
 				nc.items[i].it = items[i];
+				/* a clock that jumped back must not leave a file waiting for days */
+				if (nc.items[i].it.next_try > latest)
+					nc.items[i].it.next_try = 0;
 				/* a file that was settling is looked at again from the start */
 				nc.items[i].since = now_ms();
 				nc.items[i].seen_size = -2;
@@ -246,11 +283,20 @@ static bool paused_now(void)
 	return pause && is_live();
 }
 
-/* curl's interrupt for file work: stop, or the stream started */
+/* curl's interrupt for file work (opaque: the account generation the work started with): stop, the stream started,
+ * or the person signed out */
 static int interrupt_cb(void *opaque)
 {
-	(void)opaque;
-	return nc.stop || paused_now();
+	if (nc.stop)
+		return 1;
+	if (opaque) {
+		pthread_mutex_lock(&nc.lock);
+		const bool other = nc.cred_gen != *(const uint64_t *)opaque;
+		pthread_mutex_unlock(&nc.lock);
+		if (other)
+			return 1;
+	}
+	return paused_now();
 }
 
 /* for signing in and out: only quitting stops it (a sign-in during a stream is fine, it's tiny) */
@@ -270,6 +316,24 @@ static struct nc_queued *find_locked(const char *id)
 	return NULL;
 }
 
+static bool in_progress(enum nc_state s)
+{
+	return s == NC_ST_SETTLING || s == NC_ST_QUEUED || s == NC_ST_HASHING || s == NC_ST_UPLOADING ||
+	       s == NC_ST_VERIFYING;
+}
+
+/* another unfinished item already claimed this target (two recordings with the same name) */
+static bool target_taken_locked(const char *target, const char *id)
+{
+	for (size_t i = 0; i < nc.n; i++) {
+		const struct nc_item *it = &nc.items[i].it;
+		if (strcmp(it->id, id) != 0 && (in_progress(it->state) || it->state == NC_ST_VERIFIED) &&
+		    it->chunk_size > 0 && strcmp(it->target, target) == 0)
+			return true;
+	}
+	return false;
+}
+
 static void local_date(char out[11])
 {
 	time_t t = time(NULL);
@@ -282,7 +346,8 @@ static void local_date(char out[11])
 	strftime(out, 11, "%Y-%m-%d", &tm);
 }
 
-static void enqueue(const char *path, enum nc_kind kind, const char *profile)
+/* may_wait: the caller may wait on the disk (the UI thread); the muxer's thread may not */
+static void enqueue(const char *path, enum nc_kind kind, const char *profile, bool may_wait)
 {
 	if (!path || !*path)
 		return;
@@ -296,10 +361,12 @@ static void enqueue(const char *path, enum nc_kind kind, const char *profile)
 		pthread_mutex_unlock(&nc.lock);
 		return;
 	}
+	/* already on its way (a split file reported twice). A finished or failed entry for the same path doesn't
+	 * count: with "overwrite if exists" that is a new recording, and the old entry notices it changed. */
 	for (size_t i = 0; i < nc.n; i++)
-		if (!nc_state_done(nc.items[i].it.state) && strcmp(nc.items[i].it.path, path) == 0) {
+		if (in_progress(nc.items[i].it.state) && strcmp(nc.items[i].it.path, path) == 0) {
 			pthread_mutex_unlock(&nc.lock);
-			return; /* already queued (a split file seen twice) */
+			return;
 		}
 	char target[2048];
 	if (!nc_target_path(nc.folder, profile, date, kind, nc_base_name(path), target, sizeof(target))) {
@@ -322,12 +389,15 @@ static void enqueue(const char *path, enum nc_kind kind, const char *profile)
 	e->it.added = wall_ms();
 	e->since = now_ms();
 	e->seen_size = -2;
-	save_journal_locked();
+	if (!may_wait)
+		nc.journal_dirty = true;
 	changed_locked();
 	pthread_mutex_unlock(&nc.lock);
 
 	blog(LOG_INFO, "[CTD] nextcloud: queued %s \"%s\"", kind == NC_KIND_REPLAY ? "replay clip" : "recording",
 	     nc_base_name(path));
+	if (may_wait)
+		persist(false, true);
 	os_event_signal(nc.wake);
 	notify();
 }
@@ -343,7 +413,7 @@ static void on_file_changed(void *data, calldata_t *cd)
 	nc.rec_current = next ? strdup(next) : NULL;
 	char *profile = nc.rec_profile ? strdup(nc.rec_profile) : NULL;
 	pthread_mutex_unlock(&nc.lock);
-	enqueue(finished, NC_KIND_RECORDING, profile); /* the file that was just finished */
+	enqueue(finished, NC_KIND_RECORDING, profile, false); /* the file that was just finished */
 	free(finished);
 	free(profile);
 }
@@ -371,27 +441,34 @@ static void recording_started(void)
 	bfree(profile);
 }
 
-static void recording_stopped(void)
+static void disconnect_recording(void)
 {
-	char *path = obs_frontend_get_last_recording();
 	pthread_mutex_lock(&nc.lock);
 	obs_output_t *out = nc.rec_output;
 	nc.rec_output = NULL;
-	char *profile = nc.rec_profile;
-	nc.rec_profile = NULL;
-	free(nc.rec_current);
-	nc.rec_current = NULL;
 	pthread_mutex_unlock(&nc.lock);
 	if (out) {
 		signal_handler_disconnect(obs_output_get_signal_handler(out), "file_changed", on_file_changed, NULL);
 		obs_output_release(out);
 	}
+}
+
+static void recording_stopped(void)
+{
+	char *path = obs_frontend_get_last_recording();
+	disconnect_recording();
+	pthread_mutex_lock(&nc.lock);
+	char *profile = nc.rec_profile;
+	nc.rec_profile = NULL;
+	free(nc.rec_current);
+	nc.rec_current = NULL;
+	pthread_mutex_unlock(&nc.lock);
 	if (!profile) {
 		char *p = obs_frontend_get_current_profile();
 		profile = p ? strdup(p) : NULL;
 		bfree(p);
 	}
-	enqueue(path, NC_KIND_RECORDING, profile);
+	enqueue(path, NC_KIND_RECORDING, profile, true);
 	free(profile);
 	bfree(path);
 }
@@ -409,7 +486,7 @@ static void frontend_event(enum obs_frontend_event event, void *data)
 	case OBS_FRONTEND_EVENT_REPLAY_BUFFER_SAVED: {
 		char *path = obs_frontend_get_last_replay();
 		char *profile = obs_frontend_get_current_profile();
-		enqueue(path, NC_KIND_REPLAY, profile);
+		enqueue(path, NC_KIND_REPLAY, profile, true);
 		bfree(path);
 		bfree(profile);
 		break;
@@ -429,6 +506,22 @@ static void frontend_event(enum obs_frontend_event event, void *data)
 }
 
 /* ---- the worker: signing in and out ------------------------------------------------------------------------------ */
+
+/* an app password nobody will use: revoke it, and forget it */
+static void discard_credentials(const char *server, const struct nc_credentials *cred, bool stored)
+{
+	struct nc_conn c = {.server = server,
+			    .login = cred->login,
+			    .password = cred->app_password,
+			    .interrupt = stop_cb};
+	const enum nc_result r = nc_revoke(&c);
+	blog(LOG_INFO, "[CTD] nextcloud: an unfinished sign-in's app password was revoked: %s", nc_result_name(r));
+	if (stored) {
+		char key[800];
+		account_key(key, sizeof(key), cred->login, server);
+		nc_secret_delete(key);
+	}
+}
 
 static void login_step(int64_t *wait)
 {
@@ -453,11 +546,11 @@ static void login_step(int64_t *wait)
 				nc.message[0] = '\0';
 			} else {
 				nc.login_state = nc.before_sign_in;
-				snprintf(nc.message, sizeof(nc.message), "%s",
-					 obs_module_text(r == NC_TLS          ? "Nextcloud.Error.Tls"
-							 : r == NC_BAD_ANSWER ? "Nextcloud.Error.NotNextcloud"
-							 : r == NC_NOT_FOUND  ? "Nextcloud.Error.NotNextcloud"
-									      : "Nextcloud.Error.Unreachable"));
+				copy(nc.message, sizeof(nc.message),
+				     obs_module_text(r == NC_TLS ? "Nextcloud.Error.Tls"
+						     : r == NC_BAD_ANSWER || r == NC_NOT_FOUND
+							     ? "Nextcloud.Error.NotNextcloud"
+							     : "Nextcloud.Error.Unreachable"));
 				blog(LOG_INFO, "[CTD] nextcloud: sign-in couldn't start: %s", nc_result_name(r));
 			}
 			changed_locked();
@@ -472,7 +565,7 @@ static void login_step(int64_t *wait)
 	if (t >= deadline) {
 		pthread_mutex_lock(&nc.lock);
 		if (nc.login_state == NEXTCLOUD_WAITING) {
-			nc.login_state = NEXTCLOUD_SIGNED_OUT;
+			nc.login_state = nc.before_sign_in;
 			copy(nc.message, sizeof(nc.message), obs_module_text("Nextcloud.Error.Timeout"));
 			memset(&nc.flow, 0, sizeof(nc.flow));
 			changed_locked();
@@ -508,10 +601,14 @@ static void login_step(int64_t *wait)
 			char key[800];
 			account_key(key, sizeof(key), cred.login, server);
 			stored = nc_secret_set(key, cred.app_password);
-			if (!stored)
-				nc_revoke(&c); /* don't leave an app password nobody can use */
+		}
+		if (r != NC_OK || !stored) {
+			discard_credentials(server, &cred, false); /* Login Flow hands it out once: don't leave it */
+			if (r == NC_OK)
+				r = NC_LOCAL_FILE; /* "the keychain" below */
 		}
 	}
+	bool kept = false;
 	pthread_mutex_lock(&nc.lock);
 	if (nc.login_state == NEXTCLOUD_WAITING && strcmp(nc.server, server) == 0) {
 		if (r == NC_OK && stored) {
@@ -519,30 +616,37 @@ static void login_step(int64_t *wait)
 			copy(nc.user, sizeof(nc.user), user);
 			copy(nc.display, sizeof(nc.display), display);
 			copy(nc.password, sizeof(nc.password), cred.app_password);
+			nc.cred_gen++;
 			nc.login_state = NEXTCLOUD_SIGNED_IN;
 			nc.message[0] = '\0';
 			nc.made_dir[0] = '\0';
-			save_settings_locked();
+			kept = true;
 			blog(LOG_INFO, "[CTD] nextcloud: signed in");
 		} else {
-			nc.login_state = NEXTCLOUD_SIGNED_OUT;
+			nc.login_state = nc.before_sign_in;
 			copy(nc.message, sizeof(nc.message),
-			     obs_module_text(r == NC_OK ? "Nextcloud.Error.Keychain" : "Nextcloud.Error.SignIn"));
-			blog(LOG_INFO, "[CTD] nextcloud: sign-in failed: %s%s", nc_result_name(r),
-			     r == NC_OK ? " (keychain)" : "");
+			     obs_module_text(r == NC_LOCAL_FILE ? "Nextcloud.Error.Keychain"
+								: "Nextcloud.Error.SignIn"));
+			blog(LOG_INFO, "[CTD] nextcloud: sign-in failed: %s", nc_result_name(r));
 		}
 		memset(&nc.flow, 0, sizeof(nc.flow));
 		changed_locked();
 	}
 	pthread_mutex_unlock(&nc.lock);
+	if (r == NC_OK && stored && !kept)
+		discard_credentials(server, &cred, true); /* cancelled meanwhile */
+	if (kept)
+		persist(true, false);
 	memset(&cred, 0, sizeof(cred));
 	notify();
 }
 
-static void revoke_step(void)
+static void revoke_step(int64_t *wait)
 {
 	pthread_mutex_lock(&nc.lock);
-	if (!nc.revoke_pending) {
+	if (!nc.revoke_login[0] || now_ms() < nc.revoke_next) {
+		if (nc.revoke_login[0] && nc.revoke_next - now_ms() < *wait)
+			*wait = nc.revoke_next - now_ms();
 		pthread_mutex_unlock(&nc.lock);
 		return;
 	}
@@ -550,19 +654,35 @@ static void revoke_step(void)
 	copy(server, sizeof(server), nc.revoke_server);
 	copy(login, sizeof(login), nc.revoke_login);
 	copy(password, sizeof(password), nc.revoke_password);
-	nc.revoke_pending = false;
-	memset(nc.revoke_password, 0, sizeof(nc.revoke_password));
 	pthread_mutex_unlock(&nc.lock);
 
-	if (password[0]) {
-		struct nc_conn c = {.server = server, .login = login, .password = password, .interrupt = stop_cb};
-		const enum nc_result r = nc_revoke(&c);
-		blog(LOG_INFO, "[CTD] nextcloud: signed out (app password revoked: %s)", nc_result_name(r));
-	}
 	char key[800];
 	account_key(key, sizeof(key), login, server);
-	nc_secret_delete(key);
+	if (!password[0])
+		nc_secret_get(key, password, sizeof(password)); /* after a restart */
+	enum nc_result r = NC_OK;
+	if (password[0]) {
+		struct nc_conn c = {.server = server, .login = login, .password = password, .interrupt = stop_cb};
+		r = nc_revoke(&c);
+		blog(LOG_INFO, "[CTD] nextcloud: signed out (app password revoked: %s)", nc_result_name(r));
+	}
 	memset(password, 0, sizeof(password));
+	if (r == NC_ABORTED)
+		return; /* quitting: the next start does it */
+	if (nc_result_transient(r)) {
+		pthread_mutex_lock(&nc.lock);
+		nc.revoke_next = now_ms() + REVOKE_RETRY_MS;
+		pthread_mutex_unlock(&nc.lock);
+		return;
+	}
+	nc_secret_delete(key);
+	pthread_mutex_lock(&nc.lock);
+	if (strcmp(nc.revoke_login, login) == 0 && strcmp(nc.revoke_server, server) == 0) {
+		nc.revoke_login[0] = nc.revoke_server[0] = '\0';
+		memset(nc.revoke_password, 0, sizeof(nc.revoke_password));
+	}
+	pthread_mutex_unlock(&nc.lock);
+	persist(true, false);
 }
 
 /* ---- the worker: files ------------------------------------------------------------------------------------------ */
@@ -573,7 +693,9 @@ struct work {
 	enum nc_state state;
 	int64_t size, mtime, chunk_size;
 	char sha256[65];
+	char etag[80];
 	unsigned failures;
+	uint64_t gen; /* the account it runs for */
 };
 
 static void set_active(const char *name, int step, int percent)
@@ -660,9 +782,9 @@ static void settle_items(int64_t *wait)
 	bfree(list);
 	if (any_change) {
 		pthread_mutex_lock(&nc.lock);
-		save_journal_locked();
 		changed_locked();
 		pthread_mutex_unlock(&nc.lock);
+		persist(false, true);
 		notify();
 	}
 }
@@ -691,7 +813,9 @@ static bool next_work(struct work *w, int64_t *wait)
 		w->mtime = it->mtime;
 		w->chunk_size = it->chunk_size;
 		memcpy(w->sha256, it->sha256, 65);
+		memcpy(w->etag, it->etag, sizeof(w->etag));
 		w->failures = it->failures;
+		w->gen = nc.cred_gen;
 		found = true;
 	}
 	pthread_mutex_unlock(&nc.lock);
@@ -710,12 +834,18 @@ static void finish(const struct work *w, enum nc_state state, const char *error,
 {
 	pthread_mutex_lock(&nc.lock);
 	struct nc_queued *e = find_locked(w->id);
-	if (e) {
+	if (e && in_progress(e->it.state)) {
+		/* the option is read here, under the lock: unticked meanwhile means keep, don't ask */
+		if (state == NC_ST_VERIFIED && !nc.ask_delete)
+			state = NC_ST_KEPT;
+		if ((e->it.state == NC_ST_VERIFIED) != (state == NC_ST_VERIFIED))
+			nc.offers_seq++;
 		e->it.state = state;
 		e->it.size = w->size;
 		e->it.mtime = w->mtime;
 		e->it.chunk_size = w->chunk_size;
 		memcpy(e->it.sha256, w->sha256, 65);
+		memcpy(e->it.etag, w->etag, sizeof(e->it.etag));
 		if (strcmp(e->it.target, w->target) != 0) {
 			free(e->it.target);
 			e->it.target = strdup(w->target);
@@ -732,13 +862,14 @@ static void finish(const struct work *w, enum nc_state state, const char *error,
 			e->since = now_ms();
 			e->seen_size = -2;
 		}
-		save_journal_locked();
 		changed_locked();
 	}
 	nc.active_name[0] = '\0';
 	nc.active_step = 0;
 	nc.active_percent = 0;
+	nc.journal_dirty = false; /* saved just below */
 	pthread_mutex_unlock(&nc.lock);
+	persist(false, true);
 	notify();
 }
 
@@ -758,6 +889,8 @@ static const char *error_text(enum nc_result r)
 		return obs_module_text("Nextcloud.Error.Locked");
 	case NC_FORBIDDEN:
 		return obs_module_text("Nextcloud.Error.Forbidden");
+	case NC_CONFLICT:
+		return obs_module_text("Nextcloud.Error.Conflict");
 	case NC_LOCAL_FILE:
 		return obs_module_text("Nextcloud.Item.Unreadable");
 	default:
@@ -766,10 +899,10 @@ static const char *error_text(enum nc_result r)
 }
 
 /* a refusal of the app password stops everything until the person signs in again */
-static void refused(void)
+static void refused(uint64_t gen)
 {
 	pthread_mutex_lock(&nc.lock);
-	if (nc.login_state == NEXTCLOUD_SIGNED_IN) {
+	if (nc.login_state == NEXTCLOUD_SIGNED_IN && nc.cred_gen == gen) {
 		nc.login_state = NEXTCLOUD_REFUSED;
 		copy(nc.message, sizeof(nc.message), obs_module_text("Nextcloud.Error.Refused"));
 		changed_locked();
@@ -779,15 +912,23 @@ static void refused(void)
 	notify();
 }
 
+static bool account_changed(const struct work *w)
+{
+	pthread_mutex_lock(&nc.lock);
+	const bool other = nc.cred_gen != w->gen;
+	pthread_mutex_unlock(&nc.lock);
+	return other;
+}
+
 /* a step's network problem: retried later, or the item fails */
 static void step_failed(struct work *w, enum nc_result r, int retry_after_s)
 {
-	if (r == NC_ABORTED) {
-		finish(w, w->state, "", false, 0); /* paused or quitting: picks up later, no failure */
+	if (r == NC_ABORTED || account_changed(w)) {
+		finish(w, w->state, "", false, 0); /* paused, quitting, signed out: picks up later, no failure */
 		return;
 	}
 	if (r == NC_AUTH) {
-		refused();
+		refused(w->gen);
 		finish(w, w->state, obs_module_text("Nextcloud.Error.Refused"), false, 0);
 		return;
 	}
@@ -830,6 +971,31 @@ static bool ensure_dir(struct nc_conn *c, const char *target, enum nc_result *r)
 	return true;
 }
 
+/* "a (3).mkv" -> "a.mkv": the name numbers are counted from (malloc'd) */
+static char *unnumbered(const char *target)
+{
+	char *out = strdup(target);
+	if (!out)
+		return NULL;
+	char *slash = strrchr(out, '/');
+	char *base = slash ? slash + 1 : out;
+	char *dot = strrchr(base, '.');
+	char *stem_end = dot && dot != base ? dot : base + strlen(base);
+	/* " (N)" right before the extension, N = 2..99 */
+	char *p = stem_end;
+	if (p - base >= 5 && p[-1] == ')') {
+		char *q = p - 2;
+		while (q > base && *q >= '0' && *q <= '9')
+			q--;
+		if (*q == '(' && q > base && q[-1] == ' ' && p - 1 - (q + 1) >= 1 && p - 1 - (q + 1) <= 2) {
+			const int k = atoi(q + 1);
+			if (k >= 2 && k <= 99)
+				memmove(q - 1, stem_end, strlen(stem_end) + 1);
+		}
+	}
+	return out;
+}
+
 /* "a.mkv" -> "a (2).mkv" (malloc'd) */
 static char *numbered(const char *target, int k)
 {
@@ -845,6 +1011,16 @@ static char *numbered(const char *target, int k)
 	return out;
 }
 
+/* back to claiming a name: something else is at the target */
+static void reclaim(struct nc_conn *c, struct work *w)
+{
+	if (w->chunk_size > 0)
+		nc_upload_abandon(c, w->id);
+	w->chunk_size = 0;
+	w->etag[0] = '\0';
+	finish(w, NC_ST_QUEUED, "", false, 0);
+}
+
 static void do_hash_and_claim(struct nc_conn *c, struct work *w)
 {
 	const char *name = nc_base_name(w->path);
@@ -853,46 +1029,58 @@ static void do_hash_and_claim(struct nc_conn *c, struct work *w)
 		finish(w, NC_ST_SETTLING, "", false, 0);
 		return;
 	}
-	set_active(name, 1, 0);
-	notify();
-	char sha[65];
-	int64_t hashed = 0;
-	if (!sha256_file(w->path, sha, &hashed, interrupt_cb, NULL)) {
-		if (nc.stop || paused_now())
-			finish(w, NC_ST_QUEUED, "", false, 0);
-		else
-			finish(w, NC_ST_FAILED, obs_module_text("Nextcloud.Item.Unreadable"), false, 0);
-		return;
+	/* hashed before (a retry after a network problem): unchanged, it isn't read again */
+	if (!w->sha256[0] || w->size != size0 || w->mtime != mtime0) {
+		set_active(name, 1, 0);
+		notify();
+		char sha[65];
+		int64_t hashed = 0;
+		if (!sha256_file(w->path, sha, &hashed, interrupt_cb, &w->gen)) {
+			if (nc.stop || paused_now() || account_changed(w))
+				finish(w, NC_ST_QUEUED, "", false, 0);
+			else
+				finish(w, NC_ST_FAILED, obs_module_text("Nextcloud.Item.Unreadable"), false, 0);
+			return;
+		}
+		if (!nc_file_stat(w->path, &size1, &mtime1) || size1 != size0 || mtime1 != mtime0 || hashed != size0) {
+			w->sha256[0] = '\0';
+			finish(w, NC_ST_SETTLING, "", false, 0); /* still being written */
+			return;
+		}
+		w->size = size0;
+		w->mtime = mtime0;
+		memcpy(w->sha256, sha, 65);
 	}
-	if (!nc_file_stat(w->path, &size1, &mtime1) || size1 != size0 || mtime1 != mtime0 || hashed != size0) {
-		finish(w, NC_ST_SETTLING, "", false, 0); /* still being written */
-		return;
-	}
-	w->size = size0;
-	w->mtime = mtime0;
-	memcpy(w->sha256, sha, 65);
 
-	/* claim a free name in the day's folder */
+	/* claim a free name in the day's folder: nothing on Nextcloud and no other queued file there */
 	enum nc_result r;
 	if (!ensure_dir(c, w->target, &r)) {
 		step_failed(w, r, c->retry_after_s);
 		return;
 	}
-	char *orig = strdup(w->target);
+	char *orig = unnumbered(w->target);
+	if (!orig) {
+		finish(w, NC_ST_FAILED, obs_module_text("Nextcloud.Error.NoName"), false, 0);
+		return;
+	}
+	free(w->target);
+	w->target = strdup(orig);
 	for (int k = 2;; k++) {
-		int64_t remote = -1;
-		r = nc_stat(c, w->target, &remote, NULL);
-		if (r == NC_NOT_FOUND)
-			break;
-		if (r != NC_OK || k > 99 || !orig) {
-			free(orig);
-			if (r != NC_OK)
+		pthread_mutex_lock(&nc.lock);
+		const bool taken = target_taken_locked(w->target, w->id);
+		pthread_mutex_unlock(&nc.lock);
+		if (!taken) {
+			int64_t remote = -1;
+			r = nc_stat(c, w->target, &remote, NULL, NULL);
+			if (r == NC_NOT_FOUND)
+				break;
+			if (r != NC_OK) {
+				free(orig);
 				step_failed(w, r, c->retry_after_s);
-			else
-				finish(w, NC_ST_FAILED, obs_module_text("Nextcloud.Error.NoName"), false, 0);
-			return;
+				return;
+			}
 		}
-		char *next = numbered(orig, k);
+		char *next = k <= 99 ? numbered(orig, k) : NULL;
 		if (!next) {
 			free(orig);
 			finish(w, NC_ST_FAILED, obs_module_text("Nextcloud.Error.NoName"), false, 0);
@@ -903,20 +1091,25 @@ static void do_hash_and_claim(struct nc_conn *c, struct work *w)
 	}
 	free(orig);
 	w->chunk_size = nc_chunk_size(w->size);
+	w->etag[0] = '\0';
 	finish(w, NC_ST_UPLOADING, "", false, 0);
 }
 
 static void do_upload(struct nc_conn *c, struct work *w)
 {
 	const char *name = nc_base_name(w->path);
-	/* after a crash right after the server assembled it, it may be there already: check it instead of resending */
+	/* something at the target already: ours only with our ETag (a crash right after the server assembled it) */
 	int64_t remote = -1;
-	enum nc_result r = nc_stat(c, w->target, &remote, NULL);
-	if (r == NC_OK && remote == w->size) {
-		finish(w, NC_ST_VERIFYING, "", false, 0);
+	char etag[80];
+	enum nc_result r = nc_stat(c, w->target, &remote, NULL, etag);
+	if (r == NC_OK) {
+		if (w->etag[0] && strcmp(etag, w->etag) == 0 && remote == w->size)
+			finish(w, NC_ST_VERIFYING, "", false, 0);
+		else
+			reclaim(c, w); /* someone else's file took the name: never replaced */
 		return;
 	}
-	if (r != NC_OK && r != NC_NOT_FOUND) {
+	if (r != NC_NOT_FOUND) {
 		step_failed(w, r, c->retry_after_s);
 		return;
 	}
@@ -936,16 +1129,24 @@ static void do_upload(struct nc_conn *c, struct work *w)
 				     .progress = on_progress,
 				     .opaque = &p};
 	r = nc_upload_file(c, &up);
+	int64_t now_size = -1, now_mtime = 0;
+	const bool there = nc_file_stat(w->path, &now_size, &now_mtime);
 	switch (r) {
 	case NC_OK:
+		copy(w->etag, sizeof(w->etag), c->etag);
 		blog(LOG_INFO, "[CTD] nextcloud: sent \"%s\" (%lld bytes); checking it", name, (long long)w->size);
 		finish(w, NC_ST_VERIFYING, "", false, 0);
 		return;
+	case NC_EXISTS:
+		reclaim(c, w); /* the name was taken between the claim and now */
+		return;
 	case NC_CHANGED:
+	changed:
 		nc_upload_abandon(c, w->id);
 		w->sha256[0] = '\0';
 		w->chunk_size = 0;
 		w->size = -1;
+		w->etag[0] = '\0';
 		finish(w, NC_ST_SETTLING, "", false, 0);
 		return;
 	case NC_TOO_LARGE:
@@ -960,10 +1161,12 @@ static void do_upload(struct nc_conn *c, struct work *w)
 		}
 		return;
 	case NC_LOCAL_FILE:
-		if (!nc_file_stat(w->path, NULL, NULL)) {
+		if (!there) {
 			finish(w, NC_ST_FAILED, obs_module_text("Nextcloud.Item.Gone"), false, 0);
 			return;
 		}
+		if (now_size != w->size || now_mtime != w->mtime)
+			goto changed; /* it shrank or was rewritten while being read */
 		break;
 	default:
 		break;
@@ -976,18 +1179,32 @@ static void do_verify(struct nc_conn *c, struct work *w)
 	const char *name = nc_base_name(w->path);
 	set_active(name, 3, 0);
 	notify();
-	/* check 1: the size Nextcloud reports */
+	/* check 1: the size Nextcloud reports, for our file (our ETag) */
 	int64_t remote = -1;
 	bool is_dir = false;
-	enum nc_result r = nc_stat(c, w->target, &remote, &is_dir);
-	enum nc_verify v;
-	char remote_sha[65] = "";
+	char etag[80];
+	enum nc_result r = nc_stat(c, w->target, &remote, &is_dir, etag);
 	if (r == NC_NOT_FOUND || (r == NC_OK && is_dir)) {
-		v = NC_VERIFY_MISSING;
-	} else if (r != NC_OK) {
+		blog(LOG_WARNING, "[CTD] nextcloud: \"%s\" isn't on Nextcloud any more; sending it again", name);
+		reclaim(c, w);
+		return;
+	}
+	if (r != NC_OK) {
 		step_failed(w, r, c->retry_after_s);
 		return;
-	} else if (remote != w->size) {
+	}
+	if (w->etag[0] && strcmp(etag, w->etag) != 0) {
+		/* another file is there now (another device): ours is gone or replaced. Never touch it. */
+		blog(LOG_WARNING,
+		     "[CTD] nextcloud: \"%s\" on Nextcloud was replaced by another file; sending it again "
+		     "under another name",
+		     name);
+		reclaim(c, w);
+		return;
+	}
+	enum nc_verify v;
+	char remote_sha[65] = "";
+	if (remote != w->size) {
 		v = NC_VERIFY_SIZE;
 	} else {
 		/* check 2: the same bytes, read back */
@@ -1002,33 +1219,33 @@ static void do_verify(struct nc_conn *c, struct work *w)
 	}
 
 	if (v == NC_VERIFY_OK) {
-		pthread_mutex_lock(&nc.lock);
-		const bool ask = nc.ask_delete;
-		pthread_mutex_unlock(&nc.lock);
 		blog(LOG_INFO, "[CTD] nextcloud: \"%s\" is on Nextcloud and checked (size and SHA-256)", name);
-		finish(w, ask ? NC_ST_VERIFIED : NC_ST_KEPT, "", false, 0);
+		finish(w, NC_ST_VERIFIED, "", false, 0); /* KEPT when the offer is off (decided in finish) */
 		return;
 	}
-	blog(LOG_WARNING, "[CTD] nextcloud: \"%s\": Nextcloud's copy doesn't match (%s); sending it again", name,
-	     v == NC_VERIFY_SIZE   ? "size"
-	     : v == NC_VERIFY_HASH ? "SHA-256"
-				   : "missing");
+	blog(LOG_WARNING, "[CTD] nextcloud: \"%s\": Nextcloud's copy doesn't match (%s)", name,
+	     v == NC_VERIFY_SIZE ? "size" : "SHA-256");
 	pthread_mutex_lock(&nc.lock);
 	struct nc_queued *e = find_locked(w->id);
 	const int fails = e ? ++e->check_failures : MAX_CHECK_FAILURES;
 	pthread_mutex_unlock(&nc.lock);
-	if (fails >= MAX_CHECK_FAILURES) {
+	/* our own wrong copy goes, only if it is still exactly the file our upload made */
+	bool removed = false;
+	if (w->etag[0]) {
+		r = nc_delete(c, w->target, w->etag);
+		removed = r == NC_OK || r == NC_NOT_FOUND;
+		if (!removed && r != NC_EXISTS) {
+			step_failed(w, r, c->retry_after_s);
+			return;
+		}
+	}
+	if (fails >= MAX_CHECK_FAILURES || !removed) {
 		finish(w, NC_ST_FAILED, obs_module_text("Nextcloud.Item.Mismatch"), false, 0);
 		return;
 	}
-	/* our own copy at that name is wrong: remove it and send the file again */
-	r = nc_delete(c, w->target);
-	if (r != NC_OK && r != NC_NOT_FOUND) {
-		step_failed(w, r, c->retry_after_s);
-		return;
-	}
 	nc_upload_abandon(c, w->id);
-	finish(w, NC_ST_UPLOADING, "", false, 0);
+	w->etag[0] = '\0';
+	finish(w, NC_ST_UPLOADING, "", false, 0); /* sent again under the same name, now free */
 }
 
 static void *worker(void *param)
@@ -1037,7 +1254,13 @@ static void *worker(void *param)
 	os_set_thread_name("ctd-nextcloud");
 	while (!nc.stop) {
 		int64_t wait = 30000;
-		revoke_step();
+		pthread_mutex_lock(&nc.lock);
+		const bool dirty = nc.journal_dirty;
+		nc.journal_dirty = false;
+		pthread_mutex_unlock(&nc.lock);
+		if (dirty)
+			persist(false, true);
+		revoke_step(&wait);
 		login_step(&wait);
 		settle_items(&wait);
 
@@ -1056,7 +1279,8 @@ static void *worker(void *param)
 					    .login = login,
 					    .password = password,
 					    .user = user,
-					    .interrupt = interrupt_cb};
+					    .interrupt = interrupt_cb,
+					    .opaque = &w.gen};
 			switch (w.state) {
 			case NC_ST_QUEUED:
 			case NC_ST_HASHING:
@@ -1102,25 +1326,20 @@ void nextcloud_status_get(struct nextcloud_status *out)
 	out->replays = nc.replays;
 	out->pause_live = nc.pause_live;
 	out->ask_delete = nc.ask_delete;
+	out->offers_seq = nc.offers_seq;
 	for (size_t i = 0; i < nc.n; i++) {
 		const struct nc_item *it = &nc.items[i].it;
-		switch (it->state) {
-		case NC_ST_SETTLING:
-		case NC_ST_QUEUED:
-		case NC_ST_HASHING:
-		case NC_ST_UPLOADING:
-		case NC_ST_VERIFYING:
+		if (in_progress(it->state)) {
 			out->waiting++;
-			break;
-		case NC_ST_VERIFIED:
+			if (it->failures > 0) {
+				out->retrying++;
+				copy(out->retry_message, sizeof(out->retry_message), it->error);
+			}
+		} else if (it->state == NC_ST_VERIFIED) {
 			out->offers++;
-			break;
-		case NC_ST_FAILED:
+		} else if (it->state == NC_ST_FAILED) {
 			out->failed++;
 			copy(out->failed_message, sizeof(out->failed_message), it->error);
-			break;
-		default:
-			break;
 		}
 	}
 	out->paused_live = out->waiting > 0 && nc.pause_live && live;
@@ -1179,21 +1398,29 @@ void nextcloud_cancel_sign_in(void)
 
 void nextcloud_sign_out(void)
 {
+	char drop_key[800] = "";
 	pthread_mutex_lock(&nc.lock);
 	if (nc.login[0]) {
-		nc.revoke_pending = true;
+		/* an earlier sign-out still waiting to be revoked: forget that password here at least */
+		if (nc.revoke_login[0] &&
+		    (strcmp(nc.revoke_login, nc.login) != 0 || strcmp(nc.revoke_server, nc.server) != 0))
+			account_key(drop_key, sizeof(drop_key), nc.revoke_login, nc.revoke_server);
 		copy(nc.revoke_server, sizeof(nc.revoke_server), nc.server);
 		copy(nc.revoke_login, sizeof(nc.revoke_login), nc.login);
 		copy(nc.revoke_password, sizeof(nc.revoke_password), nc.password);
+		nc.revoke_next = 0;
 	}
 	memset(nc.password, 0, sizeof(nc.password));
 	nc.login[0] = nc.user[0] = nc.display[0] = '\0';
+	nc.cred_gen++; /* the transfer in progress stops within a second */
 	nc.login_state = NEXTCLOUD_SIGNED_OUT;
 	nc.message[0] = '\0';
 	memset(&nc.flow, 0, sizeof(nc.flow));
-	save_settings_locked();
 	changed_locked();
 	pthread_mutex_unlock(&nc.lock);
+	if (drop_key[0])
+		nc_secret_delete(drop_key);
+	persist(true, false); /* the pending revoke survives a quit */
 	os_event_signal(nc.wake);
 	notify();
 }
@@ -1203,12 +1430,14 @@ void nextcloud_set_folder(const char *folder)
 	char clean[512];
 	nc_clean_folder(folder, clean, sizeof(clean));
 	pthread_mutex_lock(&nc.lock);
-	if (strcmp(nc.folder, clean) != 0) {
+	const bool differs = strcmp(nc.folder, clean) != 0;
+	if (differs) {
 		copy(nc.folder, sizeof(nc.folder), clean);
-		save_settings_locked();
 		changed_locked();
 	}
 	pthread_mutex_unlock(&nc.lock);
+	if (differs)
+		persist(true, false);
 	notify();
 }
 
@@ -1221,12 +1450,13 @@ void nextcloud_set_options(bool recordings, bool replays, bool pause_live, bool 
 	nc.ask_delete = ask_delete;
 	if (!ask_delete) /* offers already made: keep those files, don't ask */
 		for (size_t i = 0; i < nc.n; i++)
-			if (nc.items[i].it.state == NC_ST_VERIFIED)
+			if (nc.items[i].it.state == NC_ST_VERIFIED) {
 				nc.items[i].it.state = NC_ST_KEPT;
-	save_settings_locked();
-	save_journal_locked();
+				nc.offers_seq++;
+			}
 	changed_locked();
 	pthread_mutex_unlock(&nc.lock);
+	persist(true, true);
 	os_event_signal(nc.wake);
 	notify();
 }
@@ -1237,9 +1467,11 @@ void nextcloud_retry(void)
 	for (size_t i = 0; i < nc.n; i++) {
 		struct nc_queued *e = &nc.items[i];
 		if (e->it.state == NC_ST_FAILED) {
+			/* from the start; the name is claimed again (from the original, not "a (2) (3)") */
 			e->it.state = NC_ST_SETTLING;
 			e->it.sha256[0] = '\0';
 			e->it.chunk_size = 0;
+			e->it.etag[0] = '\0';
 			e->it.size = -1;
 			e->it.error[0] = '\0';
 			e->check_failures = 0;
@@ -1250,9 +1482,9 @@ void nextcloud_retry(void)
 		e->it.failures = 0;
 		e->it.next_try = 0;
 	}
-	save_journal_locked();
 	changed_locked();
 	pthread_mutex_unlock(&nc.lock);
+	persist(false, true);
 	os_event_signal(nc.wake);
 	notify();
 }
@@ -1306,16 +1538,20 @@ bool nextcloud_offer_still_valid(const char *id)
 
 void nextcloud_offer_answered(const char *id, bool deleted)
 {
+	bool changed = false;
 	pthread_mutex_lock(&nc.lock);
 	struct nc_queued *e = find_locked(id);
 	if (e && e->it.state == NC_ST_VERIFIED) {
 		e->it.state = deleted ? NC_ST_DELETED : NC_ST_KEPT;
+		nc.offers_seq++;
 		blog(LOG_INFO, "[CTD] nextcloud: \"%s\": local copy %s", nc_base_name(e->it.path),
 		     deleted ? "moved to the trash" : "kept");
-		save_journal_locked();
 		changed_locked();
+		changed = true;
 	}
 	pthread_mutex_unlock(&nc.lock);
+	if (changed)
+		persist(false, true);
 	notify();
 }
 
@@ -1324,6 +1560,7 @@ void nextcloud_offer_answered(const char *id, bool deleted)
 void nextcloud_init(void)
 {
 	pthread_mutex_init(&nc.lock, NULL);
+	pthread_mutex_init(&nc.io_lock, NULL);
 	os_event_init(&nc.wake, OS_EVENT_TYPE_AUTO);
 	char *dir = ctd_settings_path("");
 	if (dir) {
@@ -1338,31 +1575,36 @@ void nextcloud_init(void)
 	if (nc.server[0] && nc.login[0]) {
 		char key[800];
 		account_key(key, sizeof(key), nc.login, nc.server);
-		/* the keychain may ask the person on macOS the first time after an update: not on the UI thread's
-		 * critical path, but at load it's acceptable (like OBS reading its own settings) */
-		if (nc_secret_get(key, nc.password, sizeof(nc.password)))
+		if (nc_secret_get(key, nc.password, sizeof(nc.password))) {
 			nc.login_state = NEXTCLOUD_SIGNED_IN;
-		else {
+		} else {
 			nc.login_state = NEXTCLOUD_REFUSED; /* the address is known; the password is gone */
 			copy(nc.message, sizeof(nc.message), obs_module_text("Nextcloud.Error.SignInAgain"));
 		}
 	}
+	nc.cred_gen = 1;
 	load_journal();
 	nc.seq = 1;
 
 	obs_frontend_add_event_callback(frontend_event, NULL);
 	if (pthread_create(&nc.thread, NULL, worker, NULL) == 0)
 		nc.thread_started = true;
-	blog(LOG_INFO, "[CTD] nextcloud: %s, %zu file(s) in the upload queue",
+	blog(LOG_INFO, "[CTD] nextcloud: %s, %zu file(s) in the upload queue%s",
 	     nc.login_state == NEXTCLOUD_SIGNED_IN ? "signed in"
 	     : nc.login_state == NEXTCLOUD_REFUSED ? "signed out (sign in again)"
 						   : "not set up",
-	     nc.n);
+	     nc.n, nc.revoke_login[0] ? ", a sign-out to finish" : "");
 }
 
 void nextcloud_shutdown(void)
 {
+	/* nothing new comes in from here on */
 	obs_frontend_remove_event_callback(frontend_event, NULL);
+	disconnect_recording();
+	pthread_mutex_lock(&nc.lock);
+	nc.notify = NULL;
+	pthread_mutex_unlock(&nc.lock);
+
 	nc.stop = true;
 	if (nc.wake)
 		os_event_signal(nc.wake);
@@ -1370,11 +1612,9 @@ void nextcloud_shutdown(void)
 		pthread_join(nc.thread, NULL);
 	nc.thread_started = false;
 
+	persist(true, true);
+
 	pthread_mutex_lock(&nc.lock);
-	obs_output_t *out = nc.rec_output;
-	nc.rec_output = NULL;
-	nc.notify = NULL;
-	save_journal_locked();
 	for (size_t i = 0; i < nc.n; i++)
 		nc_item_free(&nc.items[i].it);
 	bfree(nc.items);
@@ -1386,11 +1626,8 @@ void nextcloud_shutdown(void)
 	memset(nc.password, 0, sizeof(nc.password));
 	memset(nc.revoke_password, 0, sizeof(nc.revoke_password));
 	pthread_mutex_unlock(&nc.lock);
-	if (out) {
-		signal_handler_disconnect(obs_output_get_signal_handler(out), "file_changed", on_file_changed, NULL);
-		obs_output_release(out);
-	}
 	os_event_destroy(nc.wake);
 	nc.wake = NULL;
 	pthread_mutex_destroy(&nc.lock);
+	pthread_mutex_destroy(&nc.io_lock);
 }

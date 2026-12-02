@@ -95,6 +95,8 @@ static void progress(void *opaque, int64_t done, int64_t total)
 	(void)total;
 }
 
+static char last_etag[80]; /* the ETag of the file the last upload created */
+
 static enum nc_result upload(struct nc_conn *c, const char *path, const char *target, const char *id,
 			     const char sha[65], int64_t size, int64_t mtime)
 {
@@ -109,6 +111,7 @@ static enum nc_result upload(struct nc_conn *c, const char *path, const char *ta
 				     .progress = progress,
 				     .opaque = &seen};
 	const enum nc_result r = nc_upload_file(c, &up);
+	snprintf(last_etag, sizeof(last_etag), "%s", r == NC_OK ? c->etag : "");
 	printf("     upload %s: %s (progress up to %lld of %lld)\n", target, nc_result_name(r), (long long)seen,
 	       (long long)size);
 	return r;
@@ -119,7 +122,7 @@ static enum nc_verify verify(struct nc_conn *c, const char *target, const char *
 {
 	int64_t remote_size = -1;
 	bool is_dir = false;
-	if (nc_stat(c, target, &remote_size, &is_dir) != NC_OK || is_dir)
+	if (nc_stat(c, target, &remote_size, &is_dir, NULL) != NC_OK || is_dir)
 		return NC_VERIFY_MISSING;
 	if (remote_size != local_size)
 		return NC_VERIFY_SIZE;
@@ -178,8 +181,8 @@ int main(int argc, char **argv)
 	CHECK(nc_mkdirs(&c, dir) == NC_OK); /* again: they exist, fine */
 	bool is_dir = false;
 	int64_t sz = -1;
-	CHECK(nc_stat(&c, "CTD OBS/Sunday Service/2026-12-02", &sz, &is_dir) == NC_OK && is_dir);
-	CHECK(nc_stat(&c, "CTD OBS/nothing.mkv", &sz, &is_dir) == NC_NOT_FOUND);
+	CHECK(nc_stat(&c, "CTD OBS/Sunday Service/2026-12-02", &sz, &is_dir, NULL) == NC_OK && is_dir);
+	CHECK(nc_stat(&c, "CTD OBS/nothing.mkv", &sz, &is_dir, NULL) == NC_NOT_FOUND);
 
 	/* ---- a small file: one PUT ---- */
 	char sha_small[65], sha_big[65];
@@ -189,6 +192,15 @@ int main(int argc, char **argv)
 	CHECK(upload(&c, small, target_small, "00000000000000000000000000000001", sha_small, size_small, mtime_small) ==
 	      NC_OK);
 	CHECK(verify(&c, target_small, sha_small, size_small) == NC_VERIFY_OK);
+	/* the ETag CTD OBS records is the one Nextcloud reports for the file */
+	char small_etag[80], seen_etag[80];
+	snprintf(small_etag, sizeof(small_etag), "%s", last_etag);
+	CHECK(small_etag[0] != '\0');
+	CHECK(nc_stat(&c, target_small, &sz, NULL, seen_etag) == NC_OK && strcmp(seen_etag, small_etag) == 0);
+	/* uploads never replace a file: another upload to the same name is refused (one PUT, and chunked) */
+	CHECK(upload(&c, small, target_small, "00000000000000000000000000000003", sha_small, size_small, mtime_small) ==
+	      NC_EXISTS);
+	CHECK(nc_stat(&c, target_small, &sz, NULL, seen_etag) == NC_OK && strcmp(seen_etag, small_etag) == 0);
 
 	/* ---- a big file in chunks, cut off halfway through the second chunk ---- */
 	CHECK(sha256_file(big, sha_big, &size_big, NULL, NULL));
@@ -214,6 +226,15 @@ int main(int argc, char **argv)
 	CHECK(got_mtime && strcmp(got_mtime, mt) == 0); /* the recording keeps its time on Nextcloud */
 	cj_free(st);
 	CHECK(verify(&c, target_big, sha_big, size_big) == NC_VERIFY_OK);
+	CHECK(last_etag[0] != '\0');
+	{
+		char big_etag[80];
+		CHECK(nc_stat(&c, target_big, &sz, NULL, big_etag) == NC_OK && strcmp(big_etag, last_etag) == 0);
+		CHECK(upload(&c, big, target_small, "0123456789abcdef0123456789abcde0", sha_big, size_big, mtime_big) ==
+		      NC_EXISTS); /* the chunks go up, the assembly refuses to replace the small file */
+		CHECK(remote_size_in_state(server, target_small) == size_small);
+		CHECK(nc_upload_abandon(&c, "0123456789abcdef0123456789abcde0") == NC_OK);
+	}
 
 	/* ---- check 2 catches different bytes of the same size ---- */
 	char *esc = curl_easy_escape(NULL, target_big, 0);
@@ -222,8 +243,15 @@ int main(int argc, char **argv)
 	free(plain("POST", ctl));
 	CHECK(verify(&c, target_big, sha_big, size_big) == NC_VERIFY_HASH);
 	/* after a failed check CTD OBS removes its own wrong copy, then sends the file again */
-	CHECK(nc_delete(&c, target_big) == NC_OK);
-	CHECK(nc_stat(&c, target_big, &sz, NULL) == NC_NOT_FOUND);
+	{
+		char now_etag[80];
+		CHECK(nc_stat(&c, target_big, &sz, NULL, now_etag) == NC_OK);
+		CHECK(strcmp(now_etag, last_etag) != 0); /* the corrupted file is another version */
+		CHECK(nc_delete(&c, target_big, "not-the-etag") == NC_EXISTS); /* only the exact file */
+		CHECK(nc_delete(&c, target_big, now_etag) == NC_OK);
+		CHECK(nc_delete(&c, target_big, now_etag) == NC_NOT_FOUND);
+	}
+	CHECK(nc_stat(&c, target_big, &sz, NULL, NULL) == NC_NOT_FOUND);
 	CHECK(upload(&c, big, target_big, id, sha_big, size_big, mtime_big) == NC_OK);
 	CHECK(verify(&c, target_big, sha_big, size_big) == NC_VERIFY_OK);
 
@@ -259,7 +287,7 @@ int main(int argc, char **argv)
 	CHECK(nc_revoke(&c) == NC_OK);
 	CHECK(nc_whoami(&c, user, sizeof(user), display, sizeof(display)) == NC_AUTH);
 	c.user = "juan-id";
-	CHECK(nc_stat(&c, target_small, &sz, NULL) == NC_AUTH);
+	CHECK(nc_stat(&c, target_small, &sz, NULL, NULL) == NC_AUTH);
 
 	curl_global_cleanup();
 	if (failures) {

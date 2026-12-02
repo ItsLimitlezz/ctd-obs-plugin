@@ -28,7 +28,8 @@ enum nc_result {
 	NC_AUTH,        /* 401: the app password was revoked or is wrong */
 	NC_FORBIDDEN,   /* 403 */
 	NC_NOT_FOUND,   /* 404 */
-	NC_CONFLICT,    /* 409 / 412: a parent folder is missing, or something is in the way */
+	NC_CONFLICT,    /* 409: a parent folder is missing, or something is in the way */
+	NC_EXISTS,      /* 412: a file is already at the target (uploads never replace one): pick another name */
 	NC_LOCKED,      /* 423: the file is locked on Nextcloud */
 	NC_TOO_LARGE,   /* 413: the server (or a proxy in front of it) refuses a chunk this big */
 	NC_NO_SPACE,    /* 507: the account's quota or the server's disk is full */
@@ -55,6 +56,7 @@ struct nc_conn {
 	/* filled in by each call */
 	long http_code;
 	int retry_after_s;
+	char etag[80]; /* the answer's ETag (OC-ETag preferred), without quotes; "" when none */
 };
 
 /* ---- Signing in: Nextcloud Login Flow v2 ------------------------------------------------------------------------ */
@@ -87,10 +89,12 @@ enum nc_result nc_revoke(struct nc_conn *c);
 
 /* Creates dir and every missing parent (MKCOL; one that exists is fine). */
 enum nc_result nc_mkdirs(struct nc_conn *c, const char *dir);
-/* Deletes a file on Nextcloud (only ever CTD OBS's own copy that failed a check). NC_NOT_FOUND if it wasn't there. */
-enum nc_result nc_delete(struct nc_conn *c, const char *path);
-/* Size of a file on Nextcloud: NC_OK and *size, or NC_NOT_FOUND. *is_dir is set for a folder (may be NULL). */
-enum nc_result nc_stat(struct nc_conn *c, const char *path, int64_t *size, bool *is_dir);
+/* Deletes a file on Nextcloud: only ever CTD OBS's own copy that failed a check, so only if it still has the ETag
+ * CTD OBS's upload got (If-Match): NC_EXISTS if it is another file by now, NC_NOT_FOUND if it isn't there. */
+enum nc_result nc_delete(struct nc_conn *c, const char *path, const char *etag);
+/* Size of a file on Nextcloud: NC_OK and *size, or NC_NOT_FOUND. *is_dir is set for a folder, etag gets its ETag
+ * (both may be NULL). */
+enum nc_result nc_stat(struct nc_conn *c, const char *path, int64_t *size, bool *is_dir, char etag[80]);
 
 typedef void (*nc_progress_cb)(void *opaque, int64_t done, int64_t total);
 
@@ -109,7 +113,8 @@ struct nc_upload {
  * Sends a file. Small files (under NC_CHUNK_MIN) go in one PUT. Bigger ones use chunked upload v2: the chunks go into
  * remote.php/dav/uploads/<user>/<upload_id>, which survives a crash, a quit or a cut, so calling this again with the
  * same upload_id sends only the chunks the server doesn't have yet; then the server assembles them into target.
- * An existing file at target is replaced (callers pick a free name first).
+ * A file that is already at target is never replaced: the call fails with NC_EXISTS (If-None-Match: * on a PUT,
+ * Overwrite: F on the assembly). On NC_OK, c->etag is the new file's ETag (when the server sends one).
  */
 enum nc_result nc_upload_file(struct nc_conn *c, const struct nc_upload *up);
 /* Throws a chunked upload away (after a failure that can't be resumed). NC_NOT_FOUND is fine. */

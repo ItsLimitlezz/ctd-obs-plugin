@@ -47,12 +47,15 @@ struct nextcloud_status {
 	/* the queue */
 	int waiting;           /* not sent yet (settling, queued) */
 	int failed;            /* need a person (see failed_message) */
+	int retrying;          /* waiting to try again after a problem (see retry_message): Try again skips the wait */
 	int offers;            /* verified, waiting for the person's answer */
+	uint64_t offers_seq;   /* changes only when the set of offers does */
 	bool paused_live;      /* waiting because CTD OBS is streaming */
 	char active_name[256]; /* the file being worked on, "" when none */
 	int active_step;       /* 0 none, 1 hashing, 2 uploading, 3 checking */
 	int active_percent;
 	char failed_message[300];
+	char retry_message[300];
 };
 
 void nextcloud_status_get(struct nextcloud_status *out);
@@ -68,7 +71,7 @@ void nextcloud_sign_out(void);
 
 void nextcloud_set_folder(const char *folder);
 void nextcloud_set_options(bool recordings, bool replays, bool pause_live, bool ask_delete);
-/* Failed files are tried again now. */
+/* Failed files, and files waiting after a problem, are tried again now. */
 void nextcloud_retry(void);
 
 /* The verified files waiting for an answer. */

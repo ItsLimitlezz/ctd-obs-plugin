@@ -790,6 +790,7 @@ char *nc_journal_print(const struct nc_item *items, size_t n)
 		cj_set_int(o, "mtime", it->mtime);
 		cj_set_str(o, "sha256", it->sha256);
 		cj_set_int(o, "chunk_size", it->chunk_size);
+		cj_set_str(o, "etag", it->etag);
 		cj_set_str(o, "state", nc_state_name(it->state));
 		cj_set_int(o, "failures", it->failures);
 		cj_set_int(o, "next_try", it->next_try);
@@ -855,6 +856,9 @@ bool nc_journal_parse(const char *text, size_t len, struct nc_item **items, size
 		it->chunk_size = cj_get_int(o, "chunk_size", 0);
 		if (it->chunk_size < 0)
 			it->chunk_size = 0;
+		const char *etag = cj_get_str(o, "etag");
+		if (etag && strlen(etag) < sizeof(it->etag) && !strpbrk(etag, "\"\r\n"))
+			strcpy(it->etag, etag);
 		it->state = st;
 		const int64_t f = cj_get_int(o, "failures", 0);
 		it->failures = f < 0 ? 0 : f > 1000 ? 1000 : (unsigned)f;

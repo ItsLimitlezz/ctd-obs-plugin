@@ -39,15 +39,30 @@ bool nc_secret_set(const char *account, const char *secret)
 	CFMutableDictionaryRef q = base_query(account);
 	if (!q)
 		return false;
-	SecItemDelete(q);
 	CFDataRef data = CFDataCreate(NULL, (const UInt8 *)secret, (CFIndex)strlen(secret));
 	if (!data) {
 		CFRelease(q);
 		return false;
 	}
-	CFDictionarySetValue(q, kSecValueData, data);
-	CFDictionarySetValue(q, kSecAttrLabel, CFSTR(NC_SECRET_SERVICE));
-	const OSStatus st = SecItemAdd(q, NULL);
+	SecItemDelete(q);
+	CFMutableDictionaryRef add = CFDictionaryCreateMutableCopy(NULL, 0, q);
+	OSStatus st = errSecAllocate;
+	if (add) {
+		CFDictionarySetValue(add, kSecValueData, data);
+		CFDictionarySetValue(add, kSecAttrLabel, CFSTR(NC_SECRET_SERVICE));
+		st = SecItemAdd(add, NULL);
+		CFRelease(add);
+	}
+	if (st == errSecDuplicateItem) {
+		/* the old item couldn't be deleted (made by a differently signed build): update it instead */
+		CFMutableDictionaryRef attrs = CFDictionaryCreateMutable(NULL, 0, &kCFTypeDictionaryKeyCallBacks,
+									 &kCFTypeDictionaryValueCallBacks);
+		if (attrs) {
+			CFDictionarySetValue(attrs, kSecValueData, data);
+			st = SecItemUpdate(q, attrs);
+			CFRelease(attrs);
+		}
+	}
 	CFRelease(data);
 	CFRelease(q);
 	return st == errSecSuccess;
