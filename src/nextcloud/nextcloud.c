@@ -32,7 +32,7 @@
 #define MISSING_GIVE_UP_MS (2 * 60 * 1000) /* a file that doesn't appear (remux, a moved folder) */
 #define MAX_CHECK_FAILURES 2               /* the two checks failed this often: give up, keep the local copy */
 
-struct entry {
+struct nc_queued {
 	struct nc_item it;
 	/* not in the journal */
 	int64_t seen_size, seen_mtime, since; /* settling */
@@ -63,7 +63,7 @@ static struct {
 	char revoke_server[512], revoke_login[256], revoke_password[256];
 
 	/* the queue */
-	struct entry *items;
+	struct nc_queued *items;
 	size_t n, cap;
 	char active_name[256];
 	int active_step, active_percent;
@@ -262,7 +262,7 @@ static int stop_cb(void *opaque)
 
 /* ---- the queue -------------------------------------------------------------------------------------------------- */
 
-static struct entry *find_locked(const char *id)
+static struct nc_queued *find_locked(const char *id)
 {
 	for (size_t i = 0; i < nc.n; i++)
 		if (strcmp(nc.items[i].it.id, id) == 0)
@@ -311,7 +311,7 @@ static void enqueue(const char *path, enum nc_kind kind, const char *profile)
 		nc.cap = nc.cap ? nc.cap * 2 : 8;
 		nc.items = brealloc(nc.items, sizeof(*nc.items) * nc.cap);
 	}
-	struct entry *e = &nc.items[nc.n++];
+	struct nc_queued *e = &nc.items[nc.n++];
 	memset(e, 0, sizeof(*e));
 	sfs_random_hex(e->it.id);
 	e->it.path = strdup(path);
@@ -628,7 +628,7 @@ static void settle_items(int64_t *wait)
 		const bool there = nc_file_stat(list[k].path, &size, &mtime);
 		const int64_t t = now_ms();
 		pthread_mutex_lock(&nc.lock);
-		struct entry *e = find_locked(list[k].id);
+		struct nc_queued *e = find_locked(list[k].id);
 		if (e && e->it.state == NC_ST_SETTLING) {
 			if (!there) {
 				if (!e->missing_since)
@@ -709,7 +709,7 @@ static void work_free(struct work *w)
 static void finish(const struct work *w, enum nc_state state, const char *error, bool failed_try, int retry_after_s)
 {
 	pthread_mutex_lock(&nc.lock);
-	struct entry *e = find_locked(w->id);
+	struct nc_queued *e = find_locked(w->id);
 	if (e) {
 		e->it.state = state;
 		e->it.size = w->size;
@@ -1014,7 +1014,7 @@ static void do_verify(struct nc_conn *c, struct work *w)
 	     : v == NC_VERIFY_HASH ? "SHA-256"
 				   : "missing");
 	pthread_mutex_lock(&nc.lock);
-	struct entry *e = find_locked(w->id);
+	struct nc_queued *e = find_locked(w->id);
 	const int fails = e ? ++e->check_failures : MAX_CHECK_FAILURES;
 	pthread_mutex_unlock(&nc.lock);
 	if (fails >= MAX_CHECK_FAILURES) {
@@ -1235,7 +1235,7 @@ void nextcloud_retry(void)
 {
 	pthread_mutex_lock(&nc.lock);
 	for (size_t i = 0; i < nc.n; i++) {
-		struct entry *e = &nc.items[i];
+		struct nc_queued *e = &nc.items[i];
 		if (e->it.state == NC_ST_FAILED) {
 			e->it.state = NC_ST_SETTLING;
 			e->it.sha256[0] = '\0';
@@ -1292,7 +1292,7 @@ void nextcloud_offers_free(struct nextcloud_offer *offers, size_t n)
 bool nextcloud_offer_still_valid(const char *id)
 {
 	pthread_mutex_lock(&nc.lock);
-	struct entry *e = find_locked(id);
+	struct nc_queued *e = find_locked(id);
 	char *path = e && e->it.state == NC_ST_VERIFIED ? strdup(e->it.path) : NULL;
 	const int64_t size = e ? e->it.size : -1, mtime = e ? e->it.mtime : 0;
 	pthread_mutex_unlock(&nc.lock);
@@ -1307,7 +1307,7 @@ bool nextcloud_offer_still_valid(const char *id)
 void nextcloud_offer_answered(const char *id, bool deleted)
 {
 	pthread_mutex_lock(&nc.lock);
-	struct entry *e = find_locked(id);
+	struct nc_queued *e = find_locked(id);
 	if (e && e->it.state == NC_ST_VERIFIED) {
 		e->it.state = deleted ? NC_ST_DELETED : NC_ST_KEPT;
 		blog(LOG_INFO, "[CTD] nextcloud: \"%s\": local copy %s", nc_base_name(e->it.path),
