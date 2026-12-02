@@ -35,6 +35,8 @@
 #include "../obs/keep-live.h"
 #include "../obs/servers.h"
 
+QWidget *ctd_nextcloud_section_create(QWidget *parent); /* nextcloud-section.cpp */
+
 namespace {
 
 QString text(const char *key)
@@ -102,6 +104,9 @@ public:
 		keepLiveText->setWordWrap(true);
 		appsLayout->addWidget(keepLiveText);
 		layout->addWidget(apps);
+
+		/* Nextcloud uploads (F9): for everyone, with or without CTD Relay */
+		layout->addWidget(ctd_nextcloud_section_create(this));
 
 		QObject::connect(connect_, &QPushButton::clicked, this, [this] { connectClicked(); });
 		server_->installEventFilter(this); /* Return = Connect, not Settings' OK */

@@ -1,0 +1,49 @@
+name: Nextcloud Upload Tests
+on:
+  pull_request:
+    paths:
+      - src/nextcloud/**
+      - src/show/json.*
+      - src/show/sha256.*
+      - src/show/show-fs.*
+      - test/nextcloud/**
+      - .github/workflows/nextcloud-tests.yaml
+  push:
+    branches: [main]
+    paths:
+      - src/nextcloud/**
+      - test/nextcloud/**
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  unit:
+    name: ctd-nextcloud-tests (${{ matrix.os }}) 🧪
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-2022, macos-15]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build and run the Nextcloud upload rules tests 🧪
+        shell: bash
+        run: |
+          cmake -S test/nextcloud -B build-nextcloud-tests -DCMAKE_BUILD_TYPE=Debug
+          cmake --build build-nextcloud-tests --config Debug --target ctd-nextcloud-tests
+          ctest --test-dir build-nextcloud-tests -C Debug --output-on-failure
+
+  e2e:
+    name: Nextcloud uploads, end to end (ubuntu-24.04) ☁️
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install libcurl 📦
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libcurl4-openssl-dev
+
+      - name: Sign in, upload (cut off, resumed), check twice, revoke, against a Nextcloud stand-in ☁️
+        run: test/nextcloud/e2e/nc-e2e.sh

@@ -23,6 +23,7 @@ OBS_MODULE_USE_DEFAULT_LOCALE("obs-ctd-live-source", "en-US")
 #include "obs/webhook.h"
 #include "show/show.h"
 #include "obs/ctd-settings.h"
+#include "nextcloud/nextcloud.h"
 
 extern struct obs_source_info ctd_live_source_info;
 extern struct obs_source_info ctd_live_audio_source_info;
@@ -35,6 +36,8 @@ void ctd_feeds_dock_register(void);
 void ctd_failover_dialog_register(void);
 /* src/ui/settings-section.cpp: CTD OBS's Settings ▸ CTD page */
 void ctd_settings_section_register(void);
+void ctd_nextcloud_ui_register(void);
+void ctd_nextcloud_ui_shutdown(void);
 /* src/ui/producer-dock.cpp: the CTD Producer dock (viewers per platform and the merged chat) */
 void ctd_producer_dock_register(void);
 /* src/ui/overlays-dock.cpp: the CTD Overlays dock (CTD Overlay's overlays, updates and the template kit) */
@@ -75,7 +78,9 @@ bool obs_module_load(void)
 	failover_start();  /* F2: before the scene collection loads (its settings travel in it) and before the issues */
 	ctd_failover_dialog_register();
 	ctd_settings_section_register();
-	show_init(); /* Show Profiles: turns itself on once OBS has loaded, only inside CTD OBS */
+	show_init();                 /* Show Profiles: turns itself on once OBS has loaded, only inside CTD OBS */
+	nextcloud_init();            /* F9: uploads finished recordings and replay clips (docs/nextcloud.md) */
+	ctd_nextcloud_ui_register(); /* its Settings ▸ CTD section and the "delete the local copy?" offer */
 	blog(LOG_INFO, "[CTD] live-source: plugin loaded (version %s)", PLUGIN_VERSION);
 	return true;
 }
@@ -102,6 +107,8 @@ void obs_module_unload(void)
 	mtx_pollers_shutdown(); /* the sources are gone by now; anything else still holding one */
 	servers_shutdown();
 	ctd_overlays_dock_shutdown(); /* its template-kit downloads use libcurl */
+	ctd_nextcloud_ui_shutdown();  /* before the uploads stop: it holds their change callback */
+	nextcloud_shutdown();         /* its uploads use libcurl too; saves the queue */
 	ctd_settings_shutdown();
 	curl_global_cleanup();
 }
