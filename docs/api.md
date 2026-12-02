@@ -181,7 +181,9 @@ event).
 `outputs` are the canvas's streaming outputs, plus OBS's own recording (`record`), that have run since OBS started (an
 output that has never run isn't listed: OBS keeps several idle ones). `state` is `live`, `reconnecting` or `stopped`;
 `kind` is `stream` or `record`. `streaming` is `true` while any of its streams is `live` or `reconnecting`. Outputs are
-read once a second; `OutputStateChanged` says when one changes.
+read once a second; `OutputStateChanged` says when one changes, and an output removed while live (Aitum Vertical drops
+a stream destination that way) is reported `stopped`. A multitrack stream (Twitch Enhanced Broadcasting) that also
+carries the vertical canvas counts for the landscape canvas only.
 
 ### Vertical canvas (9:16) preview
 

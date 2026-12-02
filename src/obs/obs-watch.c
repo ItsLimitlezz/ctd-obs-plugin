@@ -36,6 +36,7 @@ struct tracked {
 	char uuid[48];   /* scene: its uuid */
 	char canvas[64]; /* output: the label of the canvas it sends ("" if none matched yet) */
 	bool stream;     /* output: a streaming output (OBS_OUTPUT_SERVICE), not a recording */
+	bool seen;       /* output: listed by libobs in this round (one that is gone is marked stopped) */
 	bool active_once;
 	uint64_t list_hash;     /* scene: the canvas's scene list, to notice a scene added, renamed or removed */
 	obs_data_array_t *list; /* scene: that list, [{name, uuid}] (for GetProgramScenes) */
@@ -228,12 +229,26 @@ static const char *output_label(obs_output_t *output)
 	return NULL; /* the virtual camera, the replay buffer, ... */
 }
 
-/* the label of the canvas an output sends, "" if none matches (the virtual camera's, a canvas since removed) */
-static void output_canvas(obs_output_t *output, char *out, size_t size)
+/*
+ * The label of the canvas an output sends, "" if none matches. An encoder's own video isn't always its canvas's: with a
+ * frame-rate divisor it is a copy (obs_encoder_parent_video skips that), and while it rescales on the GPU it is an
+ * encoder-only mix that libobs doesn't map back to a canvas. Then the output's name says it: OBS's own stream and
+ * recording send the main canvas, Aitum Vertical's streams ("vertical_canvas_stream…") its vertical one. Only video
+ * encoder 0 is looked at: a multitrack stream that also carries the vertical canvas (Enhanced Broadcasting) counts for
+ * the main one.
+ */
+static void output_canvas(obs_output_t *output, const char *label, char *out, size_t size)
 {
-	struct canvas_for_video find_video = {.video = obs_output_video(output)};
+	obs_encoder_t *encoder = obs_output_get_video_encoder(output);
+	struct canvas_for_video find_video = {.video = encoder ? obs_encoder_parent_video(encoder)
+							       : obs_output_video(output)};
 	if (find_video.video)
 		obs_enum_canvases(match_canvas, &find_video);
+	const char *name = obs_output_get_name(output);
+	if (!*find_video.label && (strcmp(label, "main") == 0 || strcmp(label, "record") == 0))
+		snprintf(find_video.label, sizeof(find_video.label), "landscape");
+	else if (!*find_video.label && name && strncmp(name, "vertical_canvas_stream", 22) == 0)
+		snprintf(find_video.label, sizeof(find_video.label), "vertical");
 	snprintf(out, size, "%s", find_video.label);
 }
 
@@ -270,8 +285,10 @@ static bool watch_output(void *param, obs_output_t *output)
 	const bool changed = t && strcmp(t->value, state) != 0;
 	const bool was_active = t && t->active_once;
 	char previous[160] = "";
-	if (t)
+	if (t) {
 		snprintf(previous, sizeof(previous), "%s", t->value);
+		t->seen = true;
+	}
 	pthread_mutex_unlock(&watch.scenes_mutex);
 	if (!t)
 		return true;
@@ -280,7 +297,7 @@ static bool watch_output(void *param, obs_output_t *output)
 	snprintf(canvas, sizeof(canvas), "%s", t->canvas);
 	if (active || changed) {
 		char now[64];
-		output_canvas(output, now, sizeof(now));
+		output_canvas(output, label, now, sizeof(now));
 		if (*now)
 			snprintf(canvas, sizeof(canvas), "%s", now);
 	}
@@ -297,6 +314,30 @@ static bool watch_output(void *param, obs_output_t *output)
 	return true;
 }
 
+/* An output libobs no longer lists was released (Aitum Vertical drops a stream destination that way, even live): it
+ * has stopped. Its pointer is gone, so there is no error to give. */
+static void watch_outputs(void)
+{
+	pthread_mutex_lock(&watch.scenes_mutex);
+	for (size_t i = 0; i < watch.output_count; i++)
+		watch.outputs[i].seen = false;
+	pthread_mutex_unlock(&watch.scenes_mutex);
+	obs_enum_outputs(watch_output, NULL);
+	for (size_t i = 0; i < watch.output_count; i++) {
+		struct tracked *t = &watch.outputs[i];
+		pthread_mutex_lock(&watch.scenes_mutex);
+		const bool gone = !t->seen && strcmp(t->value, "stopped") != 0 && *t->value;
+		char previous[160], canvas[64];
+		snprintf(previous, sizeof(previous), "%s", t->value);
+		snprintf(canvas, sizeof(canvas), "%s", t->canvas);
+		if (gone)
+			snprintf(t->value, sizeof(t->value), "stopped");
+		pthread_mutex_unlock(&watch.scenes_mutex);
+		if (gone && t->active_once)
+			post_output(t->key, canvas, NULL, "stopped", previous, false);
+	}
+}
+
 /* ----------------------------------------------------------------- thread -- */
 
 static void *watch_thread(void *unused)
@@ -310,7 +351,7 @@ static void *watch_thread(void *unused)
 		if (watch.resend)
 			watch.resent_ns = now;
 		if (watch.resend || round++ % OUTPUTS_EVERY == 0)
-			obs_enum_outputs(watch_output, NULL);
+			watch_outputs();
 		obs_enum_canvases(watch_canvas, NULL);
 	}
 	return NULL;
