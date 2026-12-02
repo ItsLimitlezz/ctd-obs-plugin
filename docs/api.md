@@ -166,14 +166,45 @@ Vertical's (a canvas taller than wide), otherwise the canvas's name.
 
 ```json
 {"scenes": [{"canvas": "landscape", "scene": "Camera 1", "sceneUuid": "4b0c…",
-             "scenes": [{"name": "Camera 1", "uuid": "4b0c…"}, {"name": "Camera 2", "uuid": "77aa…"}]},
+             "scenes": [{"name": "Camera 1", "uuid": "4b0c…"}, {"name": "Camera 2", "uuid": "77aa…"}],
+             "streaming": true, "outputs": [{"output": "main", "state": "live", "kind": "stream"},
+                                            {"output": "record", "state": "stopped", "kind": "record"}]},
             {"canvas": "vertical", "scene": "Vertical Cam", "sceneUuid": "9e21…",
-             "scenes": [{"name": "Vertical Cam", "uuid": "9e21…"}]}]}
+             "scenes": [{"name": "Vertical Cam", "uuid": "9e21…"}],
+             "streaming": false, "outputs": [{"output": "vertical_canvas_stream", "state": "stopped", "kind": "stream"}]}]}
 ```
 
 Each canvas carries `scenes`, its whole scene list (groups left out), so an app can offer every scene before OBS ever
 switches to it. Past 80 scenes the list stops there and `scenesTruncated` is `true` (CTD Relay takes at most 8 KB per
 event).
+
+`outputs` are the canvas's streaming outputs, plus OBS's own recording (`record`), that have run since OBS started (an
+output that has never run isn't listed: OBS keeps several idle ones). `state` is `live`, `reconnecting` or `stopped`;
+`kind` is `stream` or `record`. `streaming` is `true` while any of its streams is `live` or `reconnecting`. Outputs are
+read once a second; `OutputStateChanged` says when one changes, and an output removed while live (Aitum Vertical drops
+a stream destination that way) is reported `stopped`. A multitrack stream (Twitch Enhanced Broadcasting) that also
+carries the vertical canvas counts for the landscape canvas only.
+
+### Vertical canvas (9:16) preview
+
+For an app that previews the vertical canvas (Aitum Vertical, built into CTD OBS) next to the landscape multiview.
+Everything here is read-only, and nothing renders until an app asks for a screenshot or a live scene.
+
+| The app needs | Use |
+|---|---|
+| The vertical scene list and the scene on vertical program | `GetProgramScenes`: the entry with `"canvas": "vertical"` (`scene`, `sceneUuid`, `scenes`). No entry: CTD OBS has no vertical canvas (stock OBS without Aitum Vertical, or its canvas isn't set up), so hide the vertical tile. |
+| To hear about a switch or a scene added, renamed or removed | `ProgramSceneChanged` with `canvas: "vertical"`. With `previous` it is a switch (a transition counts from its start); without, the list changed or it is a periodic resend: take it as the new state, not as a cut. |
+| A picture of the vertical program, or of one vertical scene | obs-websocket's own **`GetSourceScreenshot`** with **`sourceUuid`** (the scene's `uuid`, or the program's `sceneUuid`) and the same `imageFormat` / `imageWidth` / `imageHeight` as the landscape tiles. The picture is the canvas's own shape (1080×1920 for a 1080×1920 canvas); ask for `imageHeight` only, or both sides at 9:16, so it isn't squashed. |
+| Vertical scenes that keep running between screenshots | `KeepScenesLive` with `{"sceneUuid": …}` entries, in the same call (and the same `clientId`) as the landscape scenes. The limits are shared: 16 per client, **12 kept live at once over all clients and both canvases**. |
+| Whether the vertical canvas is on air | `GetProgramScenes`: the vertical entry's `streaming` and `outputs`; then `OutputStateChanged` with `canvas: "vertical"`. |
+
+Use **UUIDs, never names**, for vertical scenes: each canvas has its own names, so a vertical scene can share its name
+with a landscape one, and obs-websocket's `sourceName` and `KeepScenesLive`'s `sceneName` only look in the landscape
+canvas (a vertical name either isn't found or finds the landscape scene of that name). A UUID is unique across both,
+and stays the same when a scene is renamed.
+
+Switching vertical scenes from an app isn't part of this. (Aitum Vertical has its own obs-websocket vendor,
+`aitum-vertical-canvas`, whose `switch_scene` already does it; whether CTD apps offer it is Juan's decision.)
 
 ### Keeping multiview scenes live
 
@@ -234,6 +265,7 @@ disconnect).
 | `FailoverTriggered` | the plugin switched program away from a dead feed, or back ([failover.md](failover.md)) | `canvas` (`landscape`), `from`, `to`, `source`, `reason` (`signal-lost`, `color-bars`, `image-match`, `frozen-picture`; empty for a return), `mode` (`target`, `list`, `return`), `title` |
 | `SyncStatusChanged` | a sync group member's state changes | `group`, `sourceName`, `state`, `previous`, `lost`, `offsetMs`, `delayMs` |
 | `ProgramSceneChanged` | a canvas's program scene changes (within 100 ms; a transition counts from its start) | `canvas`, `scene`, `sceneUuid`, `previous`, `atMs`, `scenes` (the canvas's whole list) |
+| `OutputStateChanged` | a stream or OBS's recording goes live, reconnects or stops (within 1 s) | `output` (`main`, `record`, or the output's name, e.g. `vertical_canvas_stream` for Aitum Vertical's), `canvas` (`landscape`, `vertical`, …; missing if none matched), `state` (`live`, `reconnecting`, `stopped`), `previous`, `error` (why it stopped, when OBS says) |
 
 ```json
 {"eventType": "FeedStateChanged",
