@@ -221,6 +221,11 @@ int main(int argc, char **argv)
 	curl_free(esc);
 	free(plain("POST", ctl));
 	CHECK(verify(&c, target_big, sha_big, size_big) == NC_VERIFY_HASH);
+	/* after a failed check CTD OBS removes its own wrong copy, then sends the file again */
+	CHECK(nc_delete(&c, target_big) == NC_OK);
+	CHECK(nc_stat(&c, target_big, &sz, NULL) == NC_NOT_FOUND);
+	CHECK(upload(&c, big, target_big, id, sha_big, size_big, mtime_big) == NC_OK);
+	CHECK(verify(&c, target_big, sha_big, size_big) == NC_VERIFY_OK);
 
 	/* ---- a file that changed after it was hashed is refused, and never offered for deletion ---- */
 	struct utimbuf times = {.actime = time(NULL), .modtime = (time_t)mtime_small + 100};

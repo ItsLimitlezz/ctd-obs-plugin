@@ -87,6 +87,8 @@ enum nc_result nc_revoke(struct nc_conn *c);
 
 /* Creates dir and every missing parent (MKCOL; one that exists is fine). */
 enum nc_result nc_mkdirs(struct nc_conn *c, const char *dir);
+/* Deletes a file on Nextcloud (only ever CTD OBS's own copy that failed a check). NC_NOT_FOUND if it wasn't there. */
+enum nc_result nc_delete(struct nc_conn *c, const char *path);
 /* Size of a file on Nextcloud: NC_OK and *size, or NC_NOT_FOUND. *is_dir is set for a folder (may be NULL). */
 enum nc_result nc_stat(struct nc_conn *c, const char *path, int64_t *size, bool *is_dir);
 

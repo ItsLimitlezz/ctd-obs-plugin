@@ -301,7 +301,7 @@ static bool uploads_url(const struct nc_conn *c, const char *upload_id, const ch
 
 static struct curl_slist *header(struct curl_slist *list, const char *name, const char *value)
 {
-	char line[3300];
+	char line[3500];
 	snprintf(line, sizeof(line), "%s: %s", name, value);
 	return curl_slist_append(list, line);
 }
@@ -534,6 +534,22 @@ enum nc_result nc_stat(struct nc_conn *c, const char *path, int64_t *size, bool 
 		}
 	}
 	free(e);
+	return res;
+}
+
+enum nc_result nc_delete(struct nc_conn *c, const char *path)
+{
+	char url[3300];
+	if (!files_url(c, path, url, sizeof(url)))
+		return NC_BAD_ANSWER;
+	struct req r = {.method = "DELETE",
+			.url = url,
+			.auth = true,
+			.conn = c,
+			.interrupt = c->interrupt,
+			.iopaque = c->opaque};
+	const enum nc_result res = perform(&r);
+	req_done(&r);
 	return res;
 }
 

@@ -98,6 +98,11 @@ if(CMAKE_PROJECT_NAME STREQUAL "obs-studio")
       src/ui/servers-dialog.cpp
       src/ui/settings-section.cpp
       src/ui/show-section.cpp
+      src/nextcloud/nc-client.c
+      src/nextcloud/nc-core.c
+      src/nextcloud/nc-keychain.c
+      src/nextcloud/nextcloud.c
+      src/ui/nextcloud-section.cpp
   )
   target_include_directories(ctd-live-source PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
   target_link_libraries(
@@ -116,7 +121,12 @@ if(CMAKE_PROJECT_NAME STREQUAL "obs-studio")
       Qt::Widgets
       $<$<PLATFORM_ID:Windows>:ws2_32>
       $<$<PLATFORM_ID:Windows>:bcrypt>
+      $<$<PLATFORM_ID:Windows>:advapi32>
   )
+  # Nextcloud uploads keep their app password in the login keychain (src/nextcloud/nc-keychain.c)
+  if(APPLE)
+    target_link_libraries(ctd-live-source PRIVATE "-framework Security" "-framework CoreFoundation")
+  endif()
   set_target_properties_obs(
     ctd-live-source
     PROPERTIES FOLDER plugins/ctd-live-source PREFIX "" AUTOMOC ON AUTOUIC ON AUTORCC ON
@@ -240,8 +250,21 @@ target_sources(${CMAKE_PROJECT_NAME} PRIVATE src/ui/producer-core.c src/ui/produ
 # address of an overlay) are pure C with their own tests: test/overlays-dock
 target_sources(${CMAKE_PROJECT_NAME} PRIVATE src/overlays-core.c src/ui/overlay-sources.cpp src/ui/overlays-dock.cpp)
 target_sources(${CMAKE_PROJECT_NAME} PRIVATE src/overlay-address.c)
+# Nextcloud uploads (F9, docs/nextcloud.md): the rules and the client are pure C with their own tests (test/nextcloud)
+target_sources(
+  ${CMAKE_PROJECT_NAME}
+  PRIVATE
+    src/nextcloud/nc-client.c
+    src/nextcloud/nc-core.c
+    src/nextcloud/nc-keychain.c
+    src/nextcloud/nextcloud.c
+    src/ui/nextcloud-section.cpp
+)
 if(WIN32)
-  target_link_libraries(${CMAKE_PROJECT_NAME} PRIVATE ws2_32 bcrypt)
+  target_link_libraries(${CMAKE_PROJECT_NAME} PRIVATE ws2_32 bcrypt advapi32)
+endif()
+if(APPLE)
+  target_link_libraries(${CMAKE_PROJECT_NAME} PRIVATE "-framework Security" "-framework CoreFoundation")
 endif()
 
 set_target_properties_plugin(${CMAKE_PROJECT_NAME} PROPERTIES OUTPUT_NAME ${_name})
@@ -290,4 +313,5 @@ add_subdirectory(test/show)
 add_subdirectory(test/keep-live)
 add_subdirectory(test/failover)
 add_subdirectory(test/relay-feed)
+add_subdirectory(test/nextcloud)
 add_subdirectory(test/producer)

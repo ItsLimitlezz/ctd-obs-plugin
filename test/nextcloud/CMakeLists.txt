@@ -26,7 +26,7 @@ target_sources(
 )
 target_include_directories(ctd-nextcloud-tests PRIVATE "${_ctd_nc_src}/nextcloud")
 if(MSVC)
-  target_compile_definitions(ctd-nextcloud-tests PRIVATE _CRT_SECURE_NO_WARNINGS)
+  target_compile_definitions(ctd-nextcloud-tests PRIVATE _CRT_SECURE_NO_WARNINGS _CRT_NONSTDC_NO_WARNINGS)
   target_compile_options(ctd-nextcloud-tests PRIVATE /W3 /WX /utf-8)
   target_link_libraries(ctd-nextcloud-tests PRIVATE bcrypt)
 else()
