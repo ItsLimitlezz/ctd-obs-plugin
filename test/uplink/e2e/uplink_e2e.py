@@ -184,7 +184,7 @@ class FakeObs:
             threading.Thread(target=self._session, args=(c,), daemon=True).start()
 
     def _session(self, c):
-        try:
+        try:  # noqa: SIM105 (the plugin may close first; that's for the scenarios to judge)
             _, _, headers = read_request(c)
             assert headers.get("sec-websocket-protocol") == "obswebsocket.json"
             ws = accept(c, headers, "obswebsocket.json")
@@ -224,7 +224,7 @@ class FakeObs:
                                                    "requestId": d.get("requestId"),
                                                    "requestStatus": {"result": True, "code": 100},
                                                    "responseData": data}}))
-        except (ConnectionError, OSError, socket.timeout, AssertionError):
+        except (ConnectionError, OSError, socket.timeout, AssertionError, ValueError, KeyError):
             return
 
 
@@ -324,6 +324,14 @@ class FakeRelay:
             threading.Thread(target=self._conn, args=(c,), daemon=True).start()
 
     def _conn(self, c):
+        """One connection from the plugin. A socket the plugin already closed ends it quietly: the checks are made
+        by the scenarios, not here."""
+        try:
+            self._conn_inner(c)
+        except (ConnectionError, OSError, ValueError, socket.timeout, json.JSONDecodeError):
+            pass
+
+    def _conn_inner(self, c):
         try:
             method, path, headers = read_request(c)
         except (ConnectionError, OSError, ValueError):
