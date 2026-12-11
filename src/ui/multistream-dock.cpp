@@ -35,6 +35,7 @@
 #include <QTextBrowser>
 #include <QTimer>
 #include <QUrl>
+#include <QUrlQuery>
 #include <QVBoxLayout>
 
 #include <cstdlib>
@@ -129,20 +130,34 @@ bool isLanHost(const QString &host)
 	return !h.contains('.'); /* a bare machine name, e.g. "nas" */
 }
 
-/* CTD Relay can hand back its LAN address (LAN_HTTP_HOST) even when this OBS reaches it through a public address,
- * and that LAN IP is unreachable from another network. When the ingest host is a LAN address and the Relay address
- * typed in the dock isn't, keep the RTMP port and path but use the Relay's host. Returns the server unchanged
- * otherwise. */
-QString reachableIngestServer(const QString &server, const QString &relayAddress)
+/* Does this CTD OBS reach CTD Relay from another network? Yes when the Relay address typed in the dock isn't a LAN
+ * host. Then its stream goes over SRT: RTMP (1935) stays on the LAN, and the OBS computer never opens a port. */
+bool relayOffLan(const QString &relayAddress)
 {
-	QUrl ingest(server);
 	const QUrl relay = QUrl::fromUserInput(relayAddress.trimmed());
-	if (!ingest.isValid() || ingest.host().isEmpty() || !relay.isValid() || relay.host().isEmpty())
-		return server;
-	if (!isLanHost(ingest.host()) || isLanHost(relay.host()) || ingest.host() == relay.host())
-		return server;
-	ingest.setHost(relay.host());
-	return ingest.toString();
+	return relay.isValid() && !relay.host().isEmpty() && !isLanHost(relay.host());
+}
+
+/* An SRT address CTD Relay gave that another network can reach: srt:// with a public host. Used as given (its
+ * stream id carries the key and its passphrase the encryption); never rewritten. */
+bool srtReachableOffLan(const QString &srtUrl)
+{
+	const QUrl url(srtUrl);
+	return url.isValid() && url.scheme() == "srt" && !url.host().isEmpty() && !isLanHost(url.host());
+}
+
+/* What may be shown or logged of an SRT address: its host and port. The query holds the key and the passphrase. */
+QString srtShown(const QString &srtUrl)
+{
+	const QUrl url(srtUrl);
+	const QString host = url.host().contains(':') ? "[" + url.host() + "]" : url.host(); /* IPv6 */
+	return url.port() > 0 ? QString("srt://%1:%2").arg(host).arg(url.port()) : "srt://" + host;
+}
+
+/* The SRT passphrase in an address; empty when it has none. */
+QString srtPassphrase(const QString &srtUrl)
+{
+	return QUrlQuery(QUrl(srtUrl)).queryItemValue("passphrase", QUrl::FullyDecoded);
 }
 
 /* The vertical canvas built into CTD OBS (ctd-vertical-canvas) lets other plugins set its stream output through these
@@ -1036,7 +1051,7 @@ private:
 		 * than draw it: the route (ingest) request, which sets up OBS's stream, and the overlay CTD Overlay was asked
 		 * for, which is added to its canvas. They run until their answer is in.
 		 */
-		if (!isVisible() && !wantIngest_ && !wantCreated_)
+		if (!isVisible() && !wantIngest_ && !wantCreated_ && !checkSrt_)
 			return;
 		/* only for someone using CTD Relay: multitrack goes to Twitch directly instead of through it */
 		multitrackWarning_->setVisible(connected_ && obsMultitrackEnabled());
@@ -1082,8 +1097,12 @@ private:
 		}
 		if (wantIngest_ && s.ingest_seq != lastIngestSeq_) {
 			wantIngest_ = false;
+			checkSrt_ = false; /* the addresses are set again anyway */
 			updateRoute();
 			applyIngest(s.ingest);
+		} else if (checkSrt_ && s.ingest_seq != lastIngestSeq_) {
+			checkSrt_ = false;
+			checkSrtPassphrase(s.ingest);
 		}
 		lastIngestSeq_ = s.ingest_seq;
 		ms_snapshot_free(&s);
@@ -1102,8 +1121,45 @@ private:
 			[self, starting] {
 				self->updateRoute();
 				self->checkRelayStream(starting);
+				if (starting)
+					self->startSrtCheck();
 			},
 			Qt::QueuedConnection);
+	}
+
+	/* A stream to CTD Relay over encrypted SRT is refused once Relay's passphrase changes. At stream start, ask CTD
+	 * Relay for the profile's addresses again and compare (answered in refresh()). Never logs a passphrase. */
+	void startSrtCheck()
+	{
+		if (!connected_ || wantIngest_ || !mainCustomServer().startsWith("srt://") ||
+		    !mainStreamGoesToRelay(server_->text(), ctdVerticalOutput()))
+			return;
+		checkSrt_ = true;
+		ms_request_ingest();
+	}
+
+	void checkSrtPassphrase(obs_data_t *ingest)
+	{
+		const QString server = mainCustomServer();
+		if (!ingest || !server.startsWith("srt://"))
+			return;
+		/* the feed OBS streams: the one with the same stream id (its path and key) */
+		const QString streamId = QUrlQuery(QUrl(server)).queryItemValue("streamid", QUrl::FullyDecoded);
+		QString current;
+		obs_data_array_t *feeds = obs_data_get_array(ingest, "feeds");
+		for (size_t i = 0; feeds && i < obs_data_array_count(feeds) && current.isEmpty(); i++) {
+			obs_data_t *f = obs_data_array_item(feeds, i);
+			const QString url = str(f, "srtUrl");
+			if (!streamId.isEmpty() &&
+			    QUrlQuery(QUrl(url)).queryItemValue("streamid", QUrl::FullyDecoded) == streamId)
+				current = url;
+			obs_data_release(f);
+		}
+		obs_data_array_release(feeds);
+		if (current.isEmpty() || srtPassphrase(current) == srtPassphrase(server))
+			return; /* another profile, a new key, or SRT off: nothing to compare */
+		blog(LOG_WARNING, "[CTD] relay: CTD Relay's SRT passphrase differs from the one OBS streams with");
+		action_->setText(uiText("Relay.Ingest.SrtPassphraseChanged"));
 	}
 
 	/* The pre-flight check: is a stream that goes to CTD Relay something it can pass on to the platforms (H.264
@@ -1554,49 +1610,93 @@ private:
 						 uiText("Relay.StopStreamingReason"));
 			return;
 		}
-		const QString offered = str(ingest, "serverUrl");
-		const QString server = reachableIngestServer(offered, server_->text());
-		QString landscapeKey, verticalKey, verticalUrl;
+		/* RTMP on the LAN; from another network, SRT as CTD Relay gives it (Relay API v1.22) */
+		const bool srt = relayOffLan(server_->text());
+		QString landscapeKey, verticalKey, verticalUrl, landscapeSrt, verticalSrt;
 		obs_data_array_t *feeds = obs_data_get_array(ingest, "feeds");
 		for (size_t i = 0; feeds && i < obs_data_array_count(feeds); i++) {
 			obs_data_t *f = obs_data_array_item(feeds, i);
 			if (str(f, "feed") == "landscape") {
 				landscapeKey = str(f, "streamKey");
+				landscapeSrt = str(f, "srtUrl");
 			} else if (str(f, "feed") == "vertical") {
 				verticalKey = str(f, "streamKey");
 				verticalUrl = str(f, "fullUrl");
+				verticalSrt = str(f, "srtUrl");
 			}
 			obs_data_release(f);
 		}
 		obs_data_array_release(feeds);
-		if (server.isEmpty() || landscapeKey.isEmpty()) {
+		if (landscapeKey.isEmpty()) {
 			QMessageBox::warning(this, uiText("Common.DialogTitle"), uiText("Relay.Ingest.NoKey"));
 			return;
 		}
-		/* the vertical feed's server: its full URL without the key (else the main server), with the same
-		 * LAN-to-public host swap as the main stream */
-		QString verticalServer = server;
-		if (!verticalKey.isEmpty() && verticalUrl.endsWith("/" + verticalKey))
-			verticalServer =
-				reachableIngestServer(verticalUrl.chopped(verticalKey.size() + 1), server_->text());
-		if (server != offered && !offered.isEmpty() && verticalUrl.startsWith(offered))
-			verticalUrl = server + verticalUrl.mid(offered.size());
-		const bool ctdVertical = !verticalKey.isEmpty() && ctdVerticalCanvasAvailable();
 
-		QString question = uiText("Relay.Ingest.Question").arg(server, maskKey(landscapeKey));
-		if (server != offered)
-			question +=
-				"\n" + uiText("Relay.Ingest.LanSwap").arg(QUrl(offered).host(), QUrl(server).host());
-		if (ctdVertical)
-			question +=
-				"\n\n" + uiText("Relay.Ingest.CtdVertical").arg(verticalServer, maskKey(verticalKey));
-		else if (!verticalKey.isEmpty())
-			question += "\n\n" + uiText("Relay.Ingest.Aitum").arg(verticalServer, maskKey(verticalKey));
+		/* server + key for OBS's main stream and the vertical canvas's; an SRT address takes an empty key */
+		QString server, key, verticalServer, verticalStreamKey;
+		const bool hasVertical = !verticalKey.isEmpty();
+		if (srt) {
+			if (!srtReachableOffLan(landscapeSrt) || (hasVertical && !srtReachableOffLan(verticalSrt))) {
+				QString why = uiText("Relay.Ingest.SrtNeedsPublicHost");
+				obs_data_t *srtStatus = obs_data_get_obj(ingest, "srt");
+				if (landscapeSrt.isEmpty() && srtStatus &&
+				    obs_data_has_user_value(srtStatus, "enabled") &&
+				    !obs_data_get_bool(srtStatus, "enabled")) {
+					const QString reason = str(srtStatus, "reason");
+					why = uiText("Relay.Ingest.SrtOff")
+						      .arg(reason.isEmpty() ? QString() : " (" + reason + ")");
+				}
+				obs_data_release(srtStatus);
+				blog(LOG_WARNING,
+				     "[CTD] relay: not set: CTD Relay is reached from another network, and it "
+				     "has no SRT address that network can reach");
+				QMessageBox::warning(this, uiText("Common.DialogTitle"),
+						     uiText("Relay.Ingest.SrtWhy") + "\n\n" + why);
+				return;
+			}
+			server = landscapeSrt;
+			verticalServer = verticalSrt;
+			verticalUrl = verticalSrt; /* for Aitum's server field, key left empty */
+		} else {
+			server = str(ingest, "serverUrl");
+			key = landscapeKey;
+			if (server.isEmpty()) {
+				QMessageBox::warning(this, uiText("Common.DialogTitle"), uiText("Relay.Ingest.NoKey"));
+				return;
+			}
+			/* the vertical feed's server: its full URL without the key, else the main server */
+			verticalServer = server;
+			if (hasVertical && verticalUrl.endsWith("/" + verticalKey))
+				verticalServer = verticalUrl.chopped(verticalKey.size() + 1);
+			verticalStreamKey = verticalKey;
+		}
+		const bool ctdVertical = hasVertical && ctdVerticalCanvasAvailable();
+
+		QString question;
+		if (srt) {
+			question = uiText("Relay.Ingest.QuestionSrt").arg(srtShown(server));
+			question += "\n" + uiText(srtPassphrase(server).isEmpty() ? "Relay.Ingest.SrtPlain"
+										  : "Relay.Ingest.SrtEncrypted");
+			if (ctdVertical)
+				question +=
+					"\n\n" + uiText("Relay.Ingest.CtdVerticalSrt").arg(srtShown(verticalServer));
+			else if (hasVertical)
+				question += "\n\n" + uiText("Relay.Ingest.AitumSrt").arg(srtShown(verticalServer));
+		} else {
+			question = uiText("Relay.Ingest.Question").arg(server, maskKey(landscapeKey));
+			if (ctdVertical)
+				question +=
+					"\n\n" +
+					uiText("Relay.Ingest.CtdVertical").arg(verticalServer, maskKey(verticalKey));
+			else if (hasVertical)
+				question +=
+					"\n\n" + uiText("Relay.Ingest.Aitum").arg(verticalServer, maskKey(verticalKey));
+		}
 		question += "\n\n" + uiText("Relay.Ingest.Keyframe");
 		const StreamCodecs configured = configuredStreamCodecs();
 		if (streamIssues(configured) & RELAY_ISSUE_VIDEO)
 			question += " " + uiText("Relay.Ingest.WillSwitch").arg(codecLabel(configured.video));
-		if (!verticalKey.isEmpty())
+		if (hasVertical)
 			question += " " + uiText(ctdVertical ? "Relay.Ingest.KeyframeCtdVertical"
 							     : "Relay.Ingest.KeyframeAitum");
 		if (obsMultitrackEnabled())
@@ -1606,7 +1706,7 @@ private:
 
 		obs_data_t *settings = obs_data_create();
 		obs_data_set_string(settings, "server", server.toUtf8().constData());
-		obs_data_set_string(settings, "key", landscapeKey.toUtf8().constData());
+		obs_data_set_string(settings, "key", key.toUtf8().constData());
 		/* CTD OBS shows this service as "CTD Relay" in Settings ▸ Stream; stock OBS ignores it */
 		obs_data_set_bool(settings, "ctd_relay", true);
 		obs_service_t *service = obs_service_create("rtmp_custom", "default_service", settings, nullptr);
@@ -1624,7 +1724,7 @@ private:
 		bool clipboard = !ctdVertical && !verticalUrl.isEmpty();
 		if (ctdVertical) {
 			QString error;
-			verticalSet = setCtdVerticalOutput(verticalServer, verticalKey, error);
+			verticalSet = setCtdVerticalOutput(verticalServer, verticalStreamKey, error);
 			if (verticalSet) {
 				verticalNote = " " + uiText("Relay.Ingest.VerticalSet");
 			} else {
@@ -1644,8 +1744,9 @@ private:
 			QApplication::clipboard()->setText(verticalUrl);
 		/* remembered in the profile, so the pre-flight check knows this stream is CTD Relay's */
 		rememberRelayServer(server);
-		blog(LOG_INFO, "[CTD] relay: OBS's main stream now goes to the chosen profile%s",
-		     verticalSet ? ", and the vertical canvas's too" : "");
+		blog(LOG_INFO, "[CTD] relay: OBS's main stream now goes to the chosen profile%s%s",
+		     verticalSet ? ", and the vertical canvas's too" : "",
+		     !srt ? "" : (srtPassphrase(server).isEmpty() ? ", over SRT" : ", over encrypted SRT"));
 		/* H.264 + AAC, 2 s keyframes, CBR: what CTD Relay can pass on. Last, as it may reload the profile. */
 		const QString fixNote = relayFixNote(makeStreamRelayCompatible());
 		action_->setText(uiText("Relay.Ingest.Done") + verticalNote +
@@ -1955,6 +2056,7 @@ private:
 	uint64_t lastIngestSeq_ = 0;
 	bool wantIngest_ = false;
 	bool wantCreated_ = false;
+	bool checkSrt_ = false; /* startSrtCheck() asked for the profile's addresses */
 };
 
 } // namespace
