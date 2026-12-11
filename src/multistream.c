@@ -5,6 +5,8 @@
 #include "multistream.h"
 #include "http-client.h"
 #include "obsws-config.h"
+#include "uplink/uplink.h"
+#include "uplink/uplink-core.h"
 #include "show/library-mirror.h"
 #include "obs/ctd-settings.h"
 #include "show/json.h"
@@ -175,6 +177,12 @@ static struct {
 	bool obsws_dirty;    /* the setting changed: tell the hub now (or tell it to forget) */
 	uint64_t obsws_sent; /* the fingerprint of the settings last sent (a change is sent at once) */
 	char *obsws_message; /* the outcome, for the dock */
+	/* API v1.21 (Relay Pro): the OBS uplink (§12.3, docs/obs-uplink.md). With it, CTD Relay reaches OBS through the
+	 * plugin's own connection out, so the password is never sent, and every PUT says "password": null (one an older
+	 * version shared is taken back). Until GET /api/v1/ has answered, the revision is unknown and nothing is shared:
+	 * a password must never go to a server that may have the uplink. */
+	char *api_revision;      /* GET /api/v1/ "apiRevision", e.g. "1.22"; NULL when it has none or while unknown */
+	bool api_revision_known; /* GET /api/v1/ answered for this token */
 
 	/* the token's scopes (GET /api/v1/), comma-separated; NULL while unknown */
 	char *scopes;
@@ -482,6 +490,8 @@ static void clear_profile_state(void)
 static void clear_access_state(void)
 {
 	set_string(&ms.scopes, NULL);
+	set_string(&ms.api_revision, NULL);
+	ms.api_revision_known = false;
 	ms.upgrade_requested = false;
 	set_string(&ms.upgrade_want, NULL);
 	set_string(&ms.upgrade_reason, NULL);
@@ -913,8 +923,8 @@ static void set_scopes(const char *scopes)
 	ms.seq++;
 }
 
-/* GET /api/v1/: who this token is, and its scopes (any valid token) */
-static void fetch_whoami(const char *base, const char *token)
+/* GET /api/v1/: who this token is, its scopes and the API revision (any valid token). False when it didn't answer. */
+static bool fetch_whoami(const char *base, const char *token)
 {
 	struct dstr url = {0};
 	dstr_printf(&url, "%s/", base);
@@ -924,15 +934,26 @@ static void fetch_whoami(const char *base, const char *token)
 	dstr_free(&url);
 	if (status != HTTP_OK) {
 		bfree(text);
-		return;
+		return false;
 	}
 	char *scopes = string_array_csv(text, "token", "scopes");
+	obs_data_t *who = obs_data_create_from_json(text);
 	bfree(text);
 	pthread_mutex_lock(&ms.mutex);
-	if (same(ms.token, token))
+	if (same(ms.token, token)) {
 		set_scopes(scopes); /* NULL: this CTD Relay doesn't say (before API v1.2): unknown */
+		const char *revision = obs_data_get_string(who, "apiRevision");
+		if (!ms.api_revision_known || !same(ms.api_revision, revision)) {
+			set_string(&ms.api_revision, *revision ? revision : NULL);
+			ms.api_revision_known = true;
+			ms.obsws_dirty = true; /* held until now; with an uplink, the password stops being sent */
+			ms.seq++;
+		}
+	}
 	pthread_mutex_unlock(&ms.mutex);
+	obs_data_release(who);
 	bfree(scopes);
+	return true;
 }
 
 /* call with the mutex held */
@@ -1263,8 +1284,11 @@ static bool fetch_clock(const char *base, const char *token, const char *profile
 
 /* H22: registers this OBS on the hub, so other apps (CTD Overlay) can find it and message it. Only the token that first
  * registered an id may use it: refused with a 409 (which FFmpeg reports as "another 4xx"; a 429 has its own code), the
- * id belongs to an earlier pairing, so this OBS moves to a new one, once per token. Returns true when registered. */
-static bool heartbeat(const char *base, const char *token)
+ * id belongs to an earlier pairing, so this OBS moves to a new one, once per token. Returns HB_REGISTERED,
+ * HB_REFUSED (a definite no), or HB_UNKNOWN (a failure that may pass: whatever was known still holds). */
+enum hb_result { HB_REFUSED, HB_REGISTERED, HB_UNKNOWN };
+
+static enum hb_result heartbeat(const char *base, const char *token)
 {
 	char machine[64];
 	machine_name(machine, sizeof(machine));
@@ -1281,8 +1305,12 @@ static bool heartbeat(const char *base, const char *token)
 	const enum http_status status = call("PUT", url.array, token, body.array, NULL);
 	dstr_free(&url);
 	dstr_free(&body);
+	if (status == HTTP_OK)
+		return HB_REGISTERED;
+	if (transient(status))
+		return HB_UNKNOWN;
 	if (status != HTTP_OTHER_4XX)
-		return status == HTTP_OK;
+		return HB_REFUSED;
 	pthread_mutex_lock(&ms.mutex);
 	if (!ms.app_id_renewed) {
 		renew_app_id();
@@ -1291,7 +1319,7 @@ static bool heartbeat(const char *base, const char *token)
 		     ms.app_id);
 	}
 	pthread_mutex_unlock(&ms.mutex);
-	return false;
+	return HB_REFUSED;
 }
 
 /*
@@ -1301,7 +1329,7 @@ static bool heartbeat(const char *base, const char *token)
  * (libobs's and FFmpeg's are beyond reach, and obs-websocket keeps it in memory anyway). Returns the seconds until the
  * next try: soon after a failure that may pass, later after one that won't (or a success: the 5-minute refresh).
  */
-static uint64_t send_obs_websocket(const char *base, const char *token, const char *server, bool share)
+static uint64_t send_obs_websocket(const char *base, const char *token, const char *server, bool share, bool uplink)
 {
 	struct obsws_config ws;
 	obsws_config_read(&ws);
@@ -1318,7 +1346,12 @@ static uint64_t send_obs_websocket(const char *base, const char *token, const ch
 	dstr_reserve(&json, 256 + (ws.password ? strlen(ws.password) * 6 : 0)); /* never grown, so never copied */
 	dstr_printf(&json, "{\"enabled\":%s,\"port\":%d,\"authRequired\":%s", share && ws.enabled ? "true" : "false",
 		    ws.port, share && ws.auth_required ? "true" : "false");
-	if (share && ws.auth_required) {
+	if (uplink) {
+		/* v1.21: CTD Relay reaches OBS through the uplink, so the password stays here; every PUT takes back one an
+		 * older version (or a server before its upgrade) was given. Idempotent: a password typed in Relay's own
+		 * Settings is kept (§12.1). */
+		dstr_cat(&json, ",\"password\":null");
+	} else if (share && ws.auth_required) {
 		dstr_cat(&json, ",\"password\":\"");
 		for (const unsigned char *c = (const unsigned char *)ws.password; *c; c++) {
 			if (*c == '"' || *c == '\\')
@@ -1363,7 +1396,9 @@ static uint64_t send_obs_websocket(const char *base, const char *token, const ch
 		ms.obsws_sent = ws.fingerprint; /* failures are retried on the clock, not on every check */
 	if (passing || (share && status == HTTP_OK))
 		ms.obsws_on_relay = true;
-	if (status == HTTP_OK && share) {
+	if (status == HTTP_OK && share && uplink) {
+		dstr_copy(&message, obs_module_text(ws.enabled ? "Relay.Share.Uplink" : "Relay.Share.UplinkServerOff"));
+	} else if (status == HTTP_OK && share) {
 		dstr_printf(&message,
 			    obs_module_text(ws.enabled ? "Relay.Share.Shared" : "Relay.Share.SharedServerOff"),
 			    obs_data_get_string(reply, "host"), obs_data_get_int(reply, "port"));
@@ -2098,7 +2133,9 @@ static void *ms_thread(void *unused)
 	uint64_t next_obsws_check = 0, next_obsws_send = 0; /* v1.6: every 30 s for changes, every 5 min anyway */
 	uint64_t next_release = 0;
 	uint64_t next_guest_feeds = 0, next_whoami = 0, next_upgrade_poll = 0;
-	bool registered = false; /* this connection's latest registration (heartbeat) went through */
+	bool registered = false;     /* this connection's latest definite registration answer (heartbeat) was yes */
+	bool obsws_server_on = true; /* OBS's WebSocket server is on (read every 30 s while shared) */
+	uint64_t next_obsws_on_check = 0;
 	bool events_backing_off = false;
 	int clock_burst_left = 0;
 	char *library_key = NULL; /* "<api base>|<profile>" the library mirror was last asked for (T14) */
@@ -2169,8 +2206,8 @@ static void *ms_thread(void *unused)
 
 		if (base && token) {
 			if (refresh || whoami_dirty || now >= next_whoami) {
-				fetch_whoami(base, token);
-				next_whoami = now + WHOAMI_EVERY_NS;
+				/* soon again after a failure: until it answers, OBS's settings aren't shared */
+				next_whoami = now + (fetch_whoami(base, token) ? WHOAMI_EVERY_NS : 30 * NS_PER_S);
 			}
 			/* API v1.18: more scopes for the same token (§9.3.1) */
 			if (upgrade_requested && upgrade_want) {
@@ -2243,12 +2280,16 @@ static void *ms_thread(void *unused)
 			ms.events_register = false;
 			pthread_mutex_unlock(&ms.mutex);
 			if (register_first || now >= next_heartbeat) {
-				registered = heartbeat(base, token);
+				const enum hb_result hb = heartbeat(base, token);
+				if (hb != HB_UNKNOWN) /* a hiccup doesn't drop the uplink and every phone on it */
+					registered = hb == HB_REGISTERED;
 				next_heartbeat = now + HEARTBEAT_EVERY_NS;
 			}
 			/* v1.6: OBS's WebSocket settings for the hub, while the user shares them; once more to revoke */
 			pthread_mutex_lock(&ms.mutex);
 			const bool share = ms.share_obsws;
+			const bool uplink = ul_api_has_uplink(ms.api_revision);
+			const bool revision_known = ms.api_revision_known;
 			/* unticked, but the hub may still hold them (the revoke failed, or OBS closed before it went) */
 			const bool revoke_owed = !share && ms.obsws_on_relay;
 			/* after (re-)registering too: a new id, or a hub that lost track of this OBS */
@@ -2256,9 +2297,10 @@ static void *ms_thread(void *unused)
 			const uint64_t obsws_sent = ms.obsws_sent;
 			ms.obsws_dirty = false;
 			pthread_mutex_unlock(&ms.mutex);
-			if (!registered) {
+			if (!registered || (share && !revision_known)) {
 				/* not until this connection is registered: before that the hub can't take it (a 404 would read
-				 * as an older hub, and settle a revoke that isn't) */
+				 * as an older hub, and settle a revoke that isn't). A share waits for the API revision too:
+				 * whether the password may go depends on it. */
 				pthread_mutex_lock(&ms.mutex);
 				ms.obsws_dirty = ms.obsws_dirty || obsws_dirty;
 				pthread_mutex_unlock(&ms.mutex);
@@ -2273,7 +2315,23 @@ static void *ms_thread(void *unused)
 				}
 				if (due)
 					next_obsws_send =
-						now + send_obs_websocket(base, token, server, share) * NS_PER_S;
+						now + send_obs_websocket(base, token, server, share, uplink) * NS_PER_S;
+			}
+			/* §12.3: no uplink while OBS's WebSocket server is off (phones then get Relay's own answer, not
+			 * 4101 for every open). Looked at with the share's check, not every round: it reads a file. */
+			if (share && (obsws_dirty || now >= next_obsws_on_check)) {
+				next_obsws_on_check = now + 30 * NS_PER_S;
+				struct obsws_config ws;
+				obsws_config_read(&ws);
+				obsws_server_on = ws.found && ws.enabled;
+				obsws_config_free(&ws);
+			}
+			/* v1.21: the OBS uplink, while shared and registered (Relay refuses an app it doesn't know) */
+			{
+				char id[48];
+				app_id(id, sizeof(id));
+				obs_uplink_set(base, token, id, (unsigned)os_atomic_load_long(&ms.access_generation),
+					       share && uplink && registered && obsws_server_on);
 			}
 			/* an urgent event brings the next batch forward, unless the hub asked us to back off */
 			if (events_urgent && !events_backing_off) {
@@ -2293,6 +2351,8 @@ static void *ms_thread(void *unused)
 				pthread_mutex_unlock(&ms.mutex);
 			}
 		} else {
+			obs_uplink_set(NULL, NULL, NULL, 0, false); /* not connected: no uplink */
+			registered = false;
 			pthread_mutex_lock(&ms.mutex);
 			if (overlay_send)
 				set_overlay_request(MS_OVERLAY_FAILED, obs_module_text("Relay.Request.ConnectFirst"));
@@ -2351,6 +2411,7 @@ void ms_init(void)
 	ms.events_boot_ms = epoch_ms();
 	library_mirror_init();
 	proc_handler_add(obs_get_proc_handler(), "void ctd_relay_paired(out bool paired)", proc_relay_paired, NULL);
+	obs_uplink_start(); /* idle until this thread says where to connect */
 	if (pthread_create(&ms.thread, NULL, ms_thread, NULL) == 0)
 		ms.thread_running = true;
 	if (pthread_create(&ms.events_thread, NULL, ms_events_thread, NULL) == 0)
@@ -2371,6 +2432,7 @@ void ms_shutdown(void)
 		pthread_join(ms.events_thread, NULL);
 		ms.events_thread_running = false;
 	}
+	obs_uplink_stop(); /* after the thread that sets it; closes the uplink and every session */
 	library_mirror_shutdown();
 	os_event_destroy(ms.wake);
 	os_event_destroy(ms.events_wake);
@@ -2391,6 +2453,7 @@ void ms_shutdown(void)
 	while (ms.release_count) /* saved already: tried again next time */
 		drop_release(ms.release_count - 1);
 	set_string(&ms.obsws_message, NULL);
+	set_string(&ms.api_revision, NULL);
 	set_string(&ms.overlay_canvas, NULL);
 	set_string(&ms.overlay_message_id, NULL);
 	set_string(&ms.overlay_message, NULL);
@@ -2449,6 +2512,7 @@ void ms_snapshot_get(struct ms_snapshot *out)
 	out->events_state = ms.events_state;
 	out->events_sent = ms.events_sent;
 	out->share_obs_websocket = ms.share_obsws;
+	out->relay_has_uplink = ul_api_has_uplink(ms.api_revision);
 	out->obs_websocket_message = bstrdup(ms.obsws_message ? ms.obsws_message : "");
 	out->scopes = copy_or_empty(ms.scopes);
 	out->upgrade_state = ms.upgrade_state;
@@ -2737,6 +2801,19 @@ void ms_timecode(int64_t ms_value, double fps, bool wrap_day, char *out, size_t 
 		hours %= 24;
 	snprintf(out, size, "%02lld:%02lld:%02lld:%02lld", (long long)hours, (long long)(seconds / 60 % 60),
 		 (long long)(seconds % 60), (long long)frame);
+}
+
+void ms_uplink_changed(bool register_app)
+{
+	if (!os_atomic_load_bool(&ms.alive))
+		return;
+	pthread_mutex_lock(&ms.mutex);
+	ms.seq++; /* the dock shows the uplink's state */
+	if (register_app)
+		ms.events_register = true; /* §12.3: 404 or 4301: PUT /apps/{appId} again */
+	pthread_mutex_unlock(&ms.mutex);
+	if (register_app)
+		os_event_signal(ms.wake);
 }
 
 void ms_refresh(void)
