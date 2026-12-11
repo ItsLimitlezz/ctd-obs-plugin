@@ -25,7 +25,11 @@ Untick the box, disconnect, or quit OBS, and the uplink closes.
 - **On a CTD Relay with uplinks (1.21+):** OBS's WebSocket password is read from OBS's
   `plugin_config/obs-websocket/config.json` on this computer, used there to answer OBS's challenge, and wiped. It is
   **never sent to Relay**. `PUT /apps/{appId}/obs-websocket` still sends the port and whether OBS asks for a password,
-  and once sends `"password": null` to take back a password an older plugin version shared.
+  and every time it says `"password": null`, which takes back a password an older plugin version (or this one, before
+  the server was upgraded) shared. It is idempotent; a password typed in Relay's own Settings stays (§12.1).
+- **While the revision is unknown** (`GET /api/v1/` hasn't answered yet for this token), nothing is shared: the PUT
+  waits, and `GET /api/v1/` is tried again every 30 s until it answers. A password never goes to a server that may
+  have uplinks.
 - **On an older CTD Relay:** the plugin dials in the way it did before. With the user's OK it sends the password, so
   Relay can reach OBS on the LAN.
 
@@ -41,8 +45,11 @@ Untick the box, disconnect, or quit OBS, and the uplink closes.
   - adds the answer to the client's Identify;
   - then passes every message both ways unchanged.
 
-  OBS's close code goes back to Relay. If OBS can't be reached, or its WebSocket server is off, the plugin closes the
-  session with 4101.
+  OBS's close code goes back to Relay. If OBS can't be reached, the plugin closes the session with 4101. While OBS's
+  WebSocket server is off (checked every 30 s), there is no uplink at all, as §12.3 asks.
+- **Registration hiccups:** the uplink only goes off on a definite "not registered" answer to the heartbeat (404,
+  409, 401, 403). A heartbeat that fails in a way that may pass (no answer, 5xx, 429) keeps it up, with its phones.
+- **Scopes:** a stop for a missing `obs:write` lifts by itself once the scope is granted to the same token.
 - **Liveness:** it answers Relay's pings. If nothing comes from Relay for 30 s, it reconnects. Backoff is 1, 2, 4,
   8, 16, then 30 s, each ±20 %, and goes back to 1 s after 60 s connected.
 - **Refusals and close codes, as in §12.3:**
@@ -56,7 +63,8 @@ Untick the box, disconnect, or quit OBS, and the uplink closes.
   | 429, or close 4304 | waits for `Retry-After`, then retries |
   | close 4300 | another copy took over: stops, and the dock says so |
   | anything else | reconnects with backoff |
-- **Limits:** an OBS message over 64 MB closes its session (1009). At most 32 sessions at once. If more than 96 MB
+- **Limits:** an OBS message over 64 MiB minus 16 bytes closes its session (1009): Relay's 64 MiB limit is on the
+  whole frame, which adds the `"<channel> "` prefix. At most 32 sessions at once. If more than 96 MB
   waits for Relay, the plugin reconnects, and it stops reading from OBS while 8 MB waits.
 
 ## Code
@@ -65,7 +73,7 @@ Untick the box, disconnect, or quit OBS, and the uplink closes.
 |---|---|
 | `src/uplink/ws-core.c` | WebSocket client framing: the upgrade, masked frames out, frames in (fragments, control frames, size cap). Pure C. |
 | `src/uplink/uplink-core.c` | The uplink's rules: `<channel> <payload>`, control messages, Hello/Identify rewrite and obs-websocket's auth answer, backoff, what each refusal or close code means. Pure C. |
-| `src/uplink/uplink-engine.c` | The connections: one thread, libcurl CONNECT_ONLY, select. No libobs. |
+| `src/uplink/uplink-engine.c` | The connections: one thread, libcurl CONNECT_ONLY, poll (WSAPoll on Windows). No libobs. |
 | `src/uplink/uplink.c` | OBS's side: OBS's WebSocket settings, the log, the dock. |
 | `src/multistream.c` | When to run it (`apiRevision`, the share box, registration); no password for 1.21+. |
 

@@ -18,9 +18,9 @@ extern "C" {
 void obs_uplink_start(void);
 void obs_uplink_stop(void);
 
-/* What to connect, from the CTD Relay client's thread. enabled false closes it. Values are copied; a call with the same
- * values does nothing. */
-void obs_uplink_set(const char *api_base, const char *token, const char *app_id, bool enabled);
+/* What to connect, from the CTD Relay client's thread. access: bumped when the token's scopes change. enabled false
+ * closes it. Values are copied; a call with the same values does nothing. */
+void obs_uplink_set(const char *api_base, const char *token, const char *app_id, unsigned access, bool enabled);
 
 /* Any thread. OFF when not started. */
 void obs_uplink_status(struct ul_status *out);

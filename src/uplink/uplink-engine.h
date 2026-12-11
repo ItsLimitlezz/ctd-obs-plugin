@@ -62,10 +62,12 @@ void ul_engine_destroy(struct ul_engine *engine);
 
 /*
  * What to connect: api_base is the CTD Relay API base ("https://relay.example.com/api/v1"), token the plugin's bearer
- * token, app_id its registered app id. enabled false (or any of them NULL/empty) closes the uplink and keeps it closed.
- * A change of any value reconnects (and lifts a stop). The values are copied.
+ * token, app_id its registered app id, access a count the caller bumps when the token's scopes change (so a stop for a
+ * missing scope is lifted once the scope is granted to the same token). enabled false (or any of them NULL/empty)
+ * closes the uplink and keeps it closed. A change of any value reconnects (and lifts a stop). The values are copied.
  */
-void ul_engine_set(struct ul_engine *engine, const char *api_base, const char *token, const char *app_id, bool enabled);
+void ul_engine_set(struct ul_engine *engine, const char *api_base, const char *token, const char *app_id,
+		   unsigned access, bool enabled);
 
 /* Runs until ul_engine_stop; closes everything before it returns. */
 void ul_engine_run(struct ul_engine *engine);

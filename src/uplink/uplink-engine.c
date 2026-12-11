@@ -20,11 +20,13 @@
 #ifdef _WIN32
 #include <winsock2.h>
 #include <windows.h>
+#define poll WSAPoll /* the same struct pollfd and POLLIN / POLLOUT */
+typedef ULONG nfds_t;
 #include <bcrypt.h>
 #else
 #include <fcntl.h>
 #include <pthread.h>
-#include <sys/select.h>
+#include <poll.h>
 #include <time.h>
 #include <unistd.h>
 #endif
@@ -130,6 +132,10 @@ struct conn {
 	const char *protocol;
 	struct ws_buf head; /* the answer while it is a handshake */
 	struct ws_buf out;  /* queued for the socket */
+	/* what is being written: a fixed block, so a write TLS asks to retry is retried from the same memory even when
+	 * `out` grows (OpenSSL refuses a moved buffer: SSL_R_BAD_WRITE_RETRY) */
+	uint8_t stage[16384];
+	size_t stage_len, stage_off;
 	struct ws_decoder dec;
 	struct ws_answer_info answer;
 	uint64_t started;
@@ -155,6 +161,7 @@ struct ul_engine {
 	char *api_base, *token, *app_id;
 	bool enabled;
 	unsigned generation; /* bumped by every ul_engine_set that changes something */
+	unsigned access;     /* the caller's count of the token's scope changes */
 	volatile long stop_requested;
 	struct ul_status status;
 	double scale;
@@ -207,6 +214,18 @@ static void publish(struct ul_engine *e, enum ul_state state, enum ul_stop stop,
 		e->cb.changed(e->cb.opaque, &s);
 }
 
+/* the open-session count changed: the dock's "(N open)" follows */
+static void publish_sessions(struct ul_engine *e)
+{
+	struct ul_status s;
+	LOCK(&e->lock);
+	e->status.sessions = e->channel_count;
+	s = e->status;
+	UNLOCK(&e->lock);
+	if (e->cb.changed)
+		e->cb.changed(e->cb.opaque, &s);
+}
+
 static void conn_free(struct conn *c)
 {
 	if (c->curl)
@@ -215,6 +234,8 @@ static void conn_free(struct conn *c)
 	c->sock = CURL_SOCKET_BAD;
 	ws_buf_free(&c->head);
 	ws_buf_free(&c->out);
+	memset(c->stage, 0, sizeof(c->stage)); /* it may hold an Identify */
+	c->stage_len = c->stage_off = 0;
 	ws_decoder_free(&c->dec);
 	c->phase = PH_CLOSED;
 }
@@ -247,7 +268,18 @@ static bool split_base(const char *base, char *origin, size_t osize, char *host,
 }
 
 /* opens the TCP (and TLS) connection; false with detail on failure */
-static bool conn_open(struct conn *c, const char *origin, bool loopback, int timeout_ms, char *detail, size_t dsize)
+/* libcurl asks this while it connects: a stop asked meanwhile ends the connect, so OBS's exit never waits for it */
+static int connect_progress(void *stop, curl_off_t dltotal, curl_off_t dlnow, curl_off_t ultotal, curl_off_t ulnow)
+{
+	(void)dltotal;
+	(void)dlnow;
+	(void)ultotal;
+	(void)ulnow;
+	return *(volatile long *)stop ? 1 : 0;
+}
+
+static bool conn_open(struct conn *c, const char *origin, bool loopback, int timeout_ms, volatile long *stop,
+		      char *detail, size_t dsize)
 {
 	memset(c, 0, sizeof(*c));
 	c->sock = CURL_SOCKET_BAD;
@@ -267,6 +299,9 @@ static bool conn_open(struct conn *c, const char *origin, bool loopback, int tim
 	curl_easy_setopt(c->curl, CURLOPT_HTTP_VERSION, (long)CURL_HTTP_VERSION_1_1); /* ALPN: never h2 */
 	curl_easy_setopt(c->curl, CURLOPT_NOSIGNAL, 1L);
 	curl_easy_setopt(c->curl, CURLOPT_CONNECTTIMEOUT_MS, (long)timeout_ms);
+	curl_easy_setopt(c->curl, CURLOPT_NOPROGRESS, 0L);
+	curl_easy_setopt(c->curl, CURLOPT_XFERINFOFUNCTION, connect_progress);
+	curl_easy_setopt(c->curl, CURLOPT_XFERINFODATA, (void *)stop);
 	curl_easy_setopt(c->curl, CURLOPT_SSL_VERIFYPEER, 1L);
 	curl_easy_setopt(c->curl, CURLOPT_SSL_VERIFYHOST, 2L);
 	if (loopback)
@@ -324,17 +359,38 @@ static void conn_send_close(struct conn *c, int code, const char *reason)
 	c->close_sent = true;
 }
 
+/* more than `ms` since `since`? False when `since` is later than `now` (stamped after `now` was read this round):
+ * an unsigned `now - since` would wrap and read as a timeout */
+static bool elapsed(uint64_t now, uint64_t since, uint64_t ms)
+{
+	return now > since && now - since > ms;
+}
+
+/* bytes not yet written */
+static size_t conn_pending(const struct conn *c)
+{
+	return c->out.len + (c->stage_len - c->stage_off);
+}
+
 /* writes what's queued, as far as the socket takes it; false when the connection broke */
 static bool conn_flush(struct conn *c)
 {
-	while (c->out.len) {
+	while (conn_pending(c)) {
+		if (c->stage_off == c->stage_len) {
+			const size_t n = c->out.len < sizeof(c->stage) ? c->out.len : sizeof(c->stage);
+			memcpy(c->stage, c->out.data, n);
+			ws_buf_consume(&c->out, n);
+			c->stage_len = n;
+			c->stage_off = 0;
+		}
 		size_t sent = 0;
-		const CURLcode rc = curl_easy_send(c->curl, c->out.data, c->out.len, &sent);
+		const CURLcode rc =
+			curl_easy_send(c->curl, c->stage + c->stage_off, c->stage_len - c->stage_off, &sent);
 		if (rc == CURLE_AGAIN)
-			return true;
+			return true; /* retried later with the same pointer and length */
 		if (rc != CURLE_OK)
 			return false;
-		ws_buf_consume(&c->out, sent);
+		c->stage_off += sent;
 	}
 	return true;
 }
@@ -388,9 +444,7 @@ static void drop_channel(struct ul_engine *e, struct channel *ch, bool tell_rela
 		*pp = ch->next;
 	free(ch);
 	e->channel_count--;
-	LOCK(&e->lock);
-	e->status.sessions = e->channel_count;
-	UNLOCK(&e->lock);
+	publish_sessions(e);
 }
 
 static void drop_all_channels(struct ul_engine *e, bool tell_relay, int code, const char *reason)
@@ -425,7 +479,7 @@ static void open_channel(struct ul_engine *e, uint32_t id)
 	char origin[64], host[32], detail[160];
 	snprintf(origin, sizeof(origin), "http://127.0.0.1:%d/", port);
 	snprintf(host, sizeof(host), "127.0.0.1:%d", port);
-	if (!conn_open(&ch->c, origin, true, 2000, detail, sizeof(detail)) ||
+	if (!conn_open(&ch->c, origin, true, 2000, &e->stop_requested, detail, sizeof(detail)) ||
 	    !conn_queue_request(&ch->c, host, "/", "obswebsocket.json", NULL)) {
 		logf_(e, 1, "obs uplink: session %u: can't reach OBS's WebSocket server on port %d: %s", id, port,
 		      detail);
@@ -437,9 +491,7 @@ static void open_channel(struct ul_engine *e, uint32_t id)
 	ch->next = e->channels;
 	e->channels = ch;
 	e->channel_count++;
-	LOCK(&e->lock);
-	e->status.sessions = e->channel_count;
-	UNLOCK(&e->lock);
+	publish_sessions(e);
 	logf_(e, 0, "obs uplink: session %u opened (%d open)", id, e->channel_count);
 }
 
@@ -476,12 +528,12 @@ static void pump_channel(struct ul_engine *e, struct channel *ch, uint8_t *buf)
 {
 	const uint64_t now = now_ms();
 	if (ch->c.phase == PH_HANDSHAKE) {
-		if (now - ch->c.started > (uint64_t)scaled(e, UL_OBS_HELLO_TIMEOUT_MS)) {
+		if (elapsed(now, ch->c.started, (uint64_t)scaled(e, UL_OBS_HELLO_TIMEOUT_MS))) {
 			drop_channel(e, ch, true, 4101, "OBS didn't answer in time.");
 			return;
 		}
 	} else if (ch->c.phase == PH_OPEN && !ch->hello_seen &&
-		   now - ch->c.started > (uint64_t)scaled(e, UL_OBS_HELLO_TIMEOUT_MS)) {
+		   elapsed(now, ch->c.started, (uint64_t)scaled(e, UL_OBS_HELLO_TIMEOUT_MS))) {
 		drop_channel(e, ch, true, 4101, "OBS didn't send its Hello in time.");
 		return;
 	}
@@ -580,10 +632,10 @@ static void uplink_close(struct ul_engine *e, int code, const char *reason)
 	if (e->up_open && !e->up.eof) {
 		conn_send_close(&e->up, code, reason);
 		const uint64_t until = now_ms() + 1000;
-		while (e->up.out.len && now_ms() < until) {
+		while (conn_pending(&e->up) && now_ms() < until) {
 			if (!conn_flush(&e->up))
 				break;
-			if (e->up.out.len)
+			if (conn_pending(&e->up))
 				sleep_ms(10);
 		}
 	}
@@ -704,7 +756,8 @@ static void run_uplink(struct ul_engine *e, const char *base, const char *token,
 	char full_path[1024];
 	snprintf(full_path, sizeof(full_path), "%s/apps/%s/obs/uplink", path, app_id);
 	publish(e, UL_STATE_CONNECTING, UL_STOP_NONE, NULL);
-	if (!conn_open(&e->up, origin, false, scaled(e, HANDSHAKE_TIMEOUT_MS), detail, sizeof(detail)) ||
+	if (!conn_open(&e->up, origin, false, scaled(e, HANDSHAKE_TIMEOUT_MS), &e->stop_requested, detail,
+		       sizeof(detail)) ||
 	    !conn_queue_request(&e->up, host, full_path, UL_SUBPROTOCOL, token)) {
 		conn_free(&e->up);
 		r->outcome = OUT_RETRY;
@@ -728,25 +781,21 @@ static void run_uplink(struct ul_engine *e, const char *base, const char *token,
 			r->outcome = OUT_STOPPED;
 			break;
 		}
-		/* wait for any socket (at most 100 ms) */
-		fd_set rd, wr;
-		FD_ZERO(&rd);
-		FD_ZERO(&wr);
-		curl_socket_t maxfd = e->up.sock;
-		FD_SET(e->up.sock, &rd);
-		if (e->up.out.len)
-			FD_SET(e->up.sock, &wr);
-		for (struct channel *ch = e->channels; ch; ch = ch->next) {
+		/* wait for any socket (at most 100 ms); poll, not select: a descriptor past FD_SETSIZE is fine */
+		struct pollfd fds[1 + UL_MAX_CHANNELS + 1];
+		nfds_t nfds = 0;
+		fds[nfds].fd = e->up.sock;
+		fds[nfds].events = (short)(POLLIN | (conn_pending(&e->up) ? POLLOUT : 0));
+		fds[nfds++].revents = 0;
+		for (struct channel *ch = e->channels; ch && nfds < sizeof(fds) / sizeof(fds[0]); ch = ch->next) {
 			if (ch->c.sock == CURL_SOCKET_BAD)
 				continue;
-			FD_SET(ch->c.sock, &rd);
-			if (ch->c.out.len)
-				FD_SET(ch->c.sock, &wr);
-			if (ch->c.sock > maxfd)
-				maxfd = ch->c.sock;
+			fds[nfds].fd = ch->c.sock;
+			fds[nfds].events = (short)(POLLIN | (conn_pending(&ch->c) ? POLLOUT : 0));
+			fds[nfds++].revents = 0;
 		}
-		struct timeval tv = {0, 100000};
-		select((int)maxfd + 1, &rd, &wr, NULL, &tv);
+		if (poll(fds, nfds, 100) < 0)
+			sleep_ms(100); /* never a busy loop */
 
 		const uint64_t now = now_ms();
 		/* the uplink: write, then read */
@@ -888,7 +937,8 @@ static void run_uplink(struct ul_engine *e, const char *base, const char *token,
 		if (e->up.phase == PH_PROBLEM &&
 		    (e->up.eof ||
 		     (e->up.answer.content_length >= 0 && problem.len >= (size_t)e->up.answer.content_length) ||
-		     problem.len >= MAX_PROBLEM || now - e->up.started > (uint64_t)scaled(e, HANDSHAKE_TIMEOUT_MS))) {
+		     problem.len >= MAX_PROBLEM ||
+		     elapsed(now, e->up.started, (uint64_t)scaled(e, HANDSHAKE_TIMEOUT_MS)))) {
 			char code[48];
 			ws_problem_code(problem.data, problem.len, code, sizeof(code));
 			const int status = e->up.answer.status;
@@ -898,19 +948,21 @@ static void run_uplink(struct ul_engine *e, const char *base, const char *token,
 			conn_free(&e->up);
 			break;
 		}
-		if (e->up.phase == PH_HANDSHAKE && now - e->up.started > (uint64_t)scaled(e, HANDSHAKE_TIMEOUT_MS)) {
+		if (e->up.phase == PH_HANDSHAKE &&
+		    elapsed(now, e->up.started, (uint64_t)scaled(e, HANDSHAKE_TIMEOUT_MS))) {
 			r->outcome = OUT_RETRY;
 			snprintf(r->detail, sizeof(r->detail), "CTD Relay didn't answer in time.");
 			conn_free(&e->up);
 			break;
 		}
-		if (e->up_open && !e->welcomed && now - e->hello_sent_at > (uint64_t)scaled(e, WELCOME_TIMEOUT_MS)) {
+		if (e->up_open && !e->welcomed &&
+		    elapsed(now, e->hello_sent_at, (uint64_t)scaled(e, WELCOME_TIMEOUT_MS))) {
 			uplink_close(e, 1002, "");
 			r->outcome = OUT_RETRY;
 			snprintf(r->detail, sizeof(r->detail), "CTD Relay didn't welcome the OBS uplink.");
 			break;
 		}
-		if (e->up_open && now - e->last_rx > (uint64_t)scaled(e, e->timeout_ms)) {
+		if (e->up_open && elapsed(now, e->last_rx, (uint64_t)scaled(e, e->timeout_ms))) {
 			logf_(e, 1, "obs uplink: nothing from CTD Relay for %d s, reconnecting", e->timeout_ms / 1000);
 			uplink_close(e, 1001, "");
 			r->outcome = OUT_RETRY;
@@ -987,17 +1039,19 @@ static char *dup_or_null(const char *s)
 	return s && *s ? strdup(s) : NULL;
 }
 
-void ul_engine_set(struct ul_engine *e, const char *api_base, const char *token, const char *app_id, bool enabled)
+void ul_engine_set(struct ul_engine *e, const char *api_base, const char *token, const char *app_id, unsigned access,
+		   bool enabled)
 {
 	LOCK(&e->lock);
 	if (!same_str(e->api_base, api_base) || !same_str(e->token, token) || !same_str(e->app_id, app_id) ||
-	    e->enabled != enabled) {
+	    e->access != access || e->enabled != enabled) {
 		wipe_free(&e->api_base);
 		wipe_free(&e->token);
 		wipe_free(&e->app_id);
 		e->api_base = dup_or_null(api_base);
 		e->token = dup_or_null(token);
 		e->app_id = dup_or_null(app_id);
+		e->access = access;
 		e->enabled = enabled;
 		e->generation++;
 	}
@@ -1054,7 +1108,10 @@ void ul_engine_run(struct ul_engine *e)
 			stopped = false;
 		}
 		if (!enabled || stopped) {
-			if (!enabled)
+			LOCK(&e->lock);
+			const bool was_off = e->status.state == UL_STATE_OFF;
+			UNLOCK(&e->lock);
+			if (!enabled && !was_off) /* once, not every second */
 				publish(e, UL_STATE_OFF, UL_STOP_NONE, "");
 			wipe_free(&base);
 			wipe_free(&token);

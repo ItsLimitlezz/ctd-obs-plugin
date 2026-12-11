@@ -111,7 +111,7 @@ int main(int argc, char **argv)
 	struct ul_callbacks cb = {NULL, obs_settings, log_cb, changed};
 	struct ul_engine *e = ul_engine_create(&cb, "0.10.0-test", "32.2.2");
 	ul_engine_set_time_scale(e, scale);
-	ul_engine_set(e, argv[1], argv[2], argv[3], true);
+	ul_engine_set(e, argv[1], argv[2], argv[3], 0, true);
 	pthread_t t;
 	pthread_create(&t, NULL, run, e);
 	const time_t until = time(NULL) + seconds;

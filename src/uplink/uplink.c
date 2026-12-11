@@ -77,10 +77,10 @@ void obs_uplink_stop(void)
 	engine = NULL;
 }
 
-void obs_uplink_set(const char *api_base, const char *token, const char *app_id, bool enabled)
+void obs_uplink_set(const char *api_base, const char *token, const char *app_id, unsigned access, bool enabled)
 {
 	if (engine)
-		ul_engine_set(engine, api_base, token, app_id, enabled);
+		ul_engine_set(engine, api_base, token, app_id, access, enabled);
 }
 
 void obs_uplink_status(struct ul_status *out)

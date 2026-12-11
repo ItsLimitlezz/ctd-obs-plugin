@@ -409,6 +409,8 @@ bool cj_set_string_value(cj *v, const char *s)
 	char *d = dup_str(s ? s : "");
 	if (!d)
 		return false;
+	if (v->text)
+		memset(v->text, 0, strlen(v->text)); /* it may have held a secret (uplink-core.c) */
 	free(v->text);
 	v->text = d;
 	return true;

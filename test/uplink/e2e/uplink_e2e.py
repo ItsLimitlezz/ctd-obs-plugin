@@ -175,6 +175,7 @@ class FakeObs:
         self.sessions = []  # Ws of each session
         self.identified = 0
         self.bad_auth = 0
+        self.secrets = []  # each session's derived secret, b64(sha256(password + salt)): never to reach Relay
         self.lock = threading.Lock()
         threading.Thread(target=self._serve, daemon=True).start()
 
@@ -197,6 +198,8 @@ class FakeObs:
             op, msg = ws.recv()
             ident = json.loads(msg)
             secret = base64.b64encode(hashlib.sha256((OBS_PASSWORD + salt).encode()).digest()).decode()
+            with self.lock:
+                self.secrets.append(secret)
             want = base64.b64encode(hashlib.sha256((secret + challenge).encode()).digest()).decode()
             if ident.get("op") != 1 or ident["d"].get("authentication") != want:
                 with self.lock:
@@ -482,8 +485,10 @@ def scenario_main(exe, relay, obs, port_file):
         f.write(str(obs.port))
 
     # the password never travels
-    secret = base64.b64encode(hashlib.sha256(OBS_PASSWORD.encode()).digest()).decode()
-    check(not any(OBS_PASSWORD in fr or secret in fr for fr in u.frames), "OBS's password never reaches Relay")
+    with obs.lock:
+        secrets = list(obs.secrets)
+    check(secrets and not any(OBS_PASSWORD in fr or any(x in fr for x in secrets) for fr in u.frames),
+          "OBS's password (and the secret derived from it) never reaches Relay")
     check(not any('"authentication"' in fr for fr in u.frames), "no authentication field ever reaches Relay")
 
     # another connection takes over: the plugin stops and says why

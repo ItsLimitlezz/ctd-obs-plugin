@@ -229,7 +229,9 @@ char *ul_rewrite_identify(const uint8_t *msg, size_t len, const struct ul_auth *
 		memset(answer, 0, sizeof(answer));
 	}
 	char *text = cj_print(v, false);
-	/* the parsed tree held the answer too: scrub it before it goes back to the allocator */
+	/* the parsed tree held the answer too: scrub it before it goes back to the allocator (cj_set_string_value zeroes
+	 * the old text). cj_print's buffer may have left partial copies when it grew; the answer is only good for this
+	 * one challenge, so that is defence in depth, not a leak of the password. */
 	cj *a = cj_get(d, "authentication");
 	if (a)
 		cj_set_string_value(a, "");

@@ -17,7 +17,9 @@ extern "C" {
 #define UL_SUBPROTOCOL "ctd-obs-uplink.1"
 #define UL_MAX_CONTROL (64 * 1024)          /* a control payload larger than this is a protocol error */
 #define UL_MAX_FROM_RELAY (2 * 1024 * 1024) /* Relay sends at most 1 MB per frame; anything past 2 MB is wrong */
-#define UL_MAX_FROM_OBS (64 * 1024 * 1024)  /* an OBS message larger than this closes its channel with 1009 */
+/* an OBS message larger than this closes its channel with 1009. Relay's limit (64 MiB) is on the whole uplink frame,
+ * which adds "<channel> " (at most 10 bytes) to the message: past that Relay would close the uplink itself. */
+#define UL_MAX_FROM_OBS (64 * 1024 * 1024 - 16)
 #define UL_MAX_CHANNELS 32
 #define UL_DEAD_AFTER_MS 30000      /* no frame from Relay for this long: the uplink is dead */
 #define UL_STABLE_AFTER_MS 60000    /* an uplink up this long after welcome resets the backoff */
