@@ -103,6 +103,10 @@ if(CMAKE_PROJECT_NAME STREQUAL "obs-studio")
       src/nextcloud/nc-keychain.c
       src/nextcloud/nextcloud.c
       src/ui/nextcloud-section.cpp
+      src/uplink/uplink-core.c
+      src/uplink/uplink-engine.c
+      src/uplink/uplink.c
+      src/uplink/ws-core.c
   )
   target_include_directories(ctd-live-source PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
   target_link_libraries(
@@ -260,6 +264,12 @@ target_sources(
     src/nextcloud/nextcloud.c
     src/ui/nextcloud-section.cpp
 )
+# The OBS uplink to CTD Relay Pro (API §12.3, docs/obs-uplink.md): ws-core.c and uplink-core.c are pure C with their own
+# tests, uplink-engine.c is tested end to end against a stand-in Relay and OBS (test/uplink)
+target_sources(
+  ${CMAKE_PROJECT_NAME}
+  PRIVATE src/uplink/uplink-core.c src/uplink/uplink-engine.c src/uplink/uplink.c src/uplink/ws-core.c
+)
 if(WIN32)
   target_link_libraries(${CMAKE_PROJECT_NAME} PRIVATE ws2_32 bcrypt advapi32)
 endif()
@@ -314,4 +324,5 @@ add_subdirectory(test/keep-live)
 add_subdirectory(test/failover)
 add_subdirectory(test/relay-feed)
 add_subdirectory(test/nextcloud)
+add_subdirectory(test/uplink)
 add_subdirectory(test/producer)

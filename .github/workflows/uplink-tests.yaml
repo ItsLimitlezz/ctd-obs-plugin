@@ -1,0 +1,53 @@
+name: OBS Uplink Tests
+on:
+  pull_request:
+    paths:
+      - src/uplink/**
+      - src/show/json.*
+      - src/show/sha256.*
+      - src/show/show-fs.*
+      - test/uplink/**
+      - .github/workflows/uplink-tests.yaml
+  push:
+    branches: [main]
+    paths:
+      - src/uplink/**
+      - test/uplink/**
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  unit:
+    name: ctd-uplink-tests (${{ matrix.os }}) 🧪
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-2022, macos-15]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build and run the WebSocket framing and uplink rules tests 🧪
+        shell: bash
+        run: |
+          cmake -S test/uplink -B build-uplink-tests -DCMAKE_BUILD_TYPE=Debug
+          cmake --build build-uplink-tests --config Debug --target ctd-uplink-tests
+          ctest --test-dir build-uplink-tests -C Debug --output-on-failure
+
+  e2e:
+    name: OBS uplink, end to end (ubuntu-24.04) 🔌
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install libcurl 📦
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libcurl4-openssl-dev
+
+      - name: Sessions, refusals, drops and silence, against a stand-in CTD Relay and OBS 🔌
+        run: |
+          cmake -S test/uplink -B build-uplink-e2e -DCMAKE_BUILD_TYPE=Debug \
+            -DCMAKE_C_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer"
+          cmake --build build-uplink-e2e --target ctd-uplink-e2e
+          python3 -I test/uplink/e2e/uplink_e2e.py build-uplink-e2e/ctd-uplink-e2e

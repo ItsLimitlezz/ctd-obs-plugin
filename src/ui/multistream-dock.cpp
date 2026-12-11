@@ -44,6 +44,7 @@
 #include <vector>
 
 #include "../multistream.h"
+#include "../uplink/uplink.h"
 #include "../obs/servers.h"
 #include "../overlay-scenes.h"
 #include "../relay-encoder.h"
@@ -981,12 +982,18 @@ private:
 	{
 		if (on) {
 			const QString server = server_->text().trimmed();
-			QString detail = uiText("Relay.Share.Detail")
-						 .arg(server.isEmpty() ? uiText("Relay.Share.ThisServer") : server);
-			if (server.startsWith("https://", Qt::CaseInsensitive))
-				detail += "\n\n" + uiText("Relay.Share.Https");
-			else
-				detail += "\n\n" + uiText("Relay.Share.Http");
+			const QString name = server.isEmpty() ? uiText("Relay.Share.ThisServer") : server;
+			QString detail;
+			if (relayHasUplink_) {
+				/* v1.21: CTD OBS connects out; the password stays on this PC (docs/obs-uplink.md) */
+				detail = uiText("Relay.Share.DetailUplink").arg(name);
+			} else {
+				detail = uiText("Relay.Share.Detail").arg(name);
+				if (server.startsWith("https://", Qt::CaseInsensitive))
+					detail += "\n\n" + uiText("Relay.Share.Https");
+				else
+					detail += "\n\n" + uiText("Relay.Share.Http");
+			}
 			if (QMessageBox::question(this, uiText("Common.DialogTitle"),
 						  detail + "\n\n" + uiText("Relay.Share.Question")) !=
 			    QMessageBox::Yes) {
@@ -1297,8 +1304,16 @@ private:
 		connect_->setText(uiText(s.link != MS_DISCONNECTED ? "Relay.Disconnect" : "Relay.Connect"));
 		const bool connected = s.link == MS_CONNECTED;
 		shareObsws_->setChecked(s.share_obs_websocket);
-		shareStatus_->setText(QString::fromUtf8(s.obs_websocket_message));
-		shareStatus_->setVisible(s.link != MS_DISCONNECTED && *s.obs_websocket_message);
+		relayHasUplink_ = s.relay_has_uplink;
+		QString shareText = QString::fromUtf8(s.obs_websocket_message);
+		if (s.share_obs_websocket && s.relay_has_uplink) {
+			/* the OBS uplink's own state wins: it is what CTD Live Mobile goes through */
+			const QString uplink = uplinkText();
+			if (!uplink.isEmpty())
+				shareText = uplink;
+		}
+		shareStatus_->setText(shareText);
+		shareStatus_->setVisible(s.link != MS_DISCONNECTED && !shareText.isEmpty());
 		profile_->setEnabled(connected && !s.profile_locked);
 		connected_ = connected;
 		updateRoute();
@@ -1860,6 +1875,38 @@ private:
 	QPushButton *approve_;
 	QPushButton *allow_;
 	QCheckBox *shareObsws_;
+	bool relayHasUplink_ = false;
+
+	/* the OBS uplink's state, for the share line; empty when there is nothing to say */
+	static QString uplinkText()
+	{
+		struct ul_status u;
+		obs_uplink_status(&u);
+		switch (u.state) {
+		case UL_STATE_CONNECTED:
+			return u.sessions > 0 ? uiText("Relay.Uplink.ConnectedSessions").arg(u.sessions)
+					      : uiText("Relay.Uplink.Connected");
+		case UL_STATE_CONNECTING:
+			return uiText("Relay.Uplink.Connecting");
+		case UL_STATE_WAITING:
+			return uiText("Relay.Uplink.Waiting");
+		case UL_STATE_STOPPED:
+			switch (u.stop) {
+			case UL_STOP_REVOKED:
+				return uiText("Relay.Uplink.Revoked");
+			case UL_STOP_NO_SCOPE:
+				return uiText("Relay.Share.NoScope");
+			case UL_STOP_APP_OWNED:
+				return uiText("Relay.Uplink.AppOwned");
+			case UL_STOP_DUPLICATE:
+				return uiText("Relay.Uplink.Duplicate");
+			default:
+				return uiText("Relay.Uplink.Stopped");
+			}
+		default:
+			return QString();
+		}
+	}
 	QLabel *shareStatus_;
 	QComboBox *profile_;
 	ShowProfilesSection *showProfiles_;

@@ -109,6 +109,9 @@ struct ms_snapshot {
 	long long events_sent;    /* events the hub accepted since OBS started */
 	bool share_obs_websocket; /* API v1.6: OBS's WebSocket settings are shared with the hub (the user ticked it) */
 	char *obs_websocket_message; /* the outcome of the last share, for the dock */
+	/* API v1.21 (Relay Pro): this CTD Relay takes the OBS uplink (docs/obs-uplink.md): sharing then opens a connection
+	 * out from this computer and never sends OBS's password. Its state: obs_uplink_status. */
+	bool relay_has_uplink;
 	/* the token's scopes as CTD Relay reports them (GET /api/v1/), comma-separated; empty while unknown (an older
 	 * CTD Relay, or not asked yet): then only a 403 tells */
 	char *scopes;
@@ -180,6 +183,8 @@ void ms_request_ingest(void);
 /* Asks the profile's CTD Overlay for a new overlay (overlay.create); the outcome arrives in the snapshot. */
 void ms_request_overlay(const char *template_id, const char *canvas);
 /* Refreshes everything now instead of at the next poll. */
+/* The OBS uplink's state changed (any thread); register_app: CTD Relay doesn't know this app id, register it again. */
+void ms_uplink_changed(bool register_app);
 void ms_refresh(void);
 /* The shared clock as of now. Cheap: meant for a readout that redraws every frame. */
 void ms_clock_get(struct ms_clock *out);
