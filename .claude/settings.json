@@ -1,5 +1,16 @@
 {
   "permissions": {
-    "allow": ["Bash(gh api -X PUT repos/ItsLimitlezz/*/pulls/*/merge*)"]
+    "allow": [
+      "Bash(gh api -X PUT repos/ItsLimitlezz/*/pulls/*/merge*)",
+      "Bash(gh pr merge:*)",
+      "Bash(gh workflow run:*)",
+      "Bash(gh run rerun:*)",
+      "Bash(gh api -X POST repos/ItsLimitlezz/*/actions/workflows/*/dispatches*)",
+      "Bash(gh api -X POST repos/ItsLimitlezz/*/actions/runs/*/rerun*)",
+      "Bash(git push origin --delete:*)",
+      "Bash(gh api -X DELETE repos/ItsLimitlezz/*/git/refs/heads/*)",
+      "mcp__claude-code-remote__send_message",
+      "mcp__claude-code-remote__add_repo"
+    ]
   }
 }
