@@ -148,12 +148,13 @@ static void poll_once(struct mtx_poller *p, const struct ctd_server *server)
 {
 	char host[256];
 	int port = 0;
+	bool tls = false;
 	struct mtx_poll_snapshot next = {0};
-	if (!ctd_server_api_address(server, host, sizeof(host), &port)) {
+	if (!ctd_server_api_address(server, host, sizeof(host), &port, &tls)) {
 		next.status = MTX_API_NOT_FOUND; /* the profile has no API */
 	} else {
-		const struct mtx_api_server api = {host,           port, server->api_user, server->api_pass,
-						   poll_interrupt, p,    server->api_token};
+		const struct mtx_api_server api = {host,           port, server->api_user,  server->api_pass,
+						   poll_interrupt, p,    server->api_token, tls};
 		const uint64_t start = os_gettime_ns();
 		struct mtx_path_list paths = {0};
 		next.status = mtx_api_list_paths(&api, &paths);
@@ -350,6 +351,18 @@ void mtx_poller_snapshot(struct mtx_poller *poller, struct mtx_poll_snapshot *ou
 	pthread_mutex_lock(&poller->mutex);
 	copy_snapshot(out, &poller->snapshot);
 	pthread_mutex_unlock(&poller->mutex);
+}
+
+void mtx_poller_snapshot_wait(struct mtx_poller *poller, struct mtx_poll_snapshot *out, int timeout_ms)
+{
+	const uint64_t give_up = os_gettime_ns() + (uint64_t)(timeout_ms > 0 ? timeout_ms : 0) * 1000000ull;
+	for (;;) {
+		mtx_poller_snapshot(poller, out);
+		if (out->updated_ns || !poller || os_gettime_ns() >= give_up)
+			return;
+		mtx_poll_snapshot_free(out);
+		os_sleep_ms(20);
+	}
 }
 
 void mtx_poller_refresh(struct mtx_poller *poller)

@@ -20,6 +20,8 @@
 #include <obs-module.h>
 #include <obs-frontend-api.h>
 #include <util/dstr.h>
+#include <util/platform.h>
+#include <util/threading.h>
 
 #include <string.h>
 
@@ -31,8 +33,13 @@ struct ws_request_callback {
 	void *param;
 };
 
+/* Written once, in obs_module_post_load, before ws_live is set; read only while ws_live is set. obs-websocket unloads
+ * before this module (libobs unloads modules in reverse load order), but CTD threads and sources can still emit then,
+ * so OBS's exit clears ws_live and waits for the emits already inside obs-websocket (ws_emitting) to finish. */
 static proc_handler_t *ws_ph;
 static void *ws_vendor;
+static volatile bool ws_live;
+static volatile long ws_emitting;
 
 /* ---------------------------------------------------------- vendor API -- */
 
@@ -116,8 +123,9 @@ static void get_streams(obs_data_t *request, obs_data_t *response, void *param)
 	obs_data_set_string(response, "serverId", s.id);
 	struct mtx_poller *poller = mtx_poller_acquire(s.id);
 	ctd_server_free(&s);
+	/* a poller nothing else was using starts now: its first poll, not an empty "unknown" (obs-websocket's thread) */
 	struct mtx_poll_snapshot snap;
-	mtx_poller_snapshot(poller, &snap);
+	mtx_poller_snapshot_wait(poller, &snap, 4000);
 	obs_data_set_string(response, "status", api_status_name(snap.status));
 	obs_data_set_string(response, "version", snap.version);
 	obs_data_set_int(response, "latencyMs", snap.latency_ms);
@@ -728,8 +736,26 @@ static void get_keep_scenes_live(obs_data_t *request, obs_data_t *response, void
 
 /* ---------------------------------------------------------------- API -- */
 
+/* No more events to obs-websocket from here on; returns once none is still being handed to it (bounded). */
+static void ws_vendor_close(void)
+{
+	if (!os_atomic_set_bool(&ws_live, false))
+		return;
+	for (int i = 0; i < 2000 && os_atomic_load_long(&ws_emitting) > 0; i++)
+		os_sleep_ms(1);
+}
+
+static void frontend_event(enum obs_frontend_event event, void *unused)
+{
+	UNUSED_PARAMETER(unused);
+	/* well before obs-websocket unloads: OBS sends these as it starts closing */
+	if (event == OBS_FRONTEND_EVENT_SCRIPTING_SHUTDOWN || event == OBS_FRONTEND_EVENT_EXIT)
+		ws_vendor_close();
+}
+
 void ws_vendor_register(void)
 {
+	obs_frontend_add_event_callback(frontend_event, NULL);
 	ws_ph = websocket_ph();
 	if (!ws_ph) {
 		blog(LOG_INFO, "[CTD] live-source: obs-websocket isn't loaded: no \"ctd\" vendor requests");
@@ -769,17 +795,27 @@ void ws_vendor_register(void)
 			register_request("GetKeepScenesLive", get_keep_scenes_live);
 	blog(ok ? LOG_INFO : LOG_WARNING, "[CTD] live-source: obs-websocket vendor \"ctd\" %s",
 	     ok ? "registered" : "partly registered");
+	os_atomic_set_bool(&ws_live, true); /* publishes ws_ph and ws_vendor to the emitting threads */
+}
+
+void ws_vendor_shutdown(void)
+{
+	obs_frontend_remove_event_callback(frontend_event, NULL);
+	ws_vendor_close();
 }
 
 void ws_vendor_emit(const char *event_type, obs_data_t *data)
 {
 	webhook_post(event_type, data); /* I4: the same events, without obs-websocket too */
-	if (!ws_ph || !ws_vendor)
-		return;
-	calldata_t cd = {0};
-	calldata_set_ptr(&cd, "vendor", ws_vendor);
-	calldata_set_string(&cd, "type", event_type);
-	calldata_set_ptr(&cd, "data", data);
-	proc_handler_call(ws_ph, "vendor_event_emit", &cd);
-	calldata_free(&cd);
+	/* counted before ws_live is read, so ws_vendor_close either sees this emit or this emit sees it closed */
+	os_atomic_inc_long(&ws_emitting);
+	if (os_atomic_load_bool(&ws_live)) {
+		calldata_t cd = {0};
+		calldata_set_ptr(&cd, "vendor", ws_vendor);
+		calldata_set_string(&cd, "type", event_type);
+		calldata_set_ptr(&cd, "data", data);
+		proc_handler_call(ws_ph, "vendor_event_emit", &cd);
+		calldata_free(&cd);
+	}
+	os_atomic_dec_long(&ws_emitting);
 }

@@ -346,7 +346,7 @@ void servers_remove(const char *id)
 	notify(id); /* its sources fall back to the default profile */
 }
 
-bool ctd_server_api_address(const struct ctd_server *server, char *host, size_t size, int *port)
+bool ctd_server_api_address(const struct ctd_server *server, char *host, size_t size, int *port, bool *tls)
 {
 	const char *url = server->api_url ? server->api_url : "";
 	while (*url == ' ')
@@ -355,7 +355,16 @@ bool ctd_server_api_address(const struct ctd_server *server, char *host, size_t 
 		return false;
 	const char *scheme = strstr(url, "://");
 	const char *start = scheme ? scheme + 3 : url;
-	*port = 9997;
+	bool https = false;
+	if (scheme) {
+		const size_t scheme_len = (size_t)(scheme - url);
+		https = scheme_len == 5 && astrcmpi_n(url, "https", 5) == 0;
+		if (!https && !(scheme_len == 4 && astrcmpi_n(url, "http", 4) == 0))
+			return false;
+	}
+	if (tls)
+		*tls = https;
+	*port = https ? 443 : 9997;
 	size_t length = strcspn(start, "/");
 	const char *end = start + length;
 	const char *colon = NULL;

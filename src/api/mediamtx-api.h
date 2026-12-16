@@ -23,6 +23,7 @@ struct mtx_api_server {
 	int (*interrupt)(void *); /* may be NULL; aborts a request as soon as it returns non-zero */
 	void *opaque;
 	const char *token; /* a bearer token (MediaMTX JWT auth) instead of user/pass; may be NULL */
+	bool tls;          /* https (the certificate is checked), else http */
 };
 
 struct mtx_path {

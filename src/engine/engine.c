@@ -169,6 +169,8 @@ struct ctd_engine {
 	double audio_delay_pending_ns; /* what the frame being stretched adds, before the next one is stamped */
 	int video_step_wait;           /* frames until the next single-frame step */
 	long limit_logged_ms;
+	bool no_video_track; /* the session plays no video (none in the stream, or no decoder): its delay can't move */
+	bool no_audio_track; /* the same for audio */
 	/* published */
 	volatile long video_delay_ms;
 	volatile long audio_delay_ms;
@@ -803,8 +805,10 @@ static void publish_delay(struct ctd_engine *e)
 	if (limit > 0 && video_goal > (double)limit * 1e6)
 		video_goal = (double)limit * 1e6;
 	const double audio_goal = (double)(eng_load_long(&e->audio_delay_target_ms) + group) * 1e6;
-	const bool video_there = e->audio_only || fabs(e->video_delay_ns - video_goal) <= frame_ns(e) / 2;
-	const bool audio_there = e->no_audio || fabs(e->audio_delay_ns - audio_goal) <= 1000000.0;
+	/* a track the session doesn't play never moves, so it can't hold the other one up */
+	const bool video_there = e->audio_only || e->no_video_track ||
+				 fabs(e->video_delay_ns - video_goal) <= frame_ns(e) / 2;
+	const bool audio_there = e->no_audio || e->no_audio_track || fabs(e->audio_delay_ns - audio_goal) <= 1000000.0;
 	eng_store_bool(&e->delay_settled, video_there && audio_there);
 }
 
@@ -1564,6 +1568,8 @@ static bool run_session(struct ctd_engine *e, const char *url, const char *strea
 	eng_log(e, CTD_LOG_INFO, "connected: video=%s%s%s audio=%s", vdec ? vdec->codec->name : "none",
 		on_gpu ? " on " : "", on_gpu ? hw_decode_name(&e->hw) : "", adec ? adec->codec->name : "none");
 	eng_store_long(&e->video_device, on_gpu ? (long)e->hw.type : 0);
+	e->no_video_track = !vdec; /* for "settled" (publish_delay) */
+	e->no_audio_track = !adec;
 	note_connected_input(e, vdec, adec);
 	/* the stream's own frame rate, for "low frame rate" (6.2) */
 	if (video_index >= 0) {

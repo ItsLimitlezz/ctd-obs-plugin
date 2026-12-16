@@ -270,16 +270,17 @@ private:
 		s.api_url = const_cast<char *>(apiUrl.c_str());
 		char host[256];
 		int port = 0;
-		if (!ctd_server_api_address(&s, host, sizeof(host), &port)) {
+		bool tls = false;
+		if (!ctd_server_api_address(&s, host, sizeof(host), &port, &tls)) {
 			testResult_->setText(uiText("Servers.Test.NoApi"));
 			return;
 		}
 		testResult_->setText(uiText("Servers.Testing"));
 		QPointer<QLabel> result = testResult_;
-		std::thread([result, apiHost = std::string(host), port, user = utf8(apiUser_),
+		std::thread([result, apiHost = std::string(host), port, tls, user = utf8(apiUser_),
 			     pass = apiPass_->text().toStdString(), token = utf8(apiToken_)] {
-			const struct mtx_api_server server = {apiHost.c_str(), port,    user.c_str(), pass.c_str(),
-							      nullptr,         nullptr, token.c_str()};
+			const struct mtx_api_server server = {apiHost.c_str(), port,    user.c_str(),  pass.c_str(),
+							      nullptr,         nullptr, token.c_str(), tls};
 			struct mtx_path_list list = {};
 			const enum mtx_api_status status = mtx_api_list_paths(&server, &list);
 			size_t live = 0;

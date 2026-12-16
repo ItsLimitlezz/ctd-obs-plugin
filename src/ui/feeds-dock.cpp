@@ -690,13 +690,14 @@ private:
 	/* ------------------------------------------------- H8 config writes -- */
 
 	/* the profile's API, for a write; false (and says why) when the profile doesn't allow writes */
-	bool writeTarget(std::string &host, int &port, std::string &user, std::string &pass, std::string &token)
+	bool writeTarget(std::string &host, int &port, bool &tls, std::string &user, std::string &pass,
+			 std::string &token)
 	{
 		struct ctd_server s;
 		if (!servers_get(profileId_.c_str(), &s))
 			return false;
 		char api_host[256];
-		const bool ok = s.allow_writes && ctd_server_api_address(&s, api_host, sizeof(api_host), &port);
+		const bool ok = s.allow_writes && ctd_server_api_address(&s, api_host, sizeof(api_host), &port, &tls);
 		if (ok) {
 			host = api_host;
 			user = s.api_user;
@@ -714,14 +715,15 @@ private:
 	{
 		std::string host, user, pass, token;
 		int port = 0;
-		if (!writeTarget(host, port, user, pass, token))
+		bool tls = false;
+		if (!writeTarget(host, port, tls, user, pass, token))
 			return;
 		action_->setText(doing);
 		QPointer<QLabel> label = action_;
 		QPointer<FeedsDock> self = this;
 		std::thread([=] {
-			const struct mtx_api_server api = {host.c_str(), port,    user.c_str(), pass.c_str(),
-							   nullptr,      nullptr, token.c_str()};
+			const struct mtx_api_server api = {host.c_str(), port,    user.c_str(),  pass.c_str(),
+							   nullptr,      nullptr, token.c_str(), tls};
 			const enum mtx_api_status status = call(api);
 			const QString text = status == MTX_API_OK             ? done
 					     : status == MTX_API_UNAUTHORIZED ? uiText("Feeds.Write.Unauthorized")
