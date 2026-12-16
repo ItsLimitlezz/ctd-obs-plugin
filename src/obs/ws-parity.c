@@ -298,6 +298,37 @@ static void get_scene_item_options(obs_data_t *request, obs_data_t *response, vo
 	obs_source_release(scene);
 }
 
+static bool add_item_options(obs_scene_t *scene, obs_sceneitem_t *item, void *param)
+{
+	UNUSED_PARAMETER(scene);
+	obs_data_t *entry = obs_data_create();
+	obs_data_set_int(entry, "sceneItemId", obs_sceneitem_get_id(item));
+	obs_data_set_string(entry, "sourceName", obs_source_get_name(obs_sceneitem_get_source(item)));
+	write_item_options(entry, item);
+	obs_data_array_push_back(param, entry);
+	obs_data_release(entry);
+	return true;
+}
+
+/* GetSceneItemOptionsList {sceneName}: GetSceneItemOptions for every item of a scene or group, in one call */
+static void get_scene_item_options_list(obs_data_t *request, obs_data_t *response, void *param)
+{
+	UNUSED_PARAMETER(param);
+	const char *name = field(request, "sceneName");
+	obs_source_t *source = name ? obs_get_source_by_name(name) : NULL;
+	obs_scene_t *scene = source ? obs_group_or_scene_from_source(source) : NULL;
+	if (!scene) {
+		fail(response, name ? "no such scene or group" : "sceneName is required");
+	} else {
+		obs_data_array_t *list = obs_data_array_create();
+		obs_scene_enum_items(scene, add_item_options, list);
+		obs_data_set_bool(response, "ok", true);
+		obs_data_set_array(response, "items", list);
+		obs_data_array_release(list);
+	}
+	obs_source_release(source);
+}
+
 /* Checks an item transition change ({kind?, duration?, settings?}); NULL if fine */
 static const char *check_item_transition(obs_data_t *t)
 {
@@ -477,7 +508,8 @@ static void set_source_deinterlace(obs_data_t *request, obs_data_t *response, vo
 
 #define MAX_GROUP_ITEMS 256
 
-/* CreateGroup {sceneName, groupName, sceneItemIds: [{sceneItemId}]}: the items move into a new group, in place */
+/* CreateGroup {sceneName, groupName, sceneItemIds?: [{sceneItemId}]}: the items move into a new group, in place; no
+ * items makes an empty group */
 static void create_group(obs_data_t *request, obs_data_t *response, void *param)
 {
 	UNUSED_PARAMETER(param);
@@ -485,15 +517,16 @@ static void create_group(obs_data_t *request, obs_data_t *response, void *param)
 	const char *group_name = field(request, "groupName");
 	obs_data_array_t *ids = obs_data_get_array(request, "sceneItemIds");
 	const size_t count = ids ? obs_data_array_count(ids) : 0;
-	if (!scene_name || !group_name || count == 0 || count > MAX_GROUP_ITEMS) {
+	if (!scene_name || !group_name || count > MAX_GROUP_ITEMS) {
 		obs_data_array_release(ids);
-		fail(response, "sceneName, groupName and sceneItemIds ([{sceneItemId}], 1 to 256) are required");
+		fail(response, "sceneName and groupName are required; sceneItemIds is [{sceneItemId}], up to 256 (none "
+			       "makes an empty group)");
 		return;
 	}
 	obs_source_t *taken = obs_get_source_by_name(group_name);
 	obs_source_t *source = obs_get_source_by_name(scene_name);
 	obs_scene_t *scene = source ? obs_scene_from_source(source) : NULL; /* not inside a group: OBS can't nest */
-	obs_sceneitem_t **items = bzalloc(sizeof(*items) * count);
+	obs_sceneitem_t **items = bzalloc(sizeof(*items) * (count ? count : 1));
 	const char *problem = taken ? "a source with that name already exists" : !scene ? "no such scene" : NULL;
 	for (size_t i = 0; !problem && i < count; i++) {
 		obs_data_t *entry = obs_data_array_item(ids, i);
@@ -511,7 +544,8 @@ static void create_group(obs_data_t *request, obs_data_t *response, void *param)
 	if (problem) {
 		fail(response, problem);
 	} else {
-		obs_sceneitem_t *group = obs_scene_insert_group(scene, group_name, items, count);
+		obs_sceneitem_t *group = count ? obs_scene_insert_group(scene, group_name, items, count)
+					       : obs_scene_add_group2(scene, group_name, true);
 		if (group) {
 			obs_data_set_bool(response, "ok", true);
 			obs_data_set_int(response, "sceneItemId", obs_sceneitem_get_id(group));
@@ -931,6 +965,7 @@ bool ws_parity_register(bool (*reg)(const char *type, ws_parity_request_fn fn))
 	return reg("GetCapabilities", get_capabilities) && reg("GetInputMono", get_input_mono) &&
 	       reg("SetInputMono", set_input_mono) && reg("GetSourceCaps", get_source_caps) &&
 	       reg("GetSceneItemOptions", get_scene_item_options) &&
+	       reg("GetSceneItemOptionsList", get_scene_item_options_list) &&
 	       reg("SetSceneItemOptions", set_scene_item_options) &&
 	       reg("GetSourceDeinterlace", get_source_deinterlace) &&
 	       reg("SetSourceDeinterlace", set_source_deinterlace) && reg("CreateGroup", create_group) &&

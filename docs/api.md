@@ -474,6 +474,9 @@ the end of this section). A page can show an action only when it will work:
  "colorTag": {"preset": 0, "color": ""}}
 ```
 
+**`GetSceneItemOptionsList`** `{sceneName}` returns the same fields for every item of a scene or group, in one call:
+`{"ok": true, "items": [{"sceneItemId": 3, "sourceName": "Camera", "showTransition": {…}, …}]}`.
+
 **`SetSceneItemOptions`** `{sceneName, sceneItemId, showTransition?, hideTransition?, scaleFilter?, blendingMethod?,
 colorTag?}` changes only the fields given. Every field is checked before any is applied. It answers like
 `GetSceneItemOptions`.
@@ -494,8 +497,9 @@ colorTag?}` changes only the fields given. Every field is checked before any is 
 - `fieldOrder`: `top` or `bottom`.
 - Only media and capture-device sources qualify (async video).
 
-**`CreateGroup`** `{sceneName, groupName, sceneItemIds: [{sceneItemId}]}` moves 1–256 items of a scene into a new group,
-in place, and returns `{"ok": true, "sceneItemId": 12}`. These are refused:
+**`CreateGroup`** `{sceneName, groupName, sceneItemIds?: [{sceneItemId}]}` moves up to 256 items of a scene into a new
+group, in place, and returns `{"ok": true, "sceneItemId": 12}`. With no items it makes an empty group. `sceneItemIds`
+holds objects, because obs-websocket drops plain numbers inside arrays on the way to a vendor. These are refused:
 - an item that is already a group (OBS can't nest groups);
 - an item listed twice;
 - a name that is already taken.
@@ -535,6 +539,15 @@ starts or when its own Settings window applies.
 - `replace: true` first clears the object's own settings. This is OBS's Defaults button, or reverting on Cancel.
   Secrets sent back masked are kept.
 - A key whose value is `null`, or that is named in `remove: [{name}]`, goes back to its default.
+- **Cancel, exactly.** Open the dialog with `GetPropertiesSchema {…, beginEdit: true}`. The answer then has `editId`, and
+  the server keeps the object's settings as they were, secrets included. On Cancel, send `SetPropertiesSettings {…,
+  revertEdit: "<editId>"}` (no `settings` needed): the object goes back to that snapshot and the answer has
+  `"reverted": true`. On OK, send `endEdit: "<editId>"` with the last change, or on its own with `settings: {}`, to let
+  the snapshot go. A snapshot reverts only the object it was taken from. Unused snapshots expire after 30 minutes;
+  at most 32 are kept, and the oldest goes first.
+- Kind mode (`kind` plus `settings`, nothing applied) works for every target. Use it to refresh a `deferUpdate` form
+  while it is being edited. Every schema answer has `kind`.
+- `frame_rate` values are OBS's objects: `{"option": "<name>"}` for a preset or `{"numerator": n, "denominator": d}`.
 
 Schema answers also carry `displayName`, the kind's name in OBS. `GetKinds` gives sources `async` too.
 

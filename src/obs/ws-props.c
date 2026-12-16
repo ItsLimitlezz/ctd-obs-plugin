@@ -12,6 +12,7 @@
 #include <obs-frontend-api.h>
 #include <util/dstr.h>
 #include <util/platform.h>
+#include <util/threading.h>
 
 #include <limits.h>
 #include <stdlib.h>
@@ -608,6 +609,99 @@ static void write_roots(obs_data_t *response, char roots[][PJ_PATH_MAX], size_t 
 	obs_data_array_release(list);
 }
 
+/* ------------------------------------------------------ edit snapshots -- */
+
+/* A Properties dialog's settings as they were when it opened (beginEdit), so Cancel can put them back exactly,
+ * secrets included, which the page can't (it only ever sees them masked). Any thread: obs-websocket may run requests
+ * on several. */
+#define MAX_EDITS 32
+#define EDIT_TTL_NS (30ULL * 60 * 1000000000ULL)
+
+struct edit_snapshot {
+	char id[24];
+	struct dstr key; /* target, kind and name: a snapshot reverts only the object it was taken from */
+	obs_data_t *settings;
+	uint64_t at;
+};
+
+static struct edit_snapshot edits[MAX_EDITS];
+static pthread_mutex_t edits_mutex = PTHREAD_MUTEX_INITIALIZER;
+static uint64_t edit_counter;
+
+static void target_key(const struct target *t, struct dstr *key)
+{
+	dstr_printf(key, "%s|%s|%s", target_names[t->kind], t->type_id ? t->type_id : "", t->name ? t->name : "");
+	if (t->kind == T_FILTER && t->source) {
+		obs_source_t *parent = obs_filter_get_parent(t->source);
+		dstr_catf(key, "|%s", parent ? obs_source_get_name(parent) : "");
+	}
+}
+
+static void edit_drop(struct edit_snapshot *e)
+{
+	obs_data_release(e->settings);
+	dstr_free(&e->key);
+	memset(e, 0, sizeof(*e));
+}
+
+/* Takes a snapshot of t's own settings; writes its id into id (24 bytes) */
+static void edit_begin(const struct target *t, char *id)
+{
+	obs_data_t *live = target_settings(t, NULL);
+	obs_data_t *copy = obs_data_create();
+	obs_data_apply(copy, live);
+	obs_data_release(live);
+	const uint64_t now = os_gettime_ns();
+	pthread_mutex_lock(&edits_mutex);
+	struct edit_snapshot *slot = &edits[0];
+	for (size_t i = 0; i < MAX_EDITS; i++) {
+		if (edits[i].settings && now - edits[i].at > EDIT_TTL_NS)
+			edit_drop(&edits[i]);
+		if (!edits[i].settings) {
+			slot = &edits[i];
+			break;
+		}
+		if (edits[i].at < slot->at)
+			slot = &edits[i]; /* all full: the oldest goes */
+	}
+	edit_drop(slot);
+	snprintf(slot->id, sizeof(slot->id), "e%llx-%llx", (unsigned long long)++edit_counter,
+		 (unsigned long long)(now & 0xffffff));
+	target_key(t, &slot->key);
+	slot->settings = copy;
+	slot->at = now;
+	snprintf(id, 24, "%s", slot->id);
+	pthread_mutex_unlock(&edits_mutex);
+}
+
+/* The snapshot id took of t (a new reference), removing it; NULL if there is none for t */
+static obs_data_t *edit_take(const struct target *t, const char *id)
+{
+	struct dstr key = {0};
+	target_key(t, &key);
+	obs_data_t *settings = NULL;
+	pthread_mutex_lock(&edits_mutex);
+	for (size_t i = 0; i < MAX_EDITS && !settings; i++) {
+		if (edits[i].settings && strcmp(edits[i].id, id) == 0 && strcmp(edits[i].key.array, key.array) == 0) {
+			settings = edits[i].settings;
+			edits[i].settings = NULL;
+			edit_drop(&edits[i]);
+		}
+	}
+	pthread_mutex_unlock(&edits_mutex);
+	dstr_free(&key);
+	return settings;
+}
+
+static void edit_end(const char *id)
+{
+	pthread_mutex_lock(&edits_mutex);
+	for (size_t i = 0; i < MAX_EDITS; i++)
+		if (edits[i].settings && strcmp(edits[i].id, id) == 0)
+			edit_drop(&edits[i]);
+	pthread_mutex_unlock(&edits_mutex);
+}
+
 /* ------------------------------------------------------------ requests -- */
 
 /* GetPropertiesSchema {target, sourceName?, filterName?, name?, outputName?, audioTrack?, kind?, settings?} */
@@ -618,6 +712,11 @@ static void get_properties_schema(obs_data_t *request, obs_data_t *response, voi
 	if (!resolve(request, &t, true, response))
 		return;
 	respond_schema(response, &t, request);
+	if (obs_data_get_bool(request, "beginEdit") && target_object(&t) && obs_data_get_bool(response, "ok")) {
+		char id[24];
+		edit_begin(&t, id);
+		obs_data_set_string(response, "editId", id);
+	}
 	char roots[PJ_MAX_ROOTS][PJ_PATH_MAX];
 	write_roots(response, roots, allowed_roots(roots));
 	target_release(&t);
@@ -650,18 +749,58 @@ static const char *persist_encoder(obs_encoder_t *encoder)
 	return saved ? file : NULL;
 }
 
-/* SetPropertiesSettings {selector, settings, replace?, remove?}: overlays settings (masked values left out), then the fresh schema */
+static void update_target(const struct target *t, obs_data_t *changes)
+{
+	if (t->source)
+		obs_source_update(t->source, changes);
+	else if (t->output)
+		obs_output_update(t->output, changes);
+	else if (t->encoder)
+		obs_encoder_update(t->encoder, changes);
+	else if (t->service) {
+		obs_service_update(t->service, changes);
+		if (t->frontend_service)
+			obs_frontend_save_streaming_service();
+	}
+}
+
+/* SetPropertiesSettings {selector, settings, replace?, remove?, revertEdit?, endEdit?}: overlays settings (masked values left out), then the fresh schema */
 static void set_properties_settings(obs_data_t *request, obs_data_t *response, void *param)
 {
 	UNUSED_PARAMETER(param);
+	const char *revert_id = obs_data_get_string(request, "revertEdit");
+	const char *end_id = obs_data_get_string(request, "endEdit");
 	obs_data_t *incoming = obs_data_get_obj(request, "settings");
-	if (!incoming) {
+	if (!incoming && !*revert_id) {
 		fail(response, "settings must be an object");
 		return;
 	}
 	struct target t;
 	if (!resolve(request, &t, false, response)) {
 		obs_data_release(incoming);
+		return;
+	}
+	if (*end_id)
+		edit_end(end_id); /* OK: the dialog's snapshot isn't needed any more */
+	if (*revert_id) {
+		/* Cancel: back to the snapshot exactly (secrets too), as if nothing was edited */
+		obs_data_t *snapshot = edit_take(&t, revert_id);
+		obs_data_release(incoming);
+		if (!snapshot) {
+			fail(response, "no such edit for this object (it expires after 30 minutes)");
+			target_release(&t);
+			return;
+		}
+		obs_data_t *live = target_settings(&t, NULL);
+		obs_data_clear(live);
+		obs_data_release(live);
+		update_target(&t, snapshot);
+		obs_data_release(snapshot);
+		if (t.encoder)
+			persist_encoder(t.encoder);
+		respond_schema(response, &t, NULL);
+		obs_data_set_bool(response, "reverted", true);
+		target_release(&t);
 		return;
 	}
 
@@ -731,17 +870,7 @@ static void set_properties_settings(obs_data_t *request, obs_data_t *response, v
 		obs_data_unset_user_value(live, removals.names[i]);
 	obs_data_release(live);
 
-	if (t.source)
-		obs_source_update(t.source, changes);
-	else if (t.output)
-		obs_output_update(t.output, changes);
-	else if (t.encoder)
-		obs_encoder_update(t.encoder, changes);
-	else if (t.service) {
-		obs_service_update(t.service, changes);
-		if (t.frontend_service)
-			obs_frontend_save_streaming_service();
-	}
+	update_target(&t, changes);
 	obs_data_release(changes);
 	const char *persisted = t.encoder ? persist_encoder(t.encoder) : NULL;
 	respond_schema(response, &t, NULL);
@@ -1029,4 +1158,12 @@ bool ws_props_register(bool (*reg)(const char *type, ws_props_request_fn fn))
 	       reg("SetPropertiesSettings", set_properties_settings) &&
 	       reg("PressPropertiesButton", press_properties_button) && reg("GetKinds", get_kinds) &&
 	       reg("ListDirectory", list_directory) && reg("RevealStreamKey", reveal_stream_key);
+}
+
+void ws_props_shutdown(void)
+{
+	pthread_mutex_lock(&edits_mutex);
+	for (size_t i = 0; i < MAX_EDITS; i++)
+		edit_drop(&edits[i]);
+	pthread_mutex_unlock(&edits_mutex);
 }

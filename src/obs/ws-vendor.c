@@ -820,6 +820,7 @@ void ws_vendor_register(void)
 
 void ws_vendor_shutdown(void)
 {
+	ws_props_shutdown();
 	obs_frontend_remove_event_callback(frontend_event, NULL);
 	ws_vendor_close();
 }

@@ -20,3 +20,6 @@ typedef void (*ws_props_request_fn)(obs_data_t *request, obs_data_t *response, v
 
 /* Registers the requests above with reg (ws-vendor.c's register_request) */
 bool ws_props_register(bool (*reg)(const char *type, ws_props_request_fn fn));
+
+/* Frees the Properties dialogs' edit snapshots (obs_module_unload, via ws_vendor_shutdown) */
+void ws_props_shutdown(void);
