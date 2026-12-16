@@ -66,3 +66,13 @@ Design: the serialiser, the sandbox and the filter matching are pure C in `src/o
 
   docs/api.md, "Through CTD OBS frontend hooks", has the signatures.
 - **Not done:** remuxing recordings (needs a long-running job with progress events) and the auto-config bandwidth test.
+
+## Final: merged
+
+- **#81 and #82** are merged into `ctd-obs-in-tree` (b3ceed0), and #82's macOS arm64 smoke test passed. Lucia bumps the submodule in CTD OBS right after ctd-obs #94.
+- **macOS fixes before the merge:**
+  - The test now defines `_DARWIN_C_SOURCE` alongside `_XOPEN_SOURCE`.
+  - One test was comparing against the raw path, but macOS's TMPDIR ends in '/'. It now compares against the cleaned path.
+- **CTD OBS frontend hooks:** ctd-obs #75 (in ctd/main, 82714c0) has all eight, with the signatures specified here. GetCapabilities reports them, so the hook-gated controls work once CTD OBS has both changes.
+- **Lanes:** W1, W2, W3, W4 and W6 are all wired to the final request names and shapes.
+- **Still open:** remuxing recordings and the auto-config bandwidth test. Nothing has been run end to end on a headless CTD OBS yet; that needs the L1 image.
