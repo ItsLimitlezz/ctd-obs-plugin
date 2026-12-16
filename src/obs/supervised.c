@@ -53,8 +53,14 @@ static struct {
 
 	pthread_mutex_t mutex; /* guards everything below */
 	char *collection;      /* "built", "skipped: …" or NULL (pending) */
-	bool send_done;        /* this run: Relay has answered the outputs' GET at least once */
-	char *send_result;     /* the last Send stream's outcome, for GetSupervisedState */
+	bool first_run;        /* no supervised.json at start: the first supervised run in this data folder */
+	char *profile_setup;   /* the fresh profile's output sizes: "set: …", "kept: …" (NULL: not looked at yet) */
+	/* what was last written to stderr per output (Relay's log), and how many lines this minute */
+	char reported[2][224];
+	uint64_t report_minute_ns;
+	unsigned report_lines;
+	bool send_done;    /* this run: Relay has answered the outputs' GET at least once */
+	char *send_result; /* the last Send stream's outcome, for GetSupervisedState */
 	/* each output as the last Send stream left it (0 landscape, 1 vertical), for GetSupervisedState and the dock */
 	struct {
 		bool known; /* a Send stream has decided about it */
@@ -87,9 +93,11 @@ static void load_markers(void)
 	char *file = ctd_settings_path(MARKER_FILE);
 	obs_data_t *data = file ? obs_data_create_from_json_file_safe(file, "bak") : NULL;
 	bfree(file);
+	sv.first_run = !data; /* no marker yet: the first supervised run in this data folder */
 	if (!data)
 		return;
 	set_str(&sv.collection, obs_data_get_string(data, "collection"));
+	set_str(&sv.profile_setup, obs_data_get_string(data, "profile"));
 	set_str(&sv.placeholder_uuid, obs_data_get_string(data, "placeholderSource"));
 	set_str(&sv.waiting_uuid, obs_data_get_string(data, "waitingSource"));
 	obs_data_t *outputs = obs_data_get_obj(data, "outputs");
@@ -112,6 +120,8 @@ static void save_markers(void)
 	obs_data_t *data = obs_data_create();
 	if (sv.collection)
 		obs_data_set_string(data, "collection", sv.collection);
+	if (sv.profile_setup)
+		obs_data_set_string(data, "profile", sv.profile_setup);
 	if (sv.placeholder_uuid)
 		obs_data_set_string(data, "placeholderSource", sv.placeholder_uuid);
 	if (sv.waiting_uuid)
@@ -818,6 +828,63 @@ static void output_response(obs_data_t *response, const char *name, bool set, co
 	obs_data_release(o);
 }
 
+/* ------------------------------------------------- reasons for Relay's log --- */
+
+#define REPORT_LINES_PER_MINUTE 12
+
+/* call with the mutex held: one short line on stderr, which Relay passes into its log (OBS's own log is untouched).
+ * Plain text, never a key, password or credentialed URL (callers pass host:port at most). A few lines a minute. */
+static void report(const char *text)
+{
+	const uint64_t now = os_gettime_ns();
+	if (now - sv.report_minute_ns >= 60 * NS_PER_S) {
+		if (sv.report_lines > REPORT_LINES_PER_MINUTE)
+			fprintf(stderr, "[CTD] supervised: (%u more lines not shown)\n",
+				sv.report_lines - REPORT_LINES_PER_MINUTE);
+		sv.report_minute_ns = now;
+		sv.report_lines = 0;
+	}
+	if (++sv.report_lines > REPORT_LINES_PER_MINUTE)
+		return;
+	fprintf(stderr, "[CTD] supervised: %.200s\n", text);
+	fflush(stderr);
+}
+
+/* call with the mutex held: output i's state for GetSupervisedState and Relay's log, with its reason */
+static enum sv_out_state output_state(int i, const char **reason)
+{
+	enum sv_out_state state = sv_output_state(&sv.outs[i]);
+	*reason = "";
+	const bool failed = sv.send_result && strncmp(sv.send_result, "failed: ", 8) == 0;
+	if (state == SV_OUT_ERROR && !sv.outs[i].address && !sv.outs[i].error) {
+		/* Send stream hasn't decided about it in this run yet: starting, unless Relay isn't answering */
+		state = failed ? SV_OUT_ERROR : SV_OUT_STARTING;
+		*reason = failed ? sv.send_result + 8 : "";
+	} else if (state == SV_OUT_UNSET || state == SV_OUT_ERROR) {
+		*reason = *sv.out[i].reason ? sv.out[i].reason : sv.start_error[i];
+	} else if ((state == SV_OUT_STARTING || state == SV_OUT_RECONNECTING) && *sv.start_error[i]) {
+		state = SV_OUT_ERROR; /* it can't be started (OBS didn't answer, no vertical canvas) */
+		*reason = sv.start_error[i];
+	}
+	return state;
+}
+
+/* call with the mutex held: a line on stderr when output i's state (or its reason) changed */
+static void report_states(void)
+{
+	for (int i = 0; i < 2; i++) {
+		const char *reason;
+		const enum sv_out_state state = output_state(i, &reason);
+		char line[224];
+		snprintf(line, sizeof(line), "%s %s%s%.160s%s", output_names[i], sv_out_state_name(state),
+			 *reason ? " (" : "", reason, *reason ? ")" : "");
+		if (strcmp(line, sv.reported[i]) != 0) {
+			snprintf(sv.reported[i], sizeof(sv.reported[i]), "%s", line);
+			report(line);
+		}
+	}
+}
+
 /* ---------------------------------------------------- the outputs' control --- */
 
 /* UI thread: start or stop one output (0 OBS's main stream, 1 the vertical canvas's "CTD Relay" output) */
@@ -1111,8 +1178,15 @@ static bool send_stream(obs_data_t *response, bool automatic)
 			save_markers();
 		pthread_mutex_unlock(&sv.mutex);
 		record_send(true, text.array);
-		if (changed || !automatic)
+		if (changed || !automatic) {
 			blog(LOG_INFO, "[CTD] supervised: Send stream %s", text.array);
+			pthread_mutex_lock(&sv.mutex);
+			struct dstr line = {0};
+			dstr_printf(&line, "Send stream %s", text.array); /* srt://host:port and Relay's reasons only */
+			report(line.array);
+			dstr_free(&line);
+			pthread_mutex_unlock(&sv.mutex);
+		}
 		dstr_free(&text);
 		for (int i = 0; i < 2; i++) {
 			if (!restart[i])
@@ -1177,6 +1251,99 @@ void supervised_send_stream_async(void)
 	pthread_t thread;
 	if (pthread_create(&thread, NULL, send_async_thread, NULL) == 0)
 		pthread_detach(thread);
+}
+
+/* ------------------------------------------------------- the fresh profile --- */
+
+struct profile_job {
+	struct ui_job base;
+	char result[256]; /* out */
+};
+
+static void profile_destroy(struct ui_job *base)
+{
+	bfree(base);
+}
+
+/* UI thread, before any output starts: a profile first-run just created gets sizes fit for a CPU-bound server
+ * (landscape 1280x720 at 30 fps, 4500 kb/s; vertical 720x1280 at 30 fps, 3500 kb/s; x264 veryfast without a hardware
+ * encoder; 2 s keyframes). An existing profile is never changed. */
+static void profile_run(struct ui_job *base)
+{
+	struct profile_job *job = (struct profile_job *)base;
+	config_t *profile = obs_frontend_get_profile_config();
+	if (!profile) {
+		snprintf(job->result, sizeof(job->result), "kept: no profile");
+		return;
+	}
+	struct obs_frontend_source_list scenes = {0};
+	obs_frontend_get_scenes(&scenes);
+	struct count_inputs inputs = {0};
+	obs_enum_sources(count_input, &inputs);
+	const size_t first_items = scenes.sources.num ? scene_items(scenes.sources.array[0]) : 0;
+	const bool collection_fresh = sv_collection_is_fresh(scenes.sources.num, first_items, inputs.count);
+	obs_frontend_source_list_free(&scenes);
+	dstr_free(&inputs.names);
+	const char *server = config_get_string(profile, "CTD", "RelayStreamServer");
+	const bool fresh =
+		sv_profile_is_fresh(sv.first_run, collection_fresh, config_get_string(profile, "Output", "Mode"),
+				    (long long)config_get_int(profile, "SimpleOutput", "VBitrate"), server && *server);
+	if (!fresh) {
+		snprintf(job->result, sizeof(job->result), "kept: an existing profile is never changed");
+		return;
+	}
+	if (obs_frontend_streaming_active() || vertical_streaming()) {
+		snprintf(job->result, sizeof(job->result), "kept: an output was already running");
+		return;
+	}
+	config_set_string(profile, "Output", "Mode", "Simple");
+	config_set_uint(profile, "Video", "OutputCX", SV_LANDSCAPE_WIDTH);
+	config_set_uint(profile, "Video", "OutputCY", SV_LANDSCAPE_HEIGHT);
+	config_set_uint(profile, "Video", "FPSType", 0); /* common */
+	config_set_string(profile, "Video", "FPSCommon", "30");
+	config_set_int(profile, "SimpleOutput", "VBitrate", SV_LANDSCAPE_KBPS);
+	const char *encoder = config_get_string(profile, "SimpleOutput", "StreamEncoder");
+	const bool hardware = sv_simple_encoder_is_hardware(encoder);
+	if (!hardware) {
+		config_set_string(profile, "SimpleOutput", "StreamEncoder", "x264");
+		config_set_string(profile, "SimpleOutput", "Preset", "veryfast");
+	}
+	/* Simple output's keyframes are every 2 s already (OBS sets keyint_sec 2) */
+	config_save_safe(profile, "tmp", NULL);
+	obs_frontend_reset_video();
+	/* the vertical canvas: its own size and bitrate, when it offers a way to set them */
+	calldata_t cd = {0};
+	calldata_set_int(&cd, "width", SV_VERTICAL_WIDTH);
+	calldata_set_int(&cd, "height", SV_VERTICAL_HEIGHT);
+	calldata_set_int(&cd, "fps", SV_FPS);
+	calldata_set_int(&cd, "bitrate", SV_VERTICAL_KBPS);
+	calldata_set_int(&cd, "keyint_sec", SV_KEYFRAME_S);
+	const bool vertical = proc_handler_call(obs_get_proc_handler(), "ctd_vertical_set_video", &cd) &&
+			      calldata_bool(&cd, "success");
+	calldata_free(&cd);
+	snprintf(job->result, sizeof(job->result), "set: landscape %dx%d at %d fps, %d kb/s, %s; vertical %s",
+		 SV_LANDSCAPE_WIDTH, SV_LANDSCAPE_HEIGHT, SV_FPS, SV_LANDSCAPE_KBPS,
+		 hardware ? encoder : "x264 veryfast",
+		 vertical ? "720x1280 at 30 fps, 3500 kb/s"
+			  : "left at the canvas's own settings (it has no ctd_vertical_set_video yet)");
+}
+
+static void profile_setup(void)
+{
+	struct profile_job *job = bzalloc(sizeof(*job));
+	job->base.run = profile_run;
+	job->base.destroy = profile_destroy;
+	const bool ran = run_on_ui(&job->base, UI_TIMEOUT_MS);
+	char result[256];
+	snprintf(result, sizeof(result), "%s", ran ? job->result : "");
+	ui_job_release(&job->base);
+	if (!ran)
+		return; /* tried again at the next look */
+	pthread_mutex_lock(&sv.mutex);
+	set_str(&sv.profile_setup, result);
+	save_markers();
+	pthread_mutex_unlock(&sv.mutex);
+	blog(LOG_INFO, "[CTD] supervised: output sizes %s", result);
 }
 
 /* ---------------------------------------------------------- the worker --- */
@@ -1291,8 +1458,15 @@ static void *worker_thread(void *unused)
 		if (os_atomic_exchange_bool(&sv.reask, false))
 			want_send = true;
 
+		/* a profile first-run just created: its output sizes, before any output starts */
+		pthread_mutex_lock(&sv.mutex);
+		const bool profile_pending = !sv.profile_setup;
+		pthread_mutex_unlock(&sv.mutex);
+		if (profile_pending)
+			profile_setup();
+
 		/* the outputs first, without waiting for the scene collection: a show may be waiting for them */
-		if (connected && want_send && now >= next_send) {
+		if (connected && want_send && now >= next_send && !profile_pending) {
 			obs_data_t *response = obs_data_create();
 			if (send_stream(response, true)) {
 				want_send = false;
@@ -1308,8 +1482,13 @@ static void *worker_thread(void *unused)
 			}
 			obs_data_release(response);
 		}
-		/* then each output started, kept going, or left stopped by a person */
-		outputs_tick(&want_send);
+		/* then each output started, kept going, or left stopped by a person (with an empty or minimal collection
+		 * too: the outputs send whatever the canvas shows) */
+		if (!profile_pending)
+			outputs_tick(&want_send);
+		pthread_mutex_lock(&sv.mutex);
+		report_states();
+		pthread_mutex_unlock(&sv.mutex);
 
 		if (connected && collection_pending && (feeds_known(&s) || now - connected_since > FEEDS_WAIT_NS)) {
 			build_collection(&s);
@@ -1409,6 +1588,7 @@ void supervised_shutdown(void)
 		watch_disconnect(i);
 	os_event_destroy(sv.wake);
 	set_str(&sv.collection, NULL);
+	set_str(&sv.profile_setup, NULL);
 	set_str(&sv.send_result, NULL);
 	set_str(&sv.placeholder_uuid, NULL);
 	set_str(&sv.waiting_uuid, NULL);
@@ -1447,19 +1627,8 @@ void supervised_ws_state(obs_data_t *request, obs_data_t *response, void *param)
 	obs_data_t *outputs = obs_data_create();
 	for (int i = 0; i < 2; i++) {
 		obs_data_t *o = obs_data_create();
-		enum sv_out_state state = sv_output_state(&sv.outs[i]);
-		const char *reason = "";
-		const bool failed = sv.send_result && strncmp(sv.send_result, "failed: ", 8) == 0;
-		if (state == SV_OUT_ERROR && !sv.outs[i].address && !sv.outs[i].error) {
-			/* Send stream hasn't decided about it in this run yet: starting, unless Relay isn't answering */
-			state = failed ? SV_OUT_ERROR : SV_OUT_STARTING;
-			reason = failed ? sv.send_result + 8 : "";
-		} else if (state == SV_OUT_UNSET || state == SV_OUT_ERROR) {
-			reason = *sv.out[i].reason ? sv.out[i].reason : sv.start_error[i];
-		} else if ((state == SV_OUT_STARTING || state == SV_OUT_RECONNECTING) && *sv.start_error[i]) {
-			state = SV_OUT_ERROR; /* it can't be started (OBS didn't answer, no vertical canvas) */
-			reason = sv.start_error[i];
-		}
+		const char *reason;
+		const enum sv_out_state state = output_state(i, &reason);
 		obs_data_set_bool(o, "set", sv.out[i].known && sv.out[i].set);
 		obs_data_set_string(o, "reason", reason);
 		obs_data_set_string(o, "state", sv_out_state_name(state));

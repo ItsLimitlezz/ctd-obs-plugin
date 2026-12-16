@@ -488,6 +488,21 @@ static void test_outputs(void)
 	remove(file);
 }
 
+static void test_profile(void)
+{
+	CHECK(sv_profile_is_fresh(true, true, "Simple", 2500, false));
+	CHECK(sv_profile_is_fresh(true, true, NULL, 2500, false));
+	CHECK(!sv_profile_is_fresh(false, true, "Simple", 2500, false)); /* not the first supervised run */
+	CHECK(!sv_profile_is_fresh(true, false, "Simple", 2500, false)); /* a collection someone made */
+	CHECK(!sv_profile_is_fresh(true, true, "Advanced", 2500, false));
+	CHECK(!sv_profile_is_fresh(true, true, "Simple", 6000, false)); /* a bitrate someone chose */
+	CHECK(!sv_profile_is_fresh(true, true, "Simple", 2500, true));  /* already sent to a CTD Relay */
+	CHECK(sv_simple_encoder_is_hardware("nvenc") && sv_simple_encoder_is_hardware("apple_h264"));
+	CHECK(!sv_simple_encoder_is_hardware("x264") && !sv_simple_encoder_is_hardware(NULL));
+	CHECK(SV_LANDSCAPE_WIDTH == 1280 && SV_LANDSCAPE_HEIGHT == 720 && SV_VERTICAL_WIDTH == 720 &&
+	      SV_VERTICAL_HEIGHT == 1280 && SV_FPS == 30 && SV_LANDSCAPE_KBPS == 4500 && SV_VERTICAL_KBPS == 3500);
+}
+
 int main(void)
 {
 	test_env();
@@ -495,6 +510,7 @@ int main(void)
 	test_managed();
 	test_stream();
 	test_outputs();
+	test_profile();
 	test_plan();
 	test_grid();
 	if (failures) {

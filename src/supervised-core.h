@@ -205,6 +205,28 @@ bool sv_state_write(const char *path, bool landscape_paused, bool vertical_pause
 bool sv_state_path(sv_getenv_fn get, char *out, size_t size);
 #define SV_ENV_DATA_DIR "CTD_OBS_DATA_DIR"
 
+/* ---- the output sizes of a fresh supervised profile (first run) ---- */
+
+/* A CPU-bound server (and Relay's harness): set once, on a profile first-run just created, never on an existing one */
+#define SV_LANDSCAPE_WIDTH 1280
+#define SV_LANDSCAPE_HEIGHT 720
+#define SV_VERTICAL_WIDTH 720
+#define SV_VERTICAL_HEIGHT 1280
+#define SV_FPS 30
+#define SV_LANDSCAPE_KBPS 4500
+#define SV_VERTICAL_KBPS 3500
+#define SV_KEYFRAME_S 2
+#define SV_OBS_DEFAULT_KBPS 2500 /* OBS's own default video bitrate (Simple output) */
+
+/* The OBS profile counts as just created by this first run: the first supervised run in this data folder, OBS's
+ * fresh scene collection, Simple output mode at OBS's default video bitrate, and no CTD Relay stream server saved.
+ * output_mode may be NULL (OBS's default: Simple). */
+bool sv_profile_is_fresh(bool first_supervised_run, bool collection_fresh, const char *output_mode, long long kbps,
+			 bool has_relay_server);
+
+/* An H.264 hardware encoder in OBS's Simple output mode (kept when the profile already uses one); else x264. */
+bool sv_simple_encoder_is_hardware(const char *encoder);
+
 /* ---- the default scene collection (first run) ---- */
 
 #define SV_MAX_CAMERAS 8

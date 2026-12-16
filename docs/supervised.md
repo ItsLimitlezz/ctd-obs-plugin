@@ -171,6 +171,26 @@ until then it logs that the list catches up at the next start. All of this happe
 
 `GetSupervisedState` (vendor `ctd`) says what happened: `collection` ("pending", "built: …", "skipped: …").
 
+## 5a. Output sizes of a fresh profile
+
+Relay Pro Max runs on CPU-bound servers (and Relay's harness expects these sizes). So **once**, on the first
+supervised run, and **only when the OBS profile was just created by it**, before any output starts:
+
+| | Landscape (OBS's profile) | Vertical (the vertical canvas) |
+| --- | --- | --- |
+| Size | output 1280×720 (the base stays the screen's size) | canvas 720×1280 |
+| Frame rate | 30 fps | 30 fps |
+| Video bitrate | 4500 kb/s | 3500 kb/s |
+| Encoder | x264 `veryfast` (Simple output), unless the profile already uses a hardware H.264 encoder | the canvas's |
+| Keyframes | every 2 s (Simple output's own) | every 2 s |
+
+"Just created" (`sv_profile_is_fresh`): no `supervised.json` yet (the first supervised run in this data folder),
+OBS's fresh scene collection, Simple output mode at OBS's default 2500 kb/s, and no CTD Relay stream server saved in
+the profile. Anything else: an existing profile, never changed. The vertical canvas's size and bitrate are set through
+its proc `ctd_vertical_set_video(in int width, in int height, in int fps, in int bitrate, in int keyint_sec, out bool
+success)` when it offers it (proposed for ctd-vertical-canvas); until then the vertical canvas keeps its own settings
+(1080×1920) and the outcome says so. Marked in `supervised.json` (`profile`: `set: …` or `kept: …`), never done again.
+
 ## 6. Media out: Send stream over loopback SRT
 
 The contract: OBS's landscape and vertical outputs go back into Relay over loopback SRT, into the profile's own
@@ -261,6 +281,14 @@ unless an admin turned it on). A desktop CTD OBS (no `CTD_OBS_SUPERVISED=1`) is 
   | `sending` | `true` exactly when `state` is `live` |
 
   CTD OBS Web's server reads these for `/healthz`: the names are fixed.
+- **Empty or minimal collection.** The outputs don't wait for the first-run scenes: with no extra feed yet (one
+  "Camera 1" waiting for a camera) or an empty canvas, they start all the same and send what the canvas shows.
+- **Reasons in Relay's log.** Each change of an output's state (with its reason) and each Send stream outcome is also
+  one short line on stderr, which Relay passes into its log, e.g. `[CTD] supervised: landscape live`,
+  `[CTD] supervised: vertical unset (This input is not marked as fed by CTD OBS (server). …)`,
+  `[CTD] supervised: Send stream done: landscape to srt://127.0.0.1:8890, vertical …`. Plain text, at most 12 lines a
+  minute (the rest counted), never a key, password or credentialed URL (an SRT address as `srt://host:port` at most).
+  OBS's own log is unchanged.
 
 ## 7. Vendor requests (vendor `ctd`)
 

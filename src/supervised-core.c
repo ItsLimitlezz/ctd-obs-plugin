@@ -475,6 +475,27 @@ bool sv_state_path(sv_getenv_fn get, char *out, size_t size)
 	return true;
 }
 
+/* ------------------------------------------------- fresh profile --- */
+
+bool sv_profile_is_fresh(bool first_supervised_run, bool collection_fresh, const char *output_mode, long long kbps,
+			 bool has_relay_server)
+{
+	const bool simple = !output_mode || !*output_mode || strcmp(output_mode, "Simple") == 0;
+	return first_supervised_run && collection_fresh && simple && kbps == SV_OBS_DEFAULT_KBPS && !has_relay_server;
+}
+
+bool sv_simple_encoder_is_hardware(const char *encoder)
+{
+	static const char *const hardware[] = {"nvenc",      "qsv",      "amd",      "apple_h264",
+					       "nvenc_h264", "qsv_h264", "amd_h264", "vaapi"};
+	if (!encoder)
+		return false;
+	for (size_t i = 0; i < sizeof(hardware) / sizeof(hardware[0]); i++)
+		if (strcmp(encoder, hardware[i]) == 0)
+			return true;
+	return false;
+}
+
 /* ---------------------------------------------- default collection --- */
 
 static bool valid_slot(const char *slot)
