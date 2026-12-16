@@ -416,9 +416,9 @@ public:
 		});
 		connect(addLocal_, &QPushButton::clicked, this, [this] { addLocalMember(); });
 		connect(removeLocal_, &QPushButton::clicked, this, [this] {
-			const QString source = selectedLocal();
-			if (!source.isEmpty())
-				sync_groups_remove_local(source.toUtf8().constData());
+			const struct ctd_sync_member_view *member = selectedLocalView();
+			if (member)
+				sync_groups_remove_local_uuid(member->uuid); /* also for a source that is gone */
 			showSyncGroups();
 		});
 		connect(nudgeMinus_, &QPushButton::clicked, this, [this] { nudgeSelected(-1); });
@@ -1203,19 +1203,25 @@ private:
 			nudgeLabel_->setText(uiText("Feeds.Sync.Nudge").arg(member->nudge_ms));
 	}
 
-	void nudgeSelected(int direction)
+	/* the selected local member in the last snapshot, or nullptr */
+	const struct ctd_sync_member_view *selectedLocalView() const
 	{
 		const struct ctd_sync_group_view *v = groupView(selectedGroup());
 		const QString local = selectedLocal();
-		for (int m = 0; v && m < v->count; m++) {
-			const struct ctd_sync_member_view &mv = v->members[m];
-			if (mv.kind != SYNC_KIND_LOCAL || QString::fromUtf8(mv.source) != local)
-				continue;
-			const int step = mv.nudge_step > 0 ? mv.nudge_step : 10;
-			sync_groups_nudge(local.toUtf8().constData(), mv.nudge_ms + direction * step);
-			break;
+		for (int m = 0; v && !local.isEmpty() && m < v->count; m++)
+			if (v->members[m].kind == SYNC_KIND_LOCAL && QString::fromUtf8(v->members[m].source) == local)
+				return &v->members[m];
+		return nullptr;
+	}
+
+	void nudgeSelected(int direction)
+	{
+		const struct ctd_sync_member_view *member = selectedLocalView();
+		if (member) {
+			const int step = member->nudge_step > 0 ? member->nudge_step : 10;
+			sync_groups_nudge_uuid(member->uuid, member->nudge_ms + direction * step);
 		}
-		showSyncGroups();
+		showSyncGroups(); /* the nudge is in the running member already: a second click builds on it */
 	}
 
 	/* "Add source…": the scene collection's other sources with a picture or sound */

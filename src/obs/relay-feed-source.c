@@ -23,6 +23,7 @@
 #include <util/platform.h>
 #include <util/threading.h>
 
+#include <math.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -47,6 +48,7 @@
 #define DRIFT_CAP_MS    3000 /* HLS arrives a segment (1 s) at a time: early frames are normal, not drift */
 #define STALL_S         6    /* a playlist reload plus a segment, with room */
 #define DELAY_CAP_MB    256  /* the pacing queue's hard limit (about 1.3 s of 1080p) */
+#define GROUP_DELAY_CAP_MB 1024 /* F6: in a sync group the queue also holds the group delay (up to 5 s) */
 
 struct rf_source {
 	obs_source_t *source;
@@ -353,6 +355,15 @@ static bool engine_open_url(void *opaque, unsigned failures, char *url, size_t u
 
 /* ------------------------------------------------------------- worker --- */
 
+/* F6: a sync group member's queue holds its group delay as well as the HLS burst */
+static int delay_cap_mb(struct rf_source *ctx)
+{
+	pthread_mutex_lock(&ctx->mutex);
+	const bool grouped = ctx->sync_group && *ctx->sync_group;
+	pthread_mutex_unlock(&ctx->mutex);
+	return grouped ? GROUP_DELAY_CAP_MB : DELAY_CAP_MB;
+}
+
 static struct ctd_engine *create_engine(struct rf_source *ctx)
 {
 	char adapter[16] = "";
@@ -382,7 +393,7 @@ static struct ctd_engine *create_engine(struct rf_source *ctx)
 	struct ctd_engine *engine = ctd_engine_create(&config, &callbacks);
 	if (engine) {
 		ctd_engine_set_loss(engine, CTD_LOSS_CARD, HOLD_MS);
-		ctd_engine_set_delay(engine, 0, 0, DELAY_CAP_MB);
+		ctd_engine_set_delay(engine, 0, 0, delay_cap_mb(ctx));
 		/* F6: the timecode input, and the group delay it already holds (a new player starts on it at once) */
 		ctd_engine_set_timecode(engine, (int)os_atomic_load_long(&ctx->timecode_source));
 		const long group_ms = os_atomic_load_long(&ctx->sync_delay_ms);
@@ -407,8 +418,13 @@ static void *worker_thread(void *opaque)
 			continue;
 		}
 		ctx->probe_failures = 0;
+		const int cap_mb = delay_cap_mb(ctx); /* ctx->mutex is never taken inside engine_mutex */
 		pthread_mutex_lock(&ctx->engine_mutex);
 		ctx->engine = engine;
+		/* F6: a set_sync or settings change between create_engine and here found no player: catch up */
+		ctd_engine_set_timecode(engine, (int)os_atomic_load_long(&ctx->timecode_source));
+		ctd_engine_set_group_delay(engine, (int)os_atomic_load_long(&ctx->sync_delay_ms), true);
+		ctd_engine_set_delay(engine, 0, 0, cap_mb);
 		pthread_mutex_unlock(&ctx->engine_mutex);
 		/* hidden (or destroyed) between the check and here: hide found no player to stop, so look again */
 		if (os_atomic_load_bool(&ctx->showing) && !os_atomic_load_bool(&ctx->quitting)) {
@@ -470,6 +486,11 @@ static void rf_update(void *data, obs_data_t *settings)
 	replace_string(&ctx->feed_label, obs_data_get_string(settings, S_FEED_LABEL));
 	replace_string(&ctx->sync_group, obs_data_get_string(settings, S_SYNC_GROUP));
 	pthread_mutex_unlock(&ctx->mutex);
+	const int cap_mb = delay_cap_mb(ctx);
+	pthread_mutex_lock(&ctx->engine_mutex);
+	if (ctx->engine)
+		ctd_engine_set_delay(ctx->engine, 0, 0, cap_mb);
+	pthread_mutex_unlock(&ctx->engine_mutex);
 
 	/* F6: only none or SEI make sense for HLS (no LTC channel choice here) */
 	const long timecode = obs_data_get_int(settings, S_TIMECODE) == CTD_TIMECODE_SEI ? CTD_TIMECODE_SEI
@@ -565,7 +586,7 @@ static void proc_get_sync(void *data, calldata_t *cd)
 	info->engine = true;
 	info->timecode = tc->locked && tc->clock_ns;
 	info->pinned = tc->clock_ns != 0;
-	const int base = tc->fps > 29 ? 30 : tc->fps > 24.5 ? 25 : 24;
+	const int base = tc->fps > 30.5 ? (int)lround(tc->fps) : tc->fps > 29 ? 30 : tc->fps > 24.5 ? 25 : 24;
 	info->tc_seconds = tc->hours * 3600.0 + tc->minutes * 60.0 + tc->seconds + (double)tc->frames / base;
 	info->pin_ns = tc->clock_ns;
 	info->fps = tc->fps;

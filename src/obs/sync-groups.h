@@ -41,7 +41,8 @@ struct ctd_sync_info {
 	char relay_feed[96];
 };
 
-/* for the CTD Relay · Feeds dock and GetSyncGroups (S15) */
+/* for the CTD Relay · Feeds dock and GetSyncGroups (S15): up to 16 CTD members and 16 local members a group */
+#define CTD_SYNC_VIEW_MEMBERS (2 * SYNC_MAX_MEMBERS)
 struct ctd_sync_member_view {
 	char source[256];
 	enum sync_state state;
@@ -69,7 +70,7 @@ struct ctd_sync_group_view {
 	bool live;      /* some OBS output is active */
 	int pending;    /* members whose new delay waits for Sync all */
 	int count;
-	struct ctd_sync_member_view members[SYNC_MAX_MEMBERS];
+	struct ctd_sync_member_view members[CTD_SYNC_VIEW_MEMBERS];
 };
 
 void sync_groups_start(void);
@@ -86,10 +87,13 @@ bool sync_groups_set_auto(const char *name, bool auto_sync);
 bool sync_groups_sync_now(const char *name);
 /* A local member (not a CTD source: those join with their own setting). error: why not, for people. */
 bool sync_groups_add_local(const char *group, const char *source_name, char *error, size_t error_size);
-/* Takes a local member out (its sync offset back, the filter removed). */
+/* Takes a local member out (its sync offset back, the filter removed). By name, or by its source's UUID (which also
+ * works once the source is gone). */
 bool sync_groups_remove_local(const char *source_name);
+bool sync_groups_remove_local_uuid(const char *uuid);
 /* A local member's nudge, absolute (held to ±5000 ms); applied at once. */
 bool sync_groups_nudge(const char *source_name, int nudge_ms);
+bool sync_groups_nudge_uuid(const char *uuid, int nudge_ms);
 /* every source that could be a local member now, names separated by '\n' (bfree it) */
 char *sync_groups_local_candidates(void);
 

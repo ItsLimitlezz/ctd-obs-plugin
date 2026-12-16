@@ -247,6 +247,17 @@ static void test_relay_timing(void)
 	CHECK(relay_timing_find_for_path(&t, "live/vertical?key=abc") == v);
 	CHECK(relay_timing_find_for_path(&t, "live/cam1") == NULL);
 	CHECK(relay_timing_find_for_path(&t, "") == NULL && relay_timing_find_for_path(NULL, "landscape") == NULL);
+	/* worth asking Relay about, before any timing has been read */
+	CHECK(relay_path_looks_like_feed("guest/q7m2x9k4tb"));
+	CHECK(relay_path_looks_like_feed("relay/guest/abc"));
+	CHECK(relay_path_looks_like_feed("live/dprtmnt/landscape"));
+	CHECK(relay_path_looks_like_feed("vertical?key=1"));
+	CHECK(!relay_path_looks_like_feed("guest/"));
+	CHECK(!relay_path_looks_like_feed("myguest/abc"));
+	CHECK(!relay_path_looks_like_feed("live/cam1"));
+	CHECK(!relay_path_looks_like_feed("live/landscapes"));
+	CHECK(!relay_path_looks_like_feed(""));
+	CHECK(!relay_path_looks_like_feed(NULL));
 
 	/* timing off on the server; not timing at all; feeds without an id are skipped */
 	const char *off = "{\"enabled\":false,\"maxFeeds\":0,\"measuredFeeds\":0,\"feeds\":[{\"id\":\"landscape\","
@@ -289,6 +300,42 @@ static void test_reasons(void)
 	CHECK(strcmp(sync_reason_name(SYNC_REASON_NONE), "") == 0);
 }
 
+static void test_line_steady(void)
+{
+	struct sync_line_track t;
+	sync_line_reset(&t);
+	const uint64_t s = 1000000000ull;
+	/* the first value is taken at once */
+	CHECK(fabs(sync_line_steady(&t, 612.0, 16.7, 10 * s) - 612.0) < 1e-9);
+	/* wobbles of a few ms, ten times a second for 10 s, never move it */
+	bool moved = false;
+	for (int i = 1; i <= 100; i++) {
+		const double raw = 612.0 + ((i % 5) - 2) * 1.5 + i * 0.05; /* ±3 ms plus a 5 ms drift */
+		moved |= sync_line_steady(&t, raw, 16.7, 10 * s + (uint64_t)i * s / 10) != 612.0;
+	}
+	CHECK(!moved);
+	/* a real change (the reference got 200 ms slower): not before 2 s off, then it moves to the median */
+	uint64_t now = 20 * s;
+	double v = 0;
+	bool early = false;
+	for (int i = 0; i < 70; i++) {
+		v = sync_line_steady(&t, 812.0, 16.7, now);
+		if (i < 15 && v != 612.0)
+			early = true;
+		now += s / 10;
+	}
+	CHECK(!early);
+	CHECK(fabs(v - 812.0) < 1.0);
+	/* a short spike (under 2 s) is ignored */
+	for (int i = 0; i < 10; i++)
+		v = sync_line_steady(&t, 1500.0, 16.7, now += s / 10);
+	for (int i = 0; i < 60; i++)
+		v = sync_line_steady(&t, 812.0, 16.7, now += s / 10);
+	CHECK(fabs(v - 812.0) < 1.0);
+	sync_line_reset(&t);
+	CHECK(!t.has_value);
+}
+
 /* the controller's "now" helper, across midnight */
 static void test_input_now(void)
 {
@@ -308,6 +355,7 @@ int main(void)
 	test_relay_timing();
 	test_reasons();
 	test_input_now();
+	test_line_steady();
 	printf("%d checks, %d failed\n", checks, failures);
 	return failures ? 1 : 0;
 }

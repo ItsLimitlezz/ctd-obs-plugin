@@ -75,6 +75,28 @@ enum sync_line {
 int sync_local_delay(enum sync_mode mode, int fixed_latency_ms, bool reference_known, double reference_behind_ms,
 		     int nudge_ms, int max_delay_ms, enum sync_line *line);
 
+/*
+ * The real-time line, steadied (S11 for local members): a median over the last 5 s of the raw line, and a delay that
+ * moves only after the median has been more than half a frame away for 2 s. The raw line is recomputed ten times a
+ * second against the wall clock, so it wobbles by a millisecond or two (clock slewing, 29.97 timecode counted in 30s);
+ * a delay filter resets its buffer on every change, so a local member must not follow every wobble.
+ */
+#define SYNC_LINE_SAMPLES 64
+
+struct sync_line_track {
+	double samples[SYNC_LINE_SAMPLES];
+	uint64_t sample_ns[SYNC_LINE_SAMPLES];
+	int next;
+	bool has_value; /* value is a settled line */
+	double value;
+	uint64_t off_since_ns; /* the median has been more than half a frame away from value since then */
+};
+
+/* Adds this round's raw line (ms) and returns the steady one. half_frame_ms: half of one frame of OBS's video. */
+double sync_line_steady(struct sync_line_track *t, double raw_ms, double half_frame_ms, uint64_t now_ns);
+/* Forgets the history (the group's reference or mode changed, or the line became unknown) */
+void sync_line_reset(struct sync_line_track *t);
+
 /* the step of the dock's − and + : one frame of OBS's video, or 10 ms for a source with no picture */
 int sync_nudge_step(bool has_video, double fps);
 int sync_clamp_nudge(int nudge_ms);
@@ -130,6 +152,9 @@ const struct relay_feed_timing *relay_timing_find(const struct relay_timing *t, 
 /* The feed a CTD Live source plays, by its MediaMTX path: "guest/<slot>" (anywhere in the path) for an extra feed, a
  * last path segment of "landscape" or "vertical" for the profile's own feeds. NULL when none matches. */
 const struct relay_feed_timing *relay_timing_find_for_path(const struct relay_timing *t, const char *path);
+/* A MediaMTX path that looks like a CTD Relay feed ("guest/<slot>" somewhere in it, or a last segment of "landscape" or
+ * "vertical"): worth asking Relay for feed timing, before any has been read. */
+bool relay_path_looks_like_feed(const char *path);
 
 /* ------------------------------------------------------------------------------------------------- reasons --- */
 

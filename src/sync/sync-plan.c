@@ -5,6 +5,7 @@
 #include "sync-plan.h"
 
 #include <math.h>
+#include <stdlib.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -77,6 +78,51 @@ int sync_local_delay(enum sync_mode mode, int fixed_latency_ms, bool reference_k
 	if (ms > max)
 		ms = max;
 	return (int)ms;
+}
+
+#define LINE_WINDOW_NS 5000000000ull
+#define LINE_OFF_HOLD_NS 2000000000ull
+
+static int compare_doubles(const void *a, const void *b)
+{
+	const double x = *(const double *)a, y = *(const double *)b;
+	return x < y ? -1 : x > y;
+}
+
+void sync_line_reset(struct sync_line_track *t)
+{
+	memset(t, 0, sizeof(*t));
+}
+
+double sync_line_steady(struct sync_line_track *t, double raw_ms, double half_frame_ms, uint64_t now_ns)
+{
+	t->samples[t->next] = raw_ms;
+	t->sample_ns[t->next] = now_ns ? now_ns : 1;
+	t->next = (t->next + 1) % SYNC_LINE_SAMPLES;
+	double recent[SYNC_LINE_SAMPLES];
+	int n = 0;
+	for (int i = 0; i < SYNC_LINE_SAMPLES; i++)
+		if (t->sample_ns[i] && now_ns - t->sample_ns[i] <= LINE_WINDOW_NS)
+			recent[n++] = t->samples[i];
+	qsort(recent, (size_t)n, sizeof(double), compare_doubles);
+	const double median = n % 2 ? recent[n / 2] : (recent[n / 2 - 1] + recent[n / 2]) / 2.0;
+	if (!t->has_value) {
+		t->has_value = true;
+		t->value = median;
+		t->off_since_ns = 0;
+		return t->value;
+	}
+	if (fabs(median - t->value) > half_frame_ms) {
+		if (!t->off_since_ns)
+			t->off_since_ns = now_ns;
+		else if (now_ns - t->off_since_ns >= LINE_OFF_HOLD_NS) {
+			t->value = median;
+			t->off_since_ns = 0;
+		}
+	} else {
+		t->off_since_ns = 0;
+	}
+	return t->value;
 }
 
 int sync_nudge_step(bool has_video, double fps)
@@ -165,4 +211,17 @@ const char *sync_reason_name(enum sync_reason reason)
 		break;
 	}
 	return "";
+}
+
+bool relay_path_looks_like_feed(const char *path)
+{
+	if (!path || !*path)
+		return false;
+	const char *guest = strstr(path, "guest/");
+	if (guest && (guest == path || guest[-1] == '/') && guest[6] && guest[6] != '/' && guest[6] != '?')
+		return true;
+	const char *last = strrchr(path, '/');
+	last = last ? last + 1 : path;
+	const size_t len = strcspn(last, "?");
+	return (len == 9 && strncmp(last, "landscape", 9) == 0) || (len == 8 && strncmp(last, "vertical", 8) == 0);
 }

@@ -1613,7 +1613,7 @@ static void proc_get_sync(void *data, calldata_t *cd)
 	info->engine = true;
 	info->timecode = tc->locked && tc->clock_ns;
 	info->pinned = tc->clock_ns != 0;
-	const int base = tc->fps > 29 ? 30 : tc->fps > 24.5 ? 25 : 24;
+	const int base = tc->fps > 30.5 ? (int)lround(tc->fps) : tc->fps > 29 ? 30 : tc->fps > 24.5 ? 25 : 24;
 	info->tc_seconds = tc->hours * 3600.0 + tc->minutes * 60.0 + tc->seconds + (double)tc->frames / base;
 	info->pin_ns = tc->clock_ns;
 	info->fps = tc->fps;

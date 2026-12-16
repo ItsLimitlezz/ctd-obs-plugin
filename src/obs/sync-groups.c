@@ -57,6 +57,9 @@ struct running_group {
 	bool auto_sync;
 	bool sync_now; /* Sync all asked; consumed by the next round */
 	struct local_member locals[SYNC_MAX_MEMBERS];
+	struct sync_line_track line;         /* the real-time line, steadied (local members) */
+	bool last_pending[SYNC_MAX_MEMBERS]; /* SyncStatusChanged also when a delay starts or stops waiting */
+	int last_pending_ms[SYNC_MAX_MEMBERS];
 };
 
 /* one source this round */
@@ -82,8 +85,19 @@ static struct {
 	enum ms_timing_status timing_status;
 	char timing_profile[64];
 	uint64_t timing_seq;
+	uint64_t timing_at_ns;  /* when that read came in: a read older than 10 s says nothing about now */
 	bool relay_member_seen; /* a member played a Relay feed at the last round: keep asking for timing */
+	/* local members taken out whose source hasn't been put back yet (the UI thread does it): their base offset, in
+	 * case they are added again before then */
+	struct {
+		bool used;
+		char uuid[40];
+		int64_t base_ns;
+	} restoring[SYNC_MAX_MEMBERS];
+	bool mutex_ready;
 } manager;
+
+#define TIMING_STALE_NS 10000000000ull
 
 /* ---------------------------------------------------------------- storage -- */
 
@@ -225,23 +239,44 @@ static obs_data_t *find_local_settings(const char *uuid, char *group_out, size_t
 {
 	obs_data_t *groups = obs_data_get_obj(manager.settings, "groups");
 	obs_data_t *found = NULL;
-	for (obs_data_item_t *item = groups ? obs_data_first(groups) : NULL; item && !found;
-	     obs_data_item_next(&item)) {
+	obs_data_item_t *item = groups ? obs_data_first(groups) : NULL;
+	while (item) {
 		obs_data_t *group = obs_data_item_get_obj(item);
 		obs_data_t *locals = group ? obs_data_get_obj(group, "local") : NULL;
-		obs_data_t *mine = locals ? obs_data_get_obj(locals, uuid) : NULL;
-		if (mine) {
-			found = mine;
-			if (group_out)
-				snprintf(group_out, size, "%s", obs_data_item_get_name(item));
-		}
+		found = locals ? obs_data_get_obj(locals, uuid) : NULL;
+		if (found && group_out)
+			snprintf(group_out, size, "%s", obs_data_item_get_name(item));
 		obs_data_release(locals);
 		obs_data_release(group);
-		if (found)
+		if (found) {
+			/* our reference to the item only: obs_data_item_next must not run after this */
 			obs_data_item_release(&item);
+			break;
+		}
+		obs_data_item_next(&item);
 	}
 	obs_data_release(groups);
 	return found;
+}
+
+/* call with the mutex held: the running local member with this UUID, or NULL */
+static struct local_member *running_local(const char *uuid)
+{
+	for (int gi = 0; gi < manager.group_count; gi++)
+		for (int i = 0; i < SYNC_MAX_MEMBERS; i++)
+			if (manager.groups[gi].locals[i].used && strcmp(manager.groups[gi].locals[i].uuid, uuid) == 0)
+				return &manager.groups[gi].locals[i];
+	return NULL;
+}
+
+/* call with the mutex held: a running local member by its name (a source that is gone has no UUID to look up) */
+static struct local_member *running_local_by_name(const char *name)
+{
+	for (int gi = 0; gi < manager.group_count; gi++)
+		for (int i = 0; i < SYNC_MAX_MEMBERS; i++)
+			if (manager.groups[gi].locals[i].used && strcmp(manager.groups[gi].locals[i].name, name) == 0)
+				return &manager.groups[gi].locals[i];
+	return NULL;
 }
 
 /* what the UI thread does to a local member's source */
@@ -256,7 +291,18 @@ struct local_apply {
 static void apply_local_task(void *param)
 {
 	struct local_apply *a = param;
-	obs_source_t *source = obs_get_source_by_uuid(a->uuid);
+	/* an apply that was queued before the member was taken out must not put its delay back */
+	bool member = false;
+	if (manager.running) {
+		pthread_mutex_lock(&manager.mutex);
+		member = running_local(a->uuid) != NULL;
+		if (a->remove)
+			for (int i = 0; i < SYNC_MAX_MEMBERS; i++)
+				if (manager.restoring[i].used && strcmp(manager.restoring[i].uuid, a->uuid) == 0)
+					manager.restoring[i].used = false;
+		pthread_mutex_unlock(&manager.mutex);
+	}
+	obs_source_t *source = (a->remove || member) ? obs_get_source_by_uuid(a->uuid) : NULL;
 	if (source) {
 		const uint32_t flags = obs_source_get_output_flags(source);
 		if (flags & OBS_SOURCE_AUDIO)
@@ -274,7 +320,11 @@ static void apply_local_task(void *param)
 			obs_data_t *settings = obs_data_create();
 			obs_data_set_int(settings, "delay_ms", a->delay_ms);
 			if (filter) {
-				obs_source_update(filter, settings);
+				/* OBS's delay filters start their buffer over on every update: only when it changes */
+				obs_data_t *current = obs_source_get_settings(filter);
+				if (obs_data_get_int(current, "delay_ms") != a->delay_ms)
+					obs_source_update(filter, settings);
+				obs_data_release(current);
 			} else {
 				filter = obs_source_create(want_id, SYNC_FILTER_NAME, settings, NULL);
 				if (filter)
@@ -321,9 +371,41 @@ bool sync_groups_add_local(const char *group, const char *source_name, char *err
 	}
 	const char *uuid = obs_source_get_uuid(source);
 	pthread_mutex_lock(&manager.mutex);
+	/* limits: 16 groups, 16 local members per group */
+	if (!find_group(group, false) && manager.group_count >= MAX_GROUPS) {
+		pthread_mutex_unlock(&manager.mutex);
+		if (error)
+			snprintf(error, error_size, "%s", obs_module_text("Sync.Error.TooManyGroups"));
+		obs_source_release(source);
+		return false;
+	}
+	{
+		obs_data_t *target = group_settings(group, false);
+		obs_data_t *target_locals = target ? obs_data_get_obj(target, "local") : NULL;
+		size_t count = 0;
+		bool already = false;
+		for (obs_data_item_t *item = target_locals ? obs_data_first(target_locals) : NULL; item;
+		     obs_data_item_next(&item)) {
+			count++;
+			already |= strcmp(obs_data_item_get_name(item), uuid) == 0;
+		}
+		obs_data_release(target_locals);
+		obs_data_release(target);
+		if (!already && count >= SYNC_MAX_MEMBERS) {
+			pthread_mutex_unlock(&manager.mutex);
+			if (error)
+				snprintf(error, error_size, "%s", obs_module_text("Sync.Error.GroupFull"));
+			obs_source_release(source);
+			return false;
+		}
+	}
 	char current[64] = "";
 	obs_data_t *existing = find_local_settings(uuid, current, sizeof(current));
 	int64_t base = obs_source_get_sync_offset(source);
+	/* taken out a moment ago and not put back yet: its offset still carries the group delay */
+	for (int i = 0; i < SYNC_MAX_MEMBERS; i++)
+		if (manager.restoring[i].used && strcmp(manager.restoring[i].uuid, uuid) == 0)
+			base = manager.restoring[i].base_ns;
 	if (existing) {
 		/* moving between groups: keep the offset it had before joining any */
 		base = obs_data_get_int(existing, "baseOffsetNs");
@@ -376,55 +458,84 @@ static bool forget_local(const char *uuid, int64_t *base_ns)
 		for (int i = 0; i < SYNC_MAX_MEMBERS; i++)
 			if (manager.groups[gi].locals[i].used && strcmp(manager.groups[gi].locals[i].uuid, uuid) == 0)
 				memset(&manager.groups[gi].locals[i], 0, sizeof(manager.groups[gi].locals[i]));
+	for (int i = 0; i < SYNC_MAX_MEMBERS; i++) {
+		if (!manager.restoring[i].used) {
+			manager.restoring[i].used = true;
+			snprintf(manager.restoring[i].uuid, sizeof(manager.restoring[i].uuid), "%s", uuid);
+			manager.restoring[i].base_ns = *base_ns;
+			break;
+		}
+	}
 	save_settings();
 	return true;
 }
 
-bool sync_groups_remove_local(const char *source_name)
+/* a local member's UUID from its source's name, or (for a source that is gone) from the name it was listed under */
+static bool local_uuid(const char *source_name, char *uuid, size_t size)
 {
-	obs_source_t *source = source_name ? obs_get_source_by_name(source_name) : NULL;
-	if (!source || !manager.running) {
-		obs_source_release(source);
+	if (!source_name || !*source_name || !manager.running)
 		return false;
+	obs_source_t *source = obs_get_source_by_name(source_name);
+	if (source) {
+		snprintf(uuid, size, "%s", obs_source_get_uuid(source));
+		obs_source_release(source);
+		return true;
 	}
-	char uuid[40];
-	snprintf(uuid, sizeof(uuid), "%s", obs_source_get_uuid(source));
-	obs_source_release(source);
+	pthread_mutex_lock(&manager.mutex);
+	const struct local_member *l = running_local_by_name(source_name);
+	if (l)
+		snprintf(uuid, size, "%s", l->uuid);
+	pthread_mutex_unlock(&manager.mutex);
+	return l != NULL;
+}
+
+bool sync_groups_remove_local_uuid(const char *uuid)
+{
+	if (!uuid || !*uuid || !manager.running)
+		return false;
 	int64_t base = 0;
 	pthread_mutex_lock(&manager.mutex);
 	const bool found = forget_local(uuid, &base);
-	pthread_mutex_unlock(&manager.mutex);
-	if (found) {
+	/* queued under the lock: no apply the round works out can land after it */
+	if (found)
 		queue_local_apply(uuid, true, 0, base, SYNC_FILTER_NONE);
-		blog(LOG_INFO, "[CTD] live-source: %s left its sync group (local)", source_name);
-	}
+	pthread_mutex_unlock(&manager.mutex);
+	if (found)
+		blog(LOG_INFO, "[CTD] live-source: a local member left its sync group");
 	return found;
+}
+
+bool sync_groups_remove_local(const char *source_name)
+{
+	char uuid[40];
+	return local_uuid(source_name, uuid, sizeof(uuid)) && sync_groups_remove_local_uuid(uuid);
+}
+
+bool sync_groups_nudge_uuid(const char *uuid, int nudge_ms)
+{
+	if (!uuid || !*uuid || !manager.running)
+		return false;
+	nudge_ms = sync_clamp_nudge(nudge_ms);
+	pthread_mutex_lock(&manager.mutex);
+	obs_data_t *existing = find_local_settings(uuid, NULL, 0);
+	if (existing) {
+		obs_data_set_int(existing, "nudgeMs", nudge_ms);
+		obs_data_release(existing);
+		save_settings();
+		struct local_member *l = running_local(uuid);
+		if (l) {
+			l->nudge_ms = nudge_ms; /* at once, so a second click builds on this one */
+			l->asked = true;
+		}
+	}
+	pthread_mutex_unlock(&manager.mutex);
+	return existing != NULL;
 }
 
 bool sync_groups_nudge(const char *source_name, int nudge_ms)
 {
-	obs_source_t *source = source_name ? obs_get_source_by_name(source_name) : NULL;
-	if (!source || !manager.running) {
-		obs_source_release(source);
-		return false;
-	}
 	char uuid[40];
-	snprintf(uuid, sizeof(uuid), "%s", obs_source_get_uuid(source));
-	obs_source_release(source);
-	pthread_mutex_lock(&manager.mutex);
-	obs_data_t *existing = find_local_settings(uuid, NULL, 0);
-	if (existing) {
-		obs_data_set_int(existing, "nudgeMs", sync_clamp_nudge(nudge_ms));
-		obs_data_release(existing);
-		save_settings();
-		for (int gi = 0; gi < manager.group_count; gi++)
-			for (int i = 0; i < SYNC_MAX_MEMBERS; i++)
-				if (manager.groups[gi].locals[i].used &&
-				    strcmp(manager.groups[gi].locals[i].uuid, uuid) == 0)
-					manager.groups[gi].locals[i].asked = true;
-	}
-	pthread_mutex_unlock(&manager.mutex);
-	return existing != NULL;
+	return local_uuid(source_name, uuid, sizeof(uuid)) && sync_groups_nudge_uuid(uuid, nudge_ms);
 }
 
 static bool add_candidate(void *param, obs_source_t *source)
@@ -552,9 +663,9 @@ static struct running_group *find_group(const char *name, bool create)
 }
 
 /* the Relay feed a CTD source plays, from the last feed timing read (NULL when unknown) */
-static const struct relay_feed_timing *relay_feed_of(const struct ctd_sync_info *info)
+static const struct relay_feed_timing *relay_feed_of(const struct ctd_sync_info *info, uint64_t now)
 {
-	if (manager.timing_status != MS_TIMING_OK)
+	if (manager.timing_status != MS_TIMING_OK || now - manager.timing_at_ns > TIMING_STALE_NS)
 		return NULL;
 	if (*info->relay_feed)
 		return strcmp(info->relay_profile, manager.timing_profile) == 0
@@ -563,8 +674,31 @@ static const struct relay_feed_timing *relay_feed_of(const struct ctd_sync_info 
 	return relay_timing_find_for_path(&manager.timing, info->path);
 }
 
-/* call with the mutex held: the settings' local members of group r into its running list; the ones that go away
- * are noted in gone (UUID and base) so their source is put back */
+/* A local member that (re)appears holds whatever its filter or sync offset carries already (moved from another group,
+ * OBS restarted): that counts as applied, so nothing is re-applied, and while live a new delay shows "N → M". */
+static void seed_local_hold(struct local_member *l, int64_t base_ns)
+{
+	obs_source_t *source = obs_get_source_by_uuid(l->uuid);
+	if (!source)
+		return;
+	long long held = -1;
+	obs_source_t *filter = obs_source_get_filter_by_name(source, SYNC_FILTER_NAME);
+	if (filter) {
+		obs_data_t *settings = obs_source_get_settings(filter);
+		held = obs_data_get_int(settings, "delay_ms");
+		obs_data_release(settings);
+		obs_source_release(filter);
+	} else if (obs_source_get_output_flags(source) & OBS_SOURCE_AUDIO) {
+		held = (obs_source_get_sync_offset(source) - base_ns) / 1000000;
+	}
+	obs_source_release(source);
+	if (held >= 0) {
+		l->hold.applied_once = true;
+		l->hold.applied_ms = (int)held;
+	}
+}
+
+/* call with the mutex held: the settings' local members of group r into its running list */
 static void sync_locals(struct running_group *r, obs_data_t *locals)
 {
 	for (int i = 0; i < SYNC_MAX_MEMBERS; i++)
@@ -586,6 +720,7 @@ static void sync_locals(struct running_group *r, obs_data_t *locals)
 				memset(&r->locals[i], 0, sizeof(r->locals[i]));
 				r->locals[i].used = true;
 				snprintf(r->locals[i].uuid, sizeof(r->locals[i].uuid), "%s", uuid);
+				seed_local_hold(&r->locals[i], obs_data_get_int(entry, "baseOffsetNs"));
 			}
 		}
 		if (slot >= 0) {
@@ -619,6 +754,7 @@ static void tick(void)
 		const uint64_t seq = ms_feed_timing(&fresh, &status, profile, sizeof(profile));
 		if (seq != manager.timing_seq) {
 			manager.timing_seq = seq;
+			manager.timing_at_ns = now;
 			manager.timing = fresh;
 			manager.timing_status = status;
 			snprintf(manager.timing_profile, sizeof(manager.timing_profile), "%s", profile);
@@ -646,14 +782,6 @@ static void tick(void)
 	};
 	DARRAY(struct event) events;
 	da_init(events);
-	struct local_order {
-		char uuid[40];
-		int delay_ms;
-		int64_t base_ns;
-		enum sync_filter filter;
-	};
-	DARRAY(struct local_order) local_orders;
-	da_init(local_orders);
 
 	bool relay_member = false;
 
@@ -740,6 +868,8 @@ static void tick(void)
 
 		/* the real-time line for local members: how far the reference is behind the clock, when its timecode
 		 * is time of day */
+		struct obs_video_info ovi;
+		const double fps = obs_get_video_info(&ovi) && ovi.fps_den ? (double)ovi.fps_num / ovi.fps_den : 30.0;
 		bool reference_known = false;
 		double reference_behind_ms = 0;
 		for (int m = 0; m < SYNC_MAX_MEMBERS; m++) {
@@ -748,6 +878,11 @@ static void tick(void)
 				reference_known = sync_is_time_of_day(sync_input_now(&inputs[gi][m], now),
 								      (double)tod / 1e9, &reference_behind_ms);
 		}
+		/* steadied: a median, and half a frame off for 2 s before it moves (a delay filter restarts on change) */
+		if (reference_known && r->g.mode == SYNC_ALIGN_TO_SLOWEST)
+			reference_behind_ms = sync_line_steady(&r->line, reference_behind_ms, 500.0 / fps, now);
+		else
+			sync_line_reset(&r->line);
 
 		for (int m = 0; m < SYNC_MAX_MEMBERS; m++) {
 			const struct sync_member *member = &r->g.members[m];
@@ -761,15 +896,24 @@ static void tick(void)
 				     (&(struct order){sources[gi][m], step.delay_ms, step.apply, step.jump,
 						      (int)member->state, member->offset_ms, member->reference}));
 			const struct ctd_sync_info *info = infos[gi][m];
-			const struct relay_feed_timing *relay = info ? relay_feed_of(info) : NULL;
-			if (info && (*info->relay_feed || relay))
+			const struct relay_feed_timing *relay = info ? relay_feed_of(info, now) : NULL;
+			/* feed timing is wanted for a Relay Feed member of the profile it is read for, and for a CTD Live
+			 * member whose path looks like a Relay feed (no earlier read needed) */
+			if (info && *info->relay_feed &&
+			    (!manager.timing_profile[0] || strcmp(info->relay_profile, manager.timing_profile) == 0))
 				relay_member = true;
-			r->reason[m] =
-				sync_member_reason(SYNC_KIND_TIMECODE, info && info->timecode_input != 0,
-						   info && info->timecode_input == 9 /* CTD_TIMECODE_SEI */,
-						   member->state == SYNC_LOCKED || member->state == SYNC_ADJUSTING,
-						   relay, SYNC_LINE_BY_HAND);
-			if (!r->announced[m] || member->state != r->last_state[m]) {
+			if (info && !*info->relay_feed && relay_path_looks_like_feed(info->path))
+				relay_member = true;
+			/* a reason only while there is no timecode coming in */
+			r->reason[m] = sync_member_reason(SYNC_KIND_TIMECODE, info && info->timecode_input != 0,
+							  info && info->timecode_input == 9 /* CTD_TIMECODE_SEI */,
+							  inputs[gi][m].timecode, relay, SYNC_LINE_BY_HAND);
+			const bool pending_changed =
+				r->hold[m].pending != r->last_pending[m] ||
+				(r->hold[m].pending && r->hold[m].pending_ms != r->last_pending_ms[m]);
+			r->last_pending[m] = r->hold[m].pending;
+			r->last_pending_ms[m] = r->hold[m].pending_ms;
+			if (!r->announced[m] || member->state != r->last_state[m] || pending_changed) {
 				struct event ev = {0};
 				snprintf(ev.group, sizeof(ev.group), "%s", r->name);
 				snprintf(ev.source, sizeof(ev.source), "%s", r->members[m]);
@@ -791,8 +935,6 @@ static void tick(void)
 		sync_locals(r, locals);
 		obs_data_release(locals);
 		obs_data_release(mine);
-		struct obs_video_info ovi;
-		const double fps = obs_get_video_info(&ovi) && ovi.fps_den ? (double)ovi.fps_num / ovi.fps_den : 30.0;
 		for (int i = 0; i < SYNC_MAX_MEMBERS; i++) {
 			struct local_member *l = &r->locals[i];
 			if (!l->used)
@@ -814,14 +956,9 @@ static void tick(void)
 			l->asked = false;
 			const struct sync_hold_step step =
 				sync_hold_update(&l->hold, wanted, false, live, r->auto_sync, sync_now, asked);
-			if (step.apply) {
-				struct local_order o = {0};
-				snprintf(o.uuid, sizeof(o.uuid), "%s", l->uuid);
-				o.delay_ms = step.delay_ms;
-				o.base_ns = l->base_offset_ns;
-				o.filter = l->filter;
-				da_push_back(local_orders, &o);
-			}
+			/* queued under the lock: a removal queued after this round can't be overtaken by it */
+			if (step.apply)
+				queue_local_apply(l->uuid, false, step.delay_ms, l->base_offset_ns, l->filter);
 		}
 	}
 	obs_data_release(groups_settings);
@@ -847,10 +984,7 @@ static void tick(void)
 		const struct order *o = &orders.array[i];
 		tell_source(o->source, o->delay_ms, o->apply, o->jump, o->state, o->offset_ms, o->reference);
 	}
-	for (size_t i = 0; i < local_orders.num; i++) {
-		const struct local_order *o = &local_orders.array[i];
-		queue_local_apply(o->uuid, false, o->delay_ms, o->base_ns, o->filter);
-	}
+
 	for (size_t i = 0; i < events.num; i++) {
 		const struct event *ev = &events.array[i];
 		announce(ev->group, ev->source, ev->state, ev->previous, ev->offset_ms, ev->delay_ms, ev->pending,
@@ -858,7 +992,7 @@ static void tick(void)
 	}
 	da_free(orders);
 	da_free(events);
-	da_free(local_orders);
+
 	for (size_t i = 0; i < all.num; i++)
 		obs_source_release(all.array[i].source);
 	da_free(all);
@@ -879,7 +1013,11 @@ void sync_groups_start(void)
 {
 	if (manager.running)
 		return;
-	pthread_mutex_init(&manager.mutex, NULL);
+	if (!manager.mutex_ready) {
+		/* never destroyed: an obs-websocket request racing the shutdown must not find it gone */
+		pthread_mutex_init(&manager.mutex, NULL);
+		manager.mutex_ready = true;
+	}
 	char *file = config_file();
 	manager.settings = file ? obs_data_create_from_json_file_safe(file, "bak") : NULL;
 	bfree(file);
@@ -900,10 +1038,11 @@ void sync_groups_stop(void)
 	manager.running = false;
 	/* Local members keep their sync offset and filter: they are saved with the scene collection, and their base
 	 * offset is in sync-groups.json, so the next start carries on (taking them off here would race the save). */
+	pthread_mutex_lock(&manager.mutex);
 	obs_data_release(manager.settings);
 	manager.settings = NULL;
 	manager.group_count = 0;
-	pthread_mutex_destroy(&manager.mutex);
+	pthread_mutex_unlock(&manager.mutex);
 }
 
 size_t sync_groups_snapshot(struct ctd_sync_group_view *out, size_t max)
@@ -922,7 +1061,7 @@ size_t sync_groups_snapshot(struct ctd_sync_group_view *out, size_t max)
 		v->fixed_latency_ms = r->g.fixed_latency_ms;
 		v->auto_sync = r->auto_sync;
 		v->live = manager.live;
-		for (int m = 0; m < SYNC_MAX_MEMBERS && v->count < SYNC_MAX_MEMBERS; m++) {
+		for (int m = 0; m < SYNC_MAX_MEMBERS && v->count < CTD_SYNC_VIEW_MEMBERS; m++) {
 			const struct sync_member *member = &r->g.members[m];
 			if (!member->used)
 				continue;
@@ -939,7 +1078,7 @@ size_t sync_groups_snapshot(struct ctd_sync_group_view *out, size_t max)
 			mv->reason = r->reason[m];
 			v->pending += mv->pending;
 		}
-		for (int i = 0; i < SYNC_MAX_MEMBERS && v->count < SYNC_MAX_MEMBERS; i++) {
+		for (int i = 0; i < SYNC_MAX_MEMBERS && v->count < CTD_SYNC_VIEW_MEMBERS; i++) {
 			const struct local_member *l = &r->locals[i];
 			if (!l->used || !l->name[0])
 				continue;

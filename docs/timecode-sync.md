@@ -47,6 +47,9 @@ the local source is delayed by how far behind real time the group plays:
 | **Align to slowest**, the reference's timecode is **time of day** (within 10 s of this computer's clock) | `how far the reference is behind the clock + nudge` |
 | **Align to slowest**, timecode not time of day, or no timecode member locked | `nudge` only; the dock says "set by hand: the group's timecode isn't time of day" |
 
+The real-time line is **steadied** like a CTD member's delay (S11): a median over 5 s, and it only moves after it has
+been more than half a frame away for 2 s, because OBS's delay filters start their buffer over on every change.
+
 The **nudge** is per source, −5000 to +5000 ms, in steps of one frame (from OBS's frame rate) or 10 ms for audio-only
 sources; the result is held between 0 and the group's max delay. Fine-tune by eye or a clap and the nudge is kept.
 
@@ -91,7 +94,8 @@ How the delay is applied (never by re-encoding):
   timecode 18:33:19:21 in this feed: set this source's Timecode to SEI".
 - **Degrades cleanly:** not paired: nothing is asked and the panel says "Connect to CTD Relay to see feed timing";
   a Relay before 1.18 (404): "This CTD Relay doesn't report feed timing (needs API 1.18)"; `enabled: false`: "Feed
-  timing is off on this CTD Relay"; `403 missing_scope`: the usual **Allow** for `status:read`. Works the same with
+  timing is off on this CTD Relay"; `403 missing_scope`: "This connection may not read CTD Relay's status
+  (status:read)" (pair again, or ask for it from the CTD Relay dock). Works the same with
   CTD Relay and Relay Pro (same API).
 
 ## The dock
@@ -123,7 +127,12 @@ The **CTD Relay · Feeds** dock's sync panel (S15), extended:
 
 ## Limits
 
-- A group holds 16 members, the max delay is 5000 ms (S12); a Render Delay filter is limited to 500 ms by OBS.
+- A group holds 16 CTD members and 16 local members, and there are at most 16 groups; adding past that is refused
+  with the reason. The max delay is 5000 ms (S12); a Render Delay filter is limited to 500 ms by OBS.
+- A CTD Relay Feed source in a group gets a 1 GB pacing queue (256 MB otherwise) so the group delay fits: about 5 s of
+  1080p30. Past what fits, the engine holds the picture at the limit.
+- While a source is a local member, CTD owns its sync offset: a change made by hand in Advanced Audio Properties is
+  overwritten, and when it leaves, the offset it had before joining comes back. Use the nudge instead.
 - Timecode members are CTD sources (they read the timecode themselves). Local members are never measured.
 - Feeds without a timecode can't be lined up automatically: Relay knows when they arrived, not when they were
   taken. A group-wide clap (S16's sync clip shown to every camera and microphone at once) is the way to measure them,
