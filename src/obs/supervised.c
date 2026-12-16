@@ -417,7 +417,9 @@ static void collection_run(struct ui_job *base)
 		obs_data_release(settings);
 		if (!sources[i] || !land_scenes[i])
 			continue;
-		place(obs_scene_add(land_scenes[i], sources[i]), &land_full, false);
+		obs_sceneitem_t *land_item = obs_scene_add(land_scenes[i], sources[i]);
+		obs_sceneitem_t *vert_item = NULL;
+		place(land_item, &land_full, false);
 
 		if (vertical) {
 			if (i == 0 && vscenes.first) {
@@ -430,7 +432,8 @@ static void collection_run(struct ui_job *base)
 			}
 			if (vert_scenes[i]) {
 				/* a 16:9 camera fills the 9:16 frame, cropped at the sides */
-				place(obs_scene_add(vert_scenes[i], sources[i]), &vert_full, true);
+				vert_item = obs_scene_add(vert_scenes[i], sources[i]);
+				place(vert_item, &vert_full, true);
 				link_vertical(obs_scene_get_source(land_scenes[i]), vert_w, vert_h,
 					      obs_source_get_name(obs_scene_get_source(vert_scenes[i])));
 			}
@@ -458,6 +461,12 @@ static void collection_run(struct ui_job *base)
 				if (vert_scenes[i])
 					place_centre(obs_scene_add(vert_scenes[i], text), vert_w, vert_h);
 				obs_source_release(text);
+				/* only the text is drawn (and sent) while waiting: the feed source's own "CHOOSE A FEED" card
+				 * would show under it. It is shown again once it gets a feed (bind_run). */
+				if (land_item)
+					obs_sceneitem_set_visible(land_item, false);
+				if (vert_item)
+					obs_sceneitem_set_visible(vert_item, false);
 			}
 		}
 	}
@@ -585,6 +594,28 @@ static void bind_destroy(struct ui_job *job)
 	bfree(job);
 }
 
+static bool show_item_of(obs_scene_t *scene, obs_sceneitem_t *item, void *source)
+{
+	(void)scene;
+	if (obs_sceneitem_get_source(item) == source)
+		obs_sceneitem_set_visible(item, true);
+	return true;
+}
+
+static bool show_in_scene(void *source, obs_source_t *scene_source)
+{
+	obs_scene_t *scene = obs_scene_from_source(scene_source);
+	if (scene)
+		obs_scene_enum_items(scene, show_item_of, source);
+	return true;
+}
+
+static bool show_in_canvas(void *source, obs_canvas_t *canvas)
+{
+	obs_canvas_enum_scenes(canvas, show_in_scene, source);
+	return true;
+}
+
 /* UI thread: the "Camera 1" source the first run made, still without a feed, gets the profile's first extra feed */
 static void bind_run(struct ui_job *base)
 {
@@ -604,6 +635,9 @@ static void bind_run(struct ui_job *base)
 		if (text)
 			obs_source_remove(text);
 		obs_source_release(text);
+		/* hidden while it waited (the text alone was drawn): shown in every scene of every canvas */
+		obs_enum_scenes(show_in_scene, source);
+		obs_enum_canvases(show_in_canvas, source);
 		blog(LOG_INFO, "[CTD] supervised: the first extra feed went into \"%s\"", obs_source_get_name(source));
 		obs_frontend_save();
 	}
@@ -1434,6 +1468,10 @@ static void outputs_tick(bool *want_send)
 		pthread_mutex_unlock(&sv.mutex);
 		if (action == SV_ACT_NONE)
 			continue;
+		if (action == SV_ACT_REASK) {
+			*want_send = true; /* one Send stream for both outputs, in the worker loop (with its backoff) */
+			continue;
+		}
 		if (action == SV_ACT_REASK_AND_START) {
 			/* before every retry: Relay's ingest again (a null srtUrl leaves it unset, with the reason) */
 			obs_data_t *response = obs_data_create();

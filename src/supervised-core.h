@@ -139,7 +139,8 @@ void sv_srt_shown(const char *url, char *out, size_t size);
  * vertical: the vertical canvas's "CTD Relay" output) is started once Send stream has set it, and started again after
  * a drop, with a backoff of 1 s doubling to 15 s (inside Relay's 15 s disconnect grace), Relay's ingest asked again
  * before every retry. A person's stop is kept (persisted) until a person starts it again. Relay giving no srtUrl
- * leaves the output unset until an event (guest.feeds.changed, an ingest change) or the next start.
+ * leaves the output unset, and Relay's ingest is asked again every SV_UNSET_ASK_MS while it is (also after an event:
+ * guest.feeds.changed, an ingest change), so an input linked again in Relay is sent to within seconds.
  */
 
 /* GetSupervisedState outputs.<landscape|vertical>.state: exactly these names (CTD OBS Web's /healthz reads them) */
@@ -156,6 +157,7 @@ const char *sv_out_state_name(enum sv_out_state state);
 #define SV_RESTART_MAX_MS 15000
 #define SV_LIVE_STEADY_MS 10000 /* live this long: the backoff starts again from 1 s */
 #define SV_CONNECT_WAIT_MS 4000 /* a start that isn't running after this long has failed: the next one may go */
+#define SV_UNSET_ASK_MS 5000    /* unset (or Relay couldn't be asked): Relay's ingest asked again this often */
 
 /* How long to wait before starting an output again after `failures` starts in a row that didn't stay up: 0 for the
  * first start, then 1, 2, 4, 8 s, then every 15 s. */
@@ -178,18 +180,21 @@ struct sv_output {
 	unsigned failures; /* starts in a row that didn't stay up */
 	unsigned long long next_start_ms;
 	unsigned long long live_since_ms;
+	unsigned long long next_ask_ms; /* unset or error: when to ask Relay's ingest again (0: not planned yet) */
 };
 
 enum sv_output_action {
 	SV_ACT_NONE,
-	SV_ACT_START,          /* start it now (its address was just set) */
-	SV_ACT_REASK_AND_START /* ask Relay's ingest again (Send stream), then start it if it still has an address */
+	SV_ACT_START,           /* start it now (its address was just set) */
+	SV_ACT_REASK_AND_START, /* ask Relay's ingest again (Send stream), then start it if it still has an address */
+	SV_ACT_REASK            /* unset or error: ask Relay's ingest again (it starts once it has an address) */
 };
 
 /* One look at an output: active is what OBS says now, now_ms a monotonic clock. Says what to do: the first start
  * once Send stream has set it; after a drop (it stopped, and not by a person), Relay's ingest asked again and a new
  * start, 1 s after the drop, then with the backoff (sv_restart_ms, never sooner than SV_CONNECT_WAIT_MS after the last
- * try). Running again while paused (after it was seen stopped) means a person started it: the pause is cleared. */
+ * try). Running again while paused (after it was seen stopped) means a person started it: the pause is cleared.
+ * Unset (or error) and not stopped by a person: Relay's ingest asked again SV_UNSET_ASK_MS after the last answer. */
 enum sv_output_action sv_output_tick(struct sv_output *o, bool active, unsigned long long now_ms);
 /* Send stream's answer: an address (true), or none (unset: null srtUrl; error: it couldn't be set) */
 void sv_output_set(struct sv_output *o, bool address, bool error);

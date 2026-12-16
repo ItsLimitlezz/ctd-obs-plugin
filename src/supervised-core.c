@@ -347,7 +347,18 @@ enum sv_output_action sv_output_tick(struct sv_output *o, bool active, unsigned 
 		o->dropped = true;
 		o->next_start_ms = now_ms + sv_restart_ms(o->failures + 1);
 	}
-	if (o->paused || o->unset || o->error || !o->address || now_ms < o->next_start_ms)
+	if (!o->paused && (o->unset || o->error)) {
+		/* no address from Relay: ask again every few seconds (an input linked again in Relay sends no event) */
+		if (!o->next_ask_ms) {
+			o->next_ask_ms = now_ms + SV_UNSET_ASK_MS;
+			return SV_ACT_NONE;
+		}
+		if (now_ms < o->next_ask_ms)
+			return SV_ACT_NONE;
+		o->next_ask_ms = now_ms + SV_UNSET_ASK_MS;
+		return SV_ACT_REASK;
+	}
+	if (o->paused || !o->address || now_ms < o->next_start_ms)
 		return SV_ACT_NONE;
 	const bool first = o->failures == 0 && !o->dropped && !o->ever_live;
 	o->failures++;
@@ -364,6 +375,7 @@ void sv_output_set(struct sv_output *o, bool address, bool error)
 	o->address = address;
 	o->unset = !address && !error;
 	o->error = !address && error;
+	o->next_ask_ms = 0; /* an answer: the next ask (if still unset) SV_UNSET_ASK_MS from the next look */
 	if (!address) {
 		o->ever_live = o->dropped = false;
 		o->failures = 0;

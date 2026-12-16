@@ -459,16 +459,31 @@ static void test_outputs(void)
 	sv_output_person(&o, true);
 	CHECK(sv_output_tick(&o, false, t + 92100) != SV_ACT_NONE);
 
-	/* Relay gives no srtUrl (unmarked; switched on mid-show): unset, no retry until Send stream says otherwise */
+	/* Relay gives no srtUrl (unmarked; switched on mid-show): unset, never started, Relay asked again every
+	 * SV_UNSET_ASK_MS (an input linked again in Relay sends no event) */
 	sv_output_set(&o, false, false);
 	CHECK(sv_output_state(&o) == SV_OUT_UNSET);
-	CHECK(sv_output_tick(&o, false, t + 200000) == SV_ACT_NONE);
-	CHECK(sv_output_tick(&o, false, t + 900000) == SV_ACT_NONE);
-	sv_output_set(&o, true, false); /* guest.feeds.changed, an ingest change, the next start */
-	CHECK(sv_output_tick(&o, false, t + 900001) == SV_ACT_START);
-	/* setting it failed: error */
+	t += 200000;
+	CHECK(sv_output_tick(&o, false, t) == SV_ACT_NONE); /* planned */
+	CHECK(sv_output_tick(&o, false, t + SV_UNSET_ASK_MS - 1) == SV_ACT_NONE);
+	CHECK(sv_output_tick(&o, false, t + SV_UNSET_ASK_MS) == SV_ACT_REASK);
+	CHECK(sv_output_tick(&o, false, t + SV_UNSET_ASK_MS + 1) == SV_ACT_NONE);
+	sv_output_set(&o, false, false); /* asked: still unset */
+	CHECK(sv_output_tick(&o, false, t + SV_UNSET_ASK_MS + 100) == SV_ACT_NONE);
+	CHECK(sv_output_tick(&o, false, t + 2 * SV_UNSET_ASK_MS + 100) == SV_ACT_REASK);
+	CHECK(sv_output_state(&o) == SV_OUT_UNSET);
+	sv_output_set(&o, true, false); /* linked again (or guest.feeds.changed, an ingest change, the next start) */
+	CHECK(sv_output_tick(&o, false, t + 2 * SV_UNSET_ASK_MS + 200) == SV_ACT_START);
+	/* stopped by a person while unset: not asked */
+	struct sv_output q = {0};
+	sv_output_set(&q, false, false);
+	sv_output_person(&q, false);
+	CHECK(sv_output_tick(&q, false, 1000) == SV_ACT_NONE && sv_output_tick(&q, false, 100000) == SV_ACT_NONE);
+	/* setting it failed (or Relay couldn't be asked): error, asked again the same way, never started */
 	sv_output_set(&o, false, true);
-	CHECK(sv_output_state(&o) == SV_OUT_ERROR && sv_output_tick(&o, false, t + 999999) == SV_ACT_NONE);
+	t += 999999;
+	CHECK(sv_output_state(&o) == SV_OUT_ERROR && sv_output_tick(&o, false, t) == SV_ACT_NONE);
+	CHECK(sv_output_tick(&o, false, t + SV_UNSET_ASK_MS) == SV_ACT_REASK);
 
 	/* the persisted stop */
 	char path[512];

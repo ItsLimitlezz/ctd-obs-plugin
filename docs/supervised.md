@@ -136,8 +136,9 @@ profile (and its extra feeds, or 20 s have passed):
   "Camera 1". With more than one camera, a "Wide" scene shows them all in a grid. Source names: "<feed name> (Relay)".
   One source per feed, shared by every scene that shows it (every source is a player on Relay).
 - **No extra feed yet**: one "Camera 1" with a CTD Relay Feed source (profile set, no feed) and a text source
-  "Waiting for a camera". When the profile's first extra feed appears, the plugin puts it into that source and
-  removes the text (once; not if someone has removed the source or set a feed meanwhile).
+  "Waiting for a camera". The feed source is hidden while it waits, so only the text is drawn and sent (not the
+  source's own "CHOOSE A FEED" card under it). When the profile's first extra feed appears, the plugin puts it into
+  that source, shows it, and removes the text (once; not if someone has removed the source or set a feed meanwhile).
 - **Vertical** (the vertical canvas built into CTD OBS, 1080×1920): only if it is untouched too (at most its own empty
   "Vertical Scene"). A matching "Camera N" for each landscape one, with the same source covering the 9:16 frame
   (scaled to fill, cropped at the sides), and a vertical "Wide" (pictures stacked). Each landscape scene is linked to
@@ -274,8 +275,11 @@ unless an admin turned it on). A desktop CTD OBS (no `CTD_OBS_SUPERVISED=1`) is 
   an output itself, the ingest is asked again too, and an output whose address changed or went is stopped, to start
   again with the new one.
 - **No `srtUrl`: unset.** When Relay gives `srtUrl: null` (the input was unmarked; CTD OBS was switched on mid-show;
-  SRT is off), the output stays unset with `srtUrlReason`, and is not retried until a feed or ingest change
-  (`guest.feeds.changed`, `system.reset`, a new event stream, a `profile.status` of the profile) or the next start.
+  SRT is off), the output stays unset with `srtUrlReason`, is never started, and Relay's ingest is asked again every
+  5 s while it is (`SV_UNSET_ASK_MS`; also at once after `guest.feeds.changed`, `system.reset`, a new event stream, a
+  `profile.status` of the profile, and at the next start), so an input linked again in Relay is sent to within
+  seconds. The same goes for `error` (Relay couldn't be asked, or setting it failed). A person's stop is never asked
+  about.
 - **A person's stop is kept.** A person stopping an output (the page's "Stop sending", obs-websocket `StopStream`,
   OBS's Stop Streaming, the vertical canvas's own stop: the output's `stopping` signal, not asked for by the plugin)
   is kept in `<CTD_OBS_DATA_DIR>/ctd-obs/supervised-state.json` (written atomically: a temp file and a rename;
