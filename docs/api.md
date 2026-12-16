@@ -230,7 +230,7 @@ No token ever leaves the plugin.
 
 | Request | Fields | What |
 |---|---|---|
-| `GetRelayStatus` | | `link` (`disconnected`, `pairing`, `connected`, `error`), `message` (the dock's line), `server` (as typed), `pairingPending`, `pairingCode`, `approveUrl` (while pairing; only an `http(s)` link), `profileId`, `profileLocked`, `eventsLive`, `profiles[]` (`id`, `name`, `status`, `live`, `destinations`) |
+| `GetRelayStatus` | | `link` (`disconnected`, `pairing`, `connected`, `error`), `message` (the dock's line), `server` (as typed), `pairingPending`, `pairingCode`, `approveUrl` (while pairing; only an `http(s)` link), `profileId`, `profileLocked`, `managed` (supervised by Relay Pro), `eventsLive`, `profiles[]` (`id`, `name`, `status`, `live`, `destinations`) |
 | `SetRelayServer` | `server` | CTD Relay's address (`host:port`, a URL, or a full `…/api/v1` URL); changing it disconnects |
 | `StartRelayPairing` | | asks CTD Relay for a pairing code; approve it in CTD Relay (`approveUrl`). Needs an address first |
 | `DisconnectRelay` | | forgets the token |
@@ -238,6 +238,15 @@ No token ever leaves the plugin.
 
 Each changing request answers `{"ok": true}` or `{"ok": false, "error": "…"}`. Ask `GetRelayStatus` again (every 2 s
 or so) to follow a pairing.
+
+**Supervised by Relay Pro** (`CTD_OBS_SUPERVISED=1`, docs/supervised.md): the connection is Relay Pro's.
+`GetRelayStatus` says `"managed": true`; `SetRelayServer`, `StartRelayPairing`, `DisconnectRelay` and
+`SetRelayProfile` answer `{"ok": false, "error": "managed by Relay Pro"}`. Two more requests:
+
+| Request | Fields | What |
+|---|---|---|
+| `SendStreamToRelay` | | OBS's main stream and the vertical canvas's "CTD Relay" output to the profile's own inputs over loopback SRT (Relay's `srtUrl`, never RTMP). Answers `ok`, `landscape` (`srt://host:port` only), `vertical` (set or not), `note`, or `error`. Refused while streaming; never starts a stream. |
+| `GetSupervisedState` | | `supervised`; when supervised, `collection` (the first-run scene collection: `pending`, `built: …`, `skipped: …`), `sendStream`, `sendStreamDone`, `waitingForCamera` |
 
 ### Keeping multiview scenes live
 

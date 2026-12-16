@@ -161,7 +161,9 @@ struct ctd_engine_callbacks {
 	 * logged) and return true to connect now; return false to skip this attempt and wait *wait_ms (100 to 60000)
 	 * first. *wait_ms is also the wait after this attempt if it fails (the host backs off by failures); the loss
 	 * picture is applied meanwhile. While it is set, the config's host, port, path and SRT
-	 * settings are ignored. */
+	 * settings are ignored. An "srt://" url is read over SRT instead (CTD Relay's srtReadUrl): then headers carry
+	 * the SRT options as "streamid: <value>\r\n" and "passphrase: <value>\r\n" lines, never in the url (it is
+	 * logged). */
 	bool (*open_url)(void *opaque, unsigned failures, char *url, size_t url_size, char *headers,
 			 size_t headers_size, int *wait_ms);
 };

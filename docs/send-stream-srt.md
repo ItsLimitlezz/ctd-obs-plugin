@@ -7,6 +7,7 @@ profile's `GET /api/v1/profiles/{id}/ingest`. Which transport it picks depends o
 | --- | --- | --- | --- |
 | a LAN host (RFC 1918, loopback, link-local, CGNAT, `*.local`, `*.lan`, a bare name) | RTMP | `serverUrl` | the feed's `streamKey` |
 | anything else (OBS is on another network) | SRT | the feed's `srtUrl`, **as given** | empty |
+| supervised by Relay Pro (`CTD_OBS_SUPERVISED=1`, docs/supervised.md) | SRT on loopback, never RTMP | the feed's `srtUrl`, as given, which must be `srt://` to a loopback host | empty |
 
 Rules (agreed with Relay, API v1.18 / v1.22):
 
@@ -23,6 +24,10 @@ Rules (agreed with Relay, API v1.18 / v1.22):
 - At every stream start over SRT to Relay, the dock asks Relay for the profile's addresses again. When the feed
   with the same stream id has a different passphrase it shows "Relay's SRT passphrase changed: press Send stream
   again" (and logs that, without the passphrase).
+
+In supervised mode the dock's Send stream, the vendor request `SendStreamToRelay` and the first run all go through
+`src/obs/supervised.c`: no dialog, no codec switch (a non-H.264/AAC encoder is reported), and a missing or
+non-loopback `srtUrl` is an error rather than an RTMP fallback.
 
 The OBS computer never opens or forwards a port for any of this: OBS dials out to Relay (SRT caller), as the uplink
 does for obs-websocket (`docs/obs-uplink.md`).

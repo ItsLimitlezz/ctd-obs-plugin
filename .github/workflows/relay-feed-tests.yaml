@@ -5,6 +5,8 @@ on:
       - src/obs/relay-feed-core.*
       - src/engine/**
       - src/http-client.*
+      - src/multistream.*
+      - src/supervised-core.*
       - test/relay-feed/**
       - .github/workflows/relay-feed-tests.yaml
   push:
@@ -13,6 +15,8 @@ on:
       - src/obs/relay-feed-core.*
       - src/engine/**
       - src/http-client.*
+      - src/multistream.*
+      - src/supervised-core.*
       - test/relay-feed/**
   workflow_dispatch:
 permissions:
@@ -49,3 +53,18 @@ jobs:
 
       - name: Play live HLS through a Relay stand-in, token in the header only 📺
         run: test/relay-feed/e2e/hls-e2e.sh
+
+  supervised-e2e:
+    name: Supervised Relay link and SRT read path, end to end (ubuntu-24.04) 🔗
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install FFmpeg, libcurl and libobs 📦
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ffmpeg pkg-config libavformat-dev libavcodec-dev \
+            libavutil-dev libswresample-dev libcurl4-openssl-dev libobs-dev
+
+      - name: Managed link (401, token re-read, profile from env), srtReadUrl over SRT, Send stream targets 🔗
+        run: test/relay-feed/e2e/supervised-e2e.sh

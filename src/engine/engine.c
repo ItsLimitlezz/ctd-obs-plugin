@@ -250,6 +250,28 @@ static void build_urls(struct ctd_engine *e, char *url, size_t size, char *strea
 		 *e->read_user ? ":<login>" : "", *e->passphrase ? " (encrypted)" : "");
 }
 
+/* The SRT options an open_url host passes in its "headers" for an srt:// URL: "streamid: <value>\r\n" and
+ * "passphrase: <value>\r\n" lines. Anything else is ignored. */
+static void srt_options(const char *headers, char *streamid, size_t streamid_size, char *passphrase,
+			size_t passphrase_size)
+{
+	streamid[0] = '\0';
+	passphrase[0] = '\0';
+	for (const char *line = headers; line && *line;) {
+		const size_t len = strcspn(line, "\r\n");
+		static const char sid[] = "streamid: ", pass[] = "passphrase: ";
+		if (len > sizeof(sid) - 1 && strncmp(line, sid, sizeof(sid) - 1) == 0)
+			snprintf(streamid, streamid_size, "%.*s", (int)(len - (sizeof(sid) - 1)),
+				 line + sizeof(sid) - 1);
+		else if (len > sizeof(pass) - 1 && strncmp(line, pass, sizeof(pass) - 1) == 0)
+			snprintf(passphrase, passphrase_size, "%.*s", (int)(len - (sizeof(pass) - 1)),
+				 line + sizeof(pass) - 1);
+		line += len;
+		while (*line == '\r' || *line == '\n')
+			line++;
+	}
+}
+
 #ifdef __GNUC__
 __attribute__((format(printf, 3, 4)))
 #endif
@@ -1440,8 +1462,8 @@ static const char *discontinuity(struct timeline *timeline, const AVPacket *pack
  * and says whether it got as far as playing. Failures to connect are logged only when log_failures is set.
  * Everything allocated here is freed here.
  */
-static bool run_session(struct ctd_engine *e, const char *url, const char *streamid, const char *http_headers,
-			const char *shown_url, bool log_failures)
+static bool run_session(struct ctd_engine *e, const char *url, const char *streamid, const char *passphrase,
+			const char *http_headers, const char *shown_url, bool log_failures)
 {
 	AVFormatContext *format = avformat_alloc_context();
 	AVCodecContext *vdec = NULL, *adec = NULL;
@@ -1492,8 +1514,8 @@ static bool run_session(struct ctd_engine *e, const char *url, const char *strea
 	} else {
 		/* the srt protocol's own options: kept out of the URL (see build_urls) */
 		av_dict_set(&options, "streamid", streamid, 0);
-		if (*e->passphrase)
-			av_dict_set(&options, "passphrase", e->passphrase, 0);
+		if (passphrase && *passphrase)
+			av_dict_set(&options, "passphrase", passphrase, 0);
 	}
 
 	if (avformat_open_input(&format, url, NULL, &options) < 0) {
@@ -1809,9 +1831,17 @@ void ctd_engine_run(struct ctd_engine *e)
 			const unsigned per_minute =
 				e->reconnect_s > 0 && e->reconnect_s < 60 ? 60u / (unsigned)e->reconnect_s : 1u;
 			const bool log_failure = failures % per_minute == 0;
-			const bool connected =
-				!skipped &&
-				run_session(e, url, streamid, e->cb.open_url ? headers : NULL, shown, log_failure);
+			/* open_url gave an SRT address (CTD Relay's srtReadUrl): its headers are the SRT options */
+			char passphrase[256];
+			passphrase[0] = '\0';
+			const bool srt_url = e->cb.open_url && !skipped && strncmp(url, "srt://", 6) == 0;
+			if (srt_url)
+				srt_options(headers, streamid, sizeof(streamid), passphrase, sizeof(passphrase));
+			const char *session_headers = e->cb.open_url && !srt_url ? headers : NULL;
+			const bool connected = !skipped && run_session(e, url, streamid,
+								       e->cb.open_url ? passphrase : e->passphrase,
+								       session_headers, shown, log_failure);
+			memset(passphrase, 0, sizeof(passphrase));
 			memset(streamid, 0, sizeof(streamid)); /* it may hold a password */
 			memset(headers, 0, sizeof(headers));   /* and this a token */
 			failures = connected ? 0 : failures + 1;

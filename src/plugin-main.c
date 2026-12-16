@@ -23,6 +23,7 @@ OBS_MODULE_USE_DEFAULT_LOCALE("obs-ctd-live-source", "en-US")
 #include "obs/webhook.h"
 #include "show/show.h"
 #include "obs/ctd-settings.h"
+#include "obs/supervised.h"
 #include "nextcloud/nextcloud.h"
 
 extern struct obs_source_info ctd_live_source_info;
@@ -68,6 +69,7 @@ bool obs_module_load(void)
 	obs_register_source(&ctd_live_audio_source_info);
 	obs_register_source(&ctd_relay_feed_source_info);
 	ms_init();
+	supervised_init(); /* Relay Pro Max: only when CTD_OBS_SUPERVISED=1 (docs/supervised.md) */
 	obs_watch_start();
 	ctd_multistream_dock_register();
 	ctd_servers_dialog_register();
@@ -102,7 +104,8 @@ void obs_module_unload(void)
 	issues_stop();
 	failover_stop(); /* after the issues, which ask it what is on program */
 	obs_watch_stop();
-	webhook_stop(); /* after everything that sends events */
+	webhook_stop();        /* after everything that sends events */
+	supervised_shutdown(); /* before the CTD Relay client it reads */
 	ms_shutdown();
 	mtx_pollers_shutdown(); /* the sources are gone by now; anything else still holding one */
 	servers_shutdown();

@@ -4,9 +4,13 @@
  *   video=<frames> audio=<frames> early_max_ms=<how far ahead of its time a picture was handed out, at most>
  *   size=<w>x<h> state=<last engine state> attempts=<open_url calls>
  * Exit 0 when it played (video and audio frames arrived), 1 otherwise.
+ *
+ * An srt:// URL (a Relay srtReadUrl, supervised-e2e.sh) goes through rf_srt_split as the CTD Relay Feed source does:
+ * the engine reads it over SRT, with the stream id and passphrase as options (TOKEN is ignored then).
  */
 
 #include "engine.h"
+#include "relay-feed-core.h"
 
 #include <libavutil/log.h>
 
@@ -67,6 +71,8 @@ static bool on_open_url(void *opaque, unsigned failures, char *url, size_t url_s
 	(void)opaque;
 	(void)failures;
 	attempts++;
+	if (strncmp(url_arg, "srt://", 6) == 0)
+		return rf_srt_split(url_arg, url, url_size, headers, headers_size);
 	snprintf(url, url_size, "%s", url_arg);
 	snprintf(headers, headers_size, "Authorization: Bearer %s\r\n", token_arg);
 	*wait_ms = 500;

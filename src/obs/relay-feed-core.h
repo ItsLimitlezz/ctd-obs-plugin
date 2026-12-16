@@ -42,6 +42,24 @@ bool rf_safe_profile_id(const char *id);
  * api_base is CTD Relay's ".../api/v1", without a trailing slash. False if anything is missing or unsafe. */
 bool rf_live_url(const char *api_base, const char *profile_id, const struct rf_feed *feed, char *out, size_t size);
 
+/*
+ * SRT read path (optional, docs/relay-feed.md "SRT when Relay offers it"): when Relay's feed listing gives the feed an
+ * `srtReadUrl` ("srt://host:port?streamid=read:...[&passphrase=...]"), the source plays it through the engine's SRT
+ * mode, about a second sooner than HLS. HLS stays the fallback.
+ */
+
+/* Which transport this attempt uses: SRT for the first RF_SRT_TRIES attempts in a row; after that HLS and SRT take
+ * turns (an HLS attempt is the one that can say why a feed doesn't play: offline, no permission, ...). A session that
+ * played resets failures to 0, so the next one tries SRT first again. */
+#define RF_SRT_TRIES 3
+bool rf_use_srt(bool has_srt, unsigned failures);
+
+/* Splits an srtReadUrl for the engine: url gets "srt://host:port" plus the query's harmless parameters (latency,
+ * transtype, ...), never streamid or passphrase; options gets them as "streamid: <value>\r\n" and
+ * "passphrase: <value>\r\n" lines (percent-decoded), which the engine hands to FFmpeg's srt protocol as options and
+ * never logs. False (both empty) when it isn't an srt:// URL with a host and a streamid, or doesn't fit. */
+bool rf_srt_split(const char *srt_read_url, char *url, size_t url_size, char *options, size_t options_size);
+
 /* What the source shows. The order matters to nobody; the names are logged. */
 enum rf_state {
 	RF_STATE_IDLE,              /* no profile or feed chosen */

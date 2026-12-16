@@ -260,3 +260,108 @@ bool rf_is_feedback(const char *feed_profile_id, const struct rf_feed *feed, con
 		return strcmp(canvas, "vertical") == 0;
 	return false;
 }
+
+bool rf_use_srt(bool has_srt, unsigned failures)
+{
+	if (!has_srt)
+		return false;
+	if (failures < RF_SRT_TRIES)
+		return true;
+	return (failures - RF_SRT_TRIES) % 2 == 1;
+}
+
+static int hex_value(char c)
+{
+	if (c >= '0' && c <= '9')
+		return c - '0';
+	if (c >= 'a' && c <= 'f')
+		return c - 'a' + 10;
+	if (c >= 'A' && c <= 'F')
+		return c - 'A' + 10;
+	return -1;
+}
+
+/* percent-decodes [in, in+len) into out; false when it doesn't fit, is malformed or decodes to a control character */
+static bool percent_decode(const char *in, size_t len, char *out, size_t size)
+{
+	size_t n = 0;
+	for (size_t i = 0; i < len; i++) {
+		int c = (unsigned char)in[i];
+		if (c == '%') {
+			const int hi = i + 2 < len ? hex_value(in[i + 1]) : -1;
+			const int lo = hi >= 0 ? hex_value(in[i + 2]) : -1;
+			if (hi < 0 || lo < 0)
+				return false;
+			c = hi * 16 + lo;
+			i += 2;
+		}
+		if (c < 0x20 || c == 0x7f || n + 1 >= size)
+			return false;
+		out[n++] = (char)c;
+	}
+	out[n] = '\0';
+	return true;
+}
+
+static bool append(char *out, size_t size, size_t *used, const char *text, size_t len)
+{
+	if (*used + len + 1 > size)
+		return false;
+	memcpy(out + *used, text, len);
+	*used += len;
+	out[*used] = '\0';
+	return true;
+}
+
+bool rf_srt_split(const char *srt_read_url, char *url, size_t url_size, char *options, size_t options_size)
+{
+	if (url_size)
+		url[0] = '\0';
+	if (options_size)
+		options[0] = '\0';
+	if (!srt_read_url || !url_size || !options_size || strncmp(srt_read_url, "srt://", 6) != 0)
+		return false;
+	const char *authority = srt_read_url + 6;
+	const size_t auth_len = strcspn(authority, "/?#");
+	if (auth_len == 0 || memchr(authority, '@', auth_len) || authority[auth_len] == '#')
+		return false;
+	size_t url_used = 0, opt_used = 0;
+	bool ok = append(url, url_size, &url_used, srt_read_url, 6 + auth_len);
+	const char *query = strchr(authority, '?');
+	bool has_streamid = false, first = true;
+	for (const char *p = query ? query + 1 : NULL; ok && p && *p;) {
+		const size_t pair_len = strcspn(p, "&#");
+		const char *eq = memchr(p, '=', pair_len);
+		const size_t key_len = eq ? (size_t)(eq - p) : pair_len;
+		const bool streamid = key_len == 8 && strncmp(p, "streamid", 8) == 0;
+		const bool passphrase = key_len == 10 && strncmp(p, "passphrase", 10) == 0;
+		if (streamid || passphrase) {
+			char value[1024];
+			const char *v = eq ? eq + 1 : p + pair_len;
+			ok = eq && percent_decode(v, (size_t)(p + pair_len - v), value, sizeof(value)) && *value;
+			if (ok) {
+				const char *name = streamid ? "streamid: " : "passphrase: ";
+				ok = append(options, options_size, &opt_used, name, strlen(name)) &&
+				     append(options, options_size, &opt_used, value, strlen(value)) &&
+				     append(options, options_size, &opt_used, "\r\n", 2);
+				has_streamid |= streamid;
+			}
+			memset(value, 0, sizeof(value));
+		} else if (pair_len) {
+			ok = append(url, url_size, &url_used, first ? "?" : "&", 1) &&
+			     append(url, url_size, &url_used, p, pair_len);
+			first = false;
+		}
+		p += pair_len;
+		if (*p == '#')
+			break;
+		if (*p == '&')
+			p++;
+	}
+	if (!ok || !has_streamid) {
+		memset(options, 0, options_size);
+		url[0] = '\0';
+		return false;
+	}
+	return true;
+}

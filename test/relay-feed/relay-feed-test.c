@@ -137,6 +137,37 @@ static void test_feedback(void)
 	CHECK(!rf_is_feedback("default", &land, "", "landscape"));         /* this OBS sends nowhere */
 }
 
+static void test_srt(void)
+{
+	/* no srtReadUrl: always HLS */
+	CHECK(!rf_use_srt(false, 0) && !rf_use_srt(false, 7));
+	/* SRT first, three times; then HLS and SRT take turns (HLS can say why a feed won't play) */
+	CHECK(rf_use_srt(true, 0) && rf_use_srt(true, 1) && rf_use_srt(true, 2));
+	CHECK(!rf_use_srt(true, 3) && rf_use_srt(true, 4) && !rf_use_srt(true, 5) && rf_use_srt(true, 6));
+
+	char url[256], opts[512];
+	CHECK(rf_srt_split("srt://127.0.0.1:8890?streamid=read:live/show/guest/q7m2x9k4tb:reader:s3cret&latency=200000"
+			   "&passphrase=p4ss%20phrase1",
+			   url, sizeof(url), opts, sizeof(opts)));
+	/* nothing secret in the URL (it is logged) */
+	CHECK(strcmp(url, "srt://127.0.0.1:8890?latency=200000") == 0);
+	CHECK(strcmp(opts, "streamid: read:live/show/guest/q7m2x9k4tb:reader:s3cret\r\npassphrase: p4ss phrase1\r\n") ==
+	      0);
+	CHECK(rf_srt_split("srt://[::1]:9000?streamid=read%3Alive%2Fx", url, sizeof(url), opts, sizeof(opts)));
+	CHECK(strcmp(url, "srt://[::1]:9000") == 0 && strcmp(opts, "streamid: read:live/x\r\n") == 0);
+	/* a stream id is needed; no user info; only srt://; no control characters smuggled into the options */
+	CHECK(!rf_srt_split("srt://127.0.0.1:8890?latency=1", url, sizeof(url), opts, sizeof(opts)) && !url[0] &&
+	      !opts[0]);
+	CHECK(!rf_srt_split("srt://a@127.0.0.1:8890?streamid=x", url, sizeof(url), opts, sizeof(opts)));
+	CHECK(!rf_srt_split("rtmp://127.0.0.1/live?streamid=x", url, sizeof(url), opts, sizeof(opts)));
+	CHECK(!rf_srt_split("srt://127.0.0.1:8890?streamid=x%0D%0Apassphrase:%20y", url, sizeof(url), opts,
+			    sizeof(opts)));
+	CHECK(!rf_srt_split("srt://127.0.0.1:8890?streamid=x%zz", url, sizeof(url), opts, sizeof(opts)));
+	CHECK(!rf_srt_split("srt://127.0.0.1:8890?streamid=", url, sizeof(url), opts, sizeof(opts)));
+	CHECK(!rf_srt_split(NULL, url, sizeof(url), opts, sizeof(opts)));
+	CHECK(!rf_srt_split("srt://127.0.0.1:8890?streamid=abc", url, 8, opts, sizeof(opts))); /* doesn't fit */
+}
+
 int main(void)
 {
 	test_parse();
@@ -145,6 +176,7 @@ int main(void)
 	test_wait();
 	test_titles();
 	test_feedback();
+	test_srt();
 	if (failures) {
 		fprintf(stderr, "%d check(s) failed\n", failures);
 		return 1;

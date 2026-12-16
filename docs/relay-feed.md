@@ -20,6 +20,25 @@ dock. Pick the profile and the feed. It plays about 3 seconds behind the sender.
 | Pacing | An HLS segment decodes in a burst. OBS's async video queue holds at most 30 frames and drops them all past that, so pictures and sound go through the engine's delay queue (`pace`), which hands each one out at most 150 ms before its time. The queue is capped at 256 MB. |
 | Threads | One worker thread per source for its whole life. `show` and `hide` come on OBS's graphics thread and only set a flag and wake or stop the player; nothing there waits for a thread. Properties and the dock run on the UI thread and never call the network. |
 
+## SRT when Relay offers it
+
+Relay may offer a feed over SRT as well: an optional **`srtReadUrl`** on the feed object of its listing
+(`GET /profiles/{id}/guest-feeds` for extra feeds, `GET /status` `feeds[]` for the profile's own). Relay Pro Max
+offers it on its internal link, so a supervised CTD OBS reads cameras from MediaMTX over loopback SRT, about a second
+sooner than HLS (docs/supervised.md). Field name agreed with Relay Pro (Lester); a Relay that doesn't send it changes
+nothing.
+
+| | |
+| --- | --- |
+| Form | `srt://<host>:<port>?streamid=read:<path>[:<user>:<pass>][&passphrase=<passphrase>][&latency=<µs>]`, as MediaMTX takes it. `streamid` required. |
+| How it plays | Through the same engine, in its SRT mode: `streamid` and `passphrase` are percent-decoded and handed to FFmpeg's SRT protocol as options (`rf_srt_split`, then the engine's open_url contract); the URL that can reach the log carries only host, port and harmless parameters such as `latency`. Pacing, decoders, audio repair, the card and sync groups are the same as for HLS. |
+| When | Each attempt (`rf_use_srt`): SRT for the first 3 attempts in a row; after that HLS and SRT take turns, so an HLS attempt (with its probe) can still say why a feed doesn't play (offline, no permission). A session that played starts again with SRT. |
+| Fallback | HLS, exactly as above, whenever there is no `srtReadUrl`, it can't be parsed, or it's HLS's turn. |
+| Secrets | The address carries read credentials: never logged, shown, saved in the source's settings or put in a scene collection. Read from the client's listing at every attempt. |
+| Events | A `guest.feed.status` event without `srtReadUrl` keeps the listing's until the next listing (every minute). |
+
+The log says which transport a source plays over ("playing over SRT (Relay's srtReadUrl)" / "playing over HLS").
+
 ## When it can't play
 
 The picture shows a card (the CTD brand, like the CTD Live source's) with what is wrong, over the feed's name. The
@@ -62,8 +81,8 @@ never loop.
 
 ## Limits (v1)
 
-- About 3 s behind, not the ~2 s an LL-HLS player gets: FFmpeg's `hls` demuxer reads whole segments, not LL-HLS parts.
-  A lower-latency read path (SRT) is Relay's §18.7, later.
+- Over HLS, about 3 s behind, not the ~2 s an LL-HLS player gets: FFmpeg's `hls` demuxer reads whole segments, not
+  LL-HLS parts. The lower-latency path is SRT, where Relay offers `srtReadUrl` (above).
 - One source per feed: every source is a player on Relay. "Add as source" reuses an existing source for the same feed.
   Add the same source to several scenes, don't make a second one.
 - An extra feed of a profile other than the one this OBS sends to is listed from a refresh every minute (that
@@ -71,6 +90,10 @@ never loop.
   The source itself plays as soon as the feed starts.
 
 ## Checking it without OBS
+
+`test/relay-feed/e2e/supervised-e2e.sh` checks the SRT path: the `srtReadUrl` from a Relay stand-in's listing, split,
+then played by the engine from an ffmpeg SRT listener with a passphrase (pictures, sound, no secret in the log).
+
 
 `test/relay-feed/e2e/hls-e2e.sh` (Linux, CI job "Relay feed player, end to end") makes live fMP4 HLS with ffmpeg,
 serves it through a stand-in for Relay's routes that refuses any request without the token, and checks:

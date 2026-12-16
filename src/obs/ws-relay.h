@@ -11,5 +11,6 @@
 
 typedef void (*ws_relay_request_fn)(obs_data_t *request, obs_data_t *response, void *param);
 
-/* Registers GetRelayStatus, SetRelayServer, StartRelayPairing, DisconnectRelay and SetRelayProfile with reg. */
+/* Registers GetRelayStatus, SetRelayServer, StartRelayPairing, DisconnectRelay, SetRelayProfile, and supervised
+ * mode's SendStreamToRelay and GetSupervisedState (supervised.h), with reg. */
 bool ws_relay_register(bool (*reg)(const char *type, ws_relay_request_fn fn));

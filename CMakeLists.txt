@@ -56,7 +56,9 @@ if(CMAKE_PROJECT_NAME STREQUAL "obs-studio")
       src/obs/loss-video.c
       src/obs/obs-watch.c
       src/obs/servers.c
+      src/obs/supervised.c
       src/obs/sync-groups.c
+      src/supervised-core.c
       src/sync/relay-timing.c
       src/sync/sync-plan.c
       src/obs/webhook.c
@@ -207,6 +209,8 @@ target_sources(${CMAKE_PROJECT_NAME} PRIVATE src/plugin-main.c src/obs/ctd-live-
 target_sources(${CMAKE_PROJECT_NAME} PRIVATE src/obs/loss-card.c src/obs/loss-video.c src/api/mediamtx-api.c)
 target_sources(${CMAKE_PROJECT_NAME} PRIVATE src/api/poller.c src/ui/feeds-dock.cpp src/obs/ws-vendor.c)
 target_sources(${CMAKE_PROJECT_NAME} PRIVATE src/obs/ws-relay.c)
+# Supervised mode (Relay Pro Max, docs/supervised.md): supervised-core.c is pure C with its own tests: test/supervised
+target_sources(${CMAKE_PROJECT_NAME} PRIVATE src/obs/supervised.c src/supervised-core.c)
 target_sources(${CMAKE_PROJECT_NAME} PRIVATE src/obs/issues.c src/obs/sync-groups.c src/obs/webhook.c)
 # Timecode sync (CTD OBS F6, docs/timecode-sync.md): sync-plan.c is pure C with its own tests (test/sync)
 target_sources(${CMAKE_PROJECT_NAME} PRIVATE src/sync/sync-plan.c src/sync/relay-timing.c)
@@ -343,3 +347,4 @@ add_subdirectory(test/nextcloud)
 add_subdirectory(test/uplink)
 add_subdirectory(test/sync)
 add_subdirectory(test/producer)
+add_subdirectory(test/supervised)
