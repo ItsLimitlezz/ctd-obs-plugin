@@ -22,6 +22,7 @@ if(CMAKE_PROJECT_NAME STREQUAL "obs-studio")
       src/engine/hw-decode.c
       src/engine/ltc.c
       src/engine/sync-group.c
+      src/engine/tc-text.c
   )
   target_include_directories(ctd-engine PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src/engine")
   target_link_libraries(ctd-engine PUBLIC FFmpeg::avcodec FFmpeg::avformat FFmpeg::avutil FFmpeg::swresample)
@@ -56,6 +57,8 @@ if(CMAKE_PROJECT_NAME STREQUAL "obs-studio")
       src/obs/obs-watch.c
       src/obs/servers.c
       src/obs/sync-groups.c
+      src/sync/relay-timing.c
+      src/sync/sync-plan.c
       src/obs/webhook.c
       src/obs/ws-vendor.c
       src/obsws-config.c
@@ -193,6 +196,7 @@ endif()
 add_library(ctd-engine STATIC)
 target_sources(ctd-engine PRIVATE src/engine/engine.c src/engine/audio-norm.c src/engine/hw-decode.c)
 target_sources(ctd-engine PRIVATE src/engine/delay-queue.c src/engine/ltc.c src/engine/sync-group.c)
+target_sources(ctd-engine PRIVATE src/engine/tc-text.c)
 target_include_directories(ctd-engine PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src/engine")
 target_link_libraries(ctd-engine PUBLIC FFmpeg::avcodec FFmpeg::avformat FFmpeg::avutil FFmpeg::swresample)
 set_property(TARGET ctd-engine PROPERTY POSITION_INDEPENDENT_CODE ON)
@@ -202,6 +206,8 @@ target_sources(${CMAKE_PROJECT_NAME} PRIVATE src/plugin-main.c src/obs/ctd-live-
 target_sources(${CMAKE_PROJECT_NAME} PRIVATE src/obs/loss-card.c src/obs/loss-video.c src/api/mediamtx-api.c)
 target_sources(${CMAKE_PROJECT_NAME} PRIVATE src/api/poller.c src/ui/feeds-dock.cpp src/obs/ws-vendor.c)
 target_sources(${CMAKE_PROJECT_NAME} PRIVATE src/obs/issues.c src/obs/sync-groups.c src/obs/webhook.c)
+# Timecode sync (CTD OBS F6, docs/timecode-sync.md): sync-plan.c is pure C with its own tests (test/sync)
+target_sources(${CMAKE_PROJECT_NAME} PRIVATE src/sync/sync-plan.c src/sync/relay-timing.c)
 target_sources(${CMAKE_PROJECT_NAME} PRIVATE src/obs/obs-watch.c src/obs/servers.c src/ui/servers-dialog.cpp)
 target_sources(${CMAKE_PROJECT_NAME} PRIVATE src/obs/ctd-settings.c)
 # The CTD Relay Feed source (CTD OBS F1): a Relay feed or extra feed as an OBS source. relay-feed-core.c is pure C with
@@ -325,4 +331,5 @@ add_subdirectory(test/failover)
 add_subdirectory(test/relay-feed)
 add_subdirectory(test/nextcloud)
 add_subdirectory(test/uplink)
+add_subdirectory(test/sync)
 add_subdirectory(test/producer)

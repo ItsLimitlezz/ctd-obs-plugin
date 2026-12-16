@@ -94,6 +94,10 @@ void sync_member_join(struct sync_group *g, int i, double starting_delay_ms);
 void sync_group_update(struct sync_group *g, const struct sync_input *in, uint64_t now_ns, int64_t tod_ns,
 		       struct sync_output *out);
 
+/* the timecode a member is receiving now (seconds since midnight): its pin moved on by the time since (F6: the
+ * real-time line of local members) */
+double sync_input_now(const struct sync_input *in, uint64_t now_ns);
+
 #ifdef __cplusplus
 }
 #endif

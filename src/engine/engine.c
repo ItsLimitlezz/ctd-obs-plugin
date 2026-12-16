@@ -23,6 +23,7 @@
 #include "delay-queue.h"
 #include "hw-decode.h"
 #include "ltc.h"
+#include "tc-text.h"
 
 #include <libavcodec/avcodec.h>
 #include <libavformat/avformat.h>
@@ -1269,14 +1270,39 @@ static int bcd(unsigned value)
 	return (int)((value >> 4) * 10 + (value & 0xF));
 }
 
-/* S4: the SMPTE 12M timecode a picture carries (H.264 picture timing SEI, HEVC time code SEI) */
+/* F6: a timecode written as text in a "user data unregistered" SEI (the form CTD Relay reads, its API §19.4) */
+static bool read_sei_text_timecode(const AVFrame *frame, struct ltc_word *w)
+{
+	for (int i = 0; i < frame->nb_side_data; i++) {
+		const AVFrameSideData *side = frame->side_data[i];
+		struct tc_text tc;
+		if (side->type != AV_FRAME_DATA_SEI_UNREGISTERED ||
+		    !tc_text_from_user_data(side->data, side->size, &tc))
+			continue;
+		memset(w, 0, sizeof(*w));
+		w->hours = tc.hours;
+		w->minutes = tc.minutes;
+		w->seconds = tc.seconds;
+		w->frames = tc.frames;
+		w->drop_frame = tc.drop_frame;
+		return true;
+	}
+	return false;
+}
+
+/* S4: the SMPTE 12M timecode a picture carries (H.264 picture timing SEI, HEVC time code SEI), or (F6) one written as
+ * text in a user data unregistered SEI */
 static void read_sei_timecode(struct ctd_engine *e, const AVFrame *frame, int64_t pts_ns, uint64_t clock_ns)
 {
 	if (eng_load_long(&e->timecode_source) != CTD_TIMECODE_SEI)
 		return;
 	const AVFrameSideData *side = av_frame_get_side_data(frame, AV_FRAME_DATA_S12M_TIMECODE);
-	if (!side || side->size < 2 * sizeof(uint32_t))
+	if (!side || side->size < 2 * sizeof(uint32_t)) {
+		struct ltc_word text;
+		if (read_sei_text_timecode(frame, &text))
+			publish_timecode(e, &text, eng_load_long(&e->nominal_fps_x100) / 100.0, pts_ns, clock_ns);
 		return;
+	}
 	const uint32_t *codes = (const uint32_t *)side->data;
 	if (codes[0] < 1)
 		return;
