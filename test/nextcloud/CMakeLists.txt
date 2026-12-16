@@ -59,3 +59,30 @@ if(CURL_FOUND)
     endif()
   endif()
 endif()
+
+# Quitting while recording and uploading (shutdown/nc-shutdown-test.sh): the real uploader (nextcloud.c) in a real
+# libobs, against the stand-in. Linux only, on its own (not from the plugin's build), with libobs and libcurl (dev).
+if(CMAKE_CURRENT_SOURCE_DIR STREQUAL CMAKE_SOURCE_DIR AND CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CURL_FOUND)
+  find_package(PkgConfig QUIET)
+  if(PKG_CONFIG_FOUND)
+    pkg_check_modules(CTD_NC_LIBOBS QUIET IMPORTED_TARGET libobs)
+  endif()
+  if(CTD_NC_LIBOBS_FOUND)
+    add_executable(ctd-nextcloud-shutdown-test EXCLUDE_FROM_ALL)
+    target_sources(
+      ctd-nextcloud-shutdown-test
+      PRIVATE
+        shutdown/nc-shutdown-test.c
+        "${_ctd_nc_src}/nextcloud/nextcloud.c"
+        "${_ctd_nc_src}/nextcloud/nc-core.c"
+        "${_ctd_nc_src}/nextcloud/nc-client.c"
+        "${_ctd_nc_src}/nextcloud/nc-keychain.c"
+        "${_ctd_nc_src}/show/json.c"
+        "${_ctd_nc_src}/show/sha256.c"
+        "${_ctd_nc_src}/show/show-fs.c"
+    )
+    target_include_directories(ctd-nextcloud-shutdown-test PRIVATE "${_ctd_nc_src}/nextcloud")
+    target_link_libraries(ctd-nextcloud-shutdown-test PRIVATE PkgConfig::CTD_NC_LIBOBS CURL::libcurl m pthread)
+    target_compile_options(ctd-nextcloud-shutdown-test PRIVATE -Wall -Wextra -Werror)
+  endif()
+endif()

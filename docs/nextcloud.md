@@ -90,12 +90,18 @@ during a stream, which only makes sense when the connection has plenty to spare.
 | `src/nextcloud/nc-core.c` | the rules, in pure C: server address, folder names, paths, PROPFIND parsing, chunk plan and resume, the checks, when a file may be offered, retry waits, the journal. Tests: `test/nextcloud` (179 checks). |
 | `src/nextcloud/nc-client.c` | the calls (libcurl): Login Flow v2, the user id (OCS), revoking, MKCOL, PROPFIND, PUT, chunked upload v2, read-back, DELETE. End-to-end test: `test/nextcloud/e2e/nc-e2e.sh` against `nc_stub.py`, a stand-in Nextcloud that cuts a chunk off halfway and corrupts a file on request. |
 | `src/nextcloud/nc-keychain.c` | the keychain (macOS, Windows) or the `0600` file (Linux) |
-| `src/nextcloud/nextcloud.c` | OBS's side: settings, the queue, the worker thread, OBS's events, pausing while live |
+| `src/nextcloud/nextcloud.c` | OBS's side: settings, the queue, the worker thread, OBS's events, pausing while live. Quitting while it records and uploads: `test/nextcloud/shutdown/nc-shutdown-test.sh` (Linux, the real code in a real libobs against the stand-in) |
 | `src/ui/nextcloud-section.cpp` | the Settings ▸ CTD group and the delete offer |
 
 Threads: OBS's events only add files to the queue. Everything that touches the network or reads a whole file runs on
 one worker thread (`ctd-nextcloud`). The UI never waits on it. The queue's lock is never held across a network call,
 a file read or a write to disk.
+
+Quitting (even while recording, or with an upload under way) never waits on Nextcloud: the transfer or hash in
+progress stops within a second, its file stays in the queue as it was, and the next start resumes it (a chunked
+upload sends only the chunks the server doesn't have). CTD OBS follows the recording output's split files through a
+weak reference only, so it never keeps a recording alive after OBS lets go of it: OBS stops its video before it
+unloads plugins, and a recording destroyed after that could never finish stopping.
 
 ## Not in v1
 
