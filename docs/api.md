@@ -420,6 +420,126 @@ OBS's frontend API can't rename or remove a scene collection. CTD OBS provides i
 `ctd_scene_collection_remove(in string name, out bool success, out string error)`. On a CTD OBS without them, these
 two answer `{"ok": false, "error": "this CTD OBS can't do that yet (it needs CTD OBS's scene collection hooks)"}`.
 
+### More of OBS (CTD OBS Web)
+
+These cover the rest of what OBS's windows can do and obs-websocket 5 can't. Every one checks its input before it
+changes anything, and answers `{"ok": false, "error": "…"}` when it refuses.
+
+**`GetCapabilities`** lists the `ctd` requests this plugin registered and the CTD OBS frontend hooks this OBS has (see
+the end of this section). A page can show an action only when it will work:
+
+```json
+{"ok": true, "requests": [{"name": "GetServers"}, {"name": "GetPropertiesSchema"}],
+ "hooks": {"sceneCollectionRename": false, "sceneCollectionRemove": false, "resetOutputs": false, "sceneReorder": false,
+           "transitionAdd": false, "transitionRemove": false, "transitionRename": false}}
+```
+
+**`GetInputMono`** `{inputName}` → `{"ok": true, "mono": false}`. **`SetInputMono`** `{inputName, mono}` sets OBS's
+"Mono" flag (Advanced Audio Properties). When the flag changes, it emits the event `InputMonoChanged`
+`{inputName, mono}`. Only inputs that have audio qualify.
+
+**`GetSourceCaps`** `{sourceName}` describes a source from its output flags:
+
+```json
+{"ok": true, "kind": "ffmpeg_source", "displayName": "Media Source", "type": "input", "video": true, "audio": true,
+ "async": true, "composite": false, "interactive": false, "deprecated": false, "hasProperties": true, "mono": false}
+```
+
+`type` is `input`, `filter`, `transition` or `scene`.
+
+**`GetSceneItemOptions`** `{sceneName, sceneItemId}` returns a scene item's settings that obs-websocket 5 lacks.
+`sceneName` may also be a group.
+
+```json
+{"ok": true,
+ "showTransition": {"kind": "fade_transition", "duration": 300, "settings": {}},
+ "hideTransition": {"kind": "", "duration": 300},
+ "scaleFilter": "disable", "blendingMethod": "default",
+ "colorTag": {"preset": 0, "color": ""}}
+```
+
+**`SetSceneItemOptions`** `{sceneName, sceneItemId, showTransition?, hideTransition?, scaleFilter?, blendingMethod?,
+colorTag?}` changes only the fields given. Every field is checked before any is applied. It answers like
+`GetSceneItemOptions`.
+
+- `showTransition` / `hideTransition`: `{kind?, duration?, settings?}`.
+  - `kind` is a transition kind from `GetKinds {target: "transition"}`; `""` removes the transition.
+  - `duration` is 0–60000 ms.
+  - `settings` without `kind` updates the existing transition. Get the form with
+    `GetPropertiesSchema {target: "transition", kind}`.
+- `scaleFilter`: `disable`, `point`, `bicubic`, `bilinear`, `lanczos` or `area`.
+- `blendingMethod`: `default` or `srgb_off`. The blend mode itself is obs-websocket's `SetSceneItemBlendMode`.
+- `colorTag`: `{preset, color?}`. `preset` is 0 (none), 1 (a custom `color`, given as `"#rrggbb"`) or 2–9 (OBS's eight
+  colours). These are the colours OBS's source list shows.
+
+**`GetSourceDeinterlace`** `{sourceName}` → `{"ok": true, "mode": "disable", "fieldOrder": "top"}`.
+**`SetSourceDeinterlace`** `{sourceName, mode?, fieldOrder?}` sets them.
+- `mode`: `disable`, `discard`, `retro`, `blend`, `blend_2x`, `linear`, `linear_2x`, `yadif` or `yadif_2x`.
+- `fieldOrder`: `top` or `bottom`.
+- Only media and capture-device sources qualify (async video).
+
+**`CreateGroup`** `{sceneName, groupName, sceneItemIds: [{sceneItemId}]}` moves 1–256 items of a scene into a new group,
+in place, and returns `{"ok": true, "sceneItemId": 12}`. These are refused:
+- an item that is already a group (OBS can't nest groups);
+- an item listed twice;
+- a name that is already taken.
+
+**`UngroupSceneItem`** `{sceneName, sceneItemId}` puts a group's items back into the scene and removes the group.
+
+**`GetMissingFiles`** lists the files the scene collection's sources point at that aren't there (OBS's Missing Files):
+`{"ok": true, "files": [{"sourceName": "Intro", "kind": "ffmpeg_source", "path": "/media/intro.mp4"}]}`. Fix one with
+`SetPropertiesSettings` on that source.
+
+**`GetCurrentLog`** `{maxBytes?}` returns the end of the newest log file, starting on a whole line. `maxBytes` is
+1024–1048576; the default is 262144.
+```json
+{"ok": true, "fileName": "2026-12-16 05-30-00.txt", "text": "…", "truncated": true}
+```
+Every occurrence of these values is replaced with `[redacted]`: the stream service's key, password, bearer token and
+SRT passphrase, and obs-websocket's password.
+
+**`GetGlobalConfig`** `{items?: [{section, name}]}` and **`SetGlobalConfig`** `{items: [{section, name, value}]}` read
+and write values from OBS's user settings (Settings ▸ General). They are limited to this allowlist in section
+`BasicWindow`:
+- `WarnBeforeStartingStream`, `WarnBeforeStoppingStream`, `WarnBeforeStoppingRecord`
+- `RecordWhenStreaming`, `KeepRecordingWhenStreamStops`
+- `TransitionOnDoubleClick`, `SwapScenesMode`, `SceneDuplicationMode`, `EditPropertiesMode`, `StudioPortraitLayout`
+- `SnappingEnabled`, `ScreenSnapping`, `SourceSnapping`, `CenterSnapping`, `SnapDistance` (a number, 1–100)
+- `OverflowHidden`
+
+All are booleans except `SnapDistance`. Without `items`, `GetGlobalConfig` returns all of them. Both answer
+`{"ok": true, "items": [{section, name, value, restartNeeded}]}`. `restartNeeded` marks the ones OBS reads only when it
+starts or when its own Settings window applies.
+
+**Encoders in Advanced output mode.** `SetPropertiesSettings` on the encoder of `adv_stream` or `adv_file_output`
+(`{target: "encoder", outputName: "adv_stream"}`) also writes the profile's `streamEncoder.json` or
+`recordEncoder.json`, as OBS's Settings window does. The answer then has `"persisted": "streamEncoder.json"`.
+
+**`SetPropertiesSettings` extras.**
+- `replace: true` first clears the object's own settings. This is OBS's Defaults button, or reverting on Cancel.
+  Secrets sent back masked are kept.
+- A key whose value is `null`, or that is named in `remove: [{name}]`, goes back to its default.
+
+Schema answers also carry `displayName`, the kind's name in OBS. `GetKinds` gives sources `async` too.
+
+**Through CTD OBS frontend hooks.** OBS's frontend API has no call for these, so CTD OBS provides them as procs on
+libobs's global proc handler. They run on OBS's UI thread. Until CTD OBS has them, each answers
+`{"ok": false, "error": "this CTD OBS can't do that yet (it needs a CTD OBS frontend hook)"}`, and `GetCapabilities`
+shows them as false.
+
+| Request | Fields | CTD OBS proc |
+|---|---|---|
+| `ResetOutputs` | (refused while streaming, recording, or running the replay buffer or virtual camera) | `ctd_reset_outputs(out bool success, out string error)` |
+| `SetSceneIndex` | `sceneName, index` (0 is the top) | `ctd_scene_set_index(in string name, in int index, out bool success, out string error)` |
+| `AddTransition` | `kind, name, settings?` | `ctd_transition_add(in string kind, in string name, in string settings /* JSON */, out bool success, out string error)` |
+| `RemoveTransition` | `name` | `ctd_transition_remove(in string name, out bool success, out string error)` |
+| `RenameTransition` | `name, newName` | `ctd_transition_rename(in string name, in string new_name, out bool success, out string error)` |
+| `RenameSceneCollection` | see above | `ctd_scene_collection_rename(…)` |
+| `DeleteSceneCollection` | see above | `ctd_scene_collection_remove(…)` |
+
+CTD OBS also registers `ctd_frontend_hooks(out string names)`. `names` lists the hooks it has, comma separated
+(`"ctd_reset_outputs,ctd_scene_set_index"`); `GetCapabilities` reads it.
+
 ## Events
 
 | Event | When | Data |
@@ -430,6 +550,7 @@ two answer `{"ok": false, "error": "this CTD OBS can't do that yet (it needs CTD
 | `SyncStatusChanged` | a sync group member's state changes | `group`, `sourceName`, `state`, `previous`, `lost`, `offsetMs`, `delayMs`, `pendingDelayMs` (only while a new delay waits for Sync all) |
 | `ProgramSceneChanged` | a canvas's program scene changes (within 100 ms; a transition counts from its start) | `canvas`, `scene`, `sceneUuid`, `previous`, `atMs`, `scenes` (the canvas's whole list) |
 | `OutputStateChanged` | a stream or OBS's recording goes live, reconnects or stops (within 1 s) | `output` (`main`, `record`, or the output's name, e.g. `vertical_canvas_stream` for Aitum Vertical's), `canvas` (`landscape`, `vertical`, …; missing if none matched), `state` (`live`, `reconnecting`, `stopped`), `previous`, `error` (why it stopped, when OBS says) |
+| `InputMonoChanged` | `SetInputMono` changed an input's Mono flag | `inputName`, `mono` |
 
 ```json
 {"eventType": "FeedStateChanged",

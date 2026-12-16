@@ -489,6 +489,28 @@ static void mask_secrets(obs_data_t *settings, const struct pj_names *secrets, o
 	}
 }
 
+static const char *kind_display_name(enum target_kind kind, const char *id)
+{
+	const char *name = NULL;
+	switch (kind) {
+	case T_INPUT:
+	case T_FILTER:
+	case T_TRANSITION:
+		name = obs_source_get_display_name(id);
+		break;
+	case T_OUTPUT:
+		name = obs_output_get_display_name(id);
+		break;
+	case T_ENCODER:
+		name = obs_encoder_get_display_name(id);
+		break;
+	case T_SERVICE:
+		name = obs_service_get_display_name(id);
+		break;
+	}
+	return name ? name : id;
+}
+
 /* Writes the schema fields of docs/api.md into response from props (already applied to settings) */
 static void write_schema(obs_data_t *response, const struct target *t, obs_properties_t *props, obs_data_t *settings)
 {
@@ -517,6 +539,7 @@ static void write_schema(obs_data_t *response, const struct target *t, obs_prope
 	obs_data_set_bool(response, "ok", true);
 	obs_data_set_string(response, "target", target_names[t->kind]);
 	obs_data_set_string(response, "kind", t->type_id);
+	obs_data_set_string(response, "displayName", kind_display_name(t->kind, t->type_id));
 	if (t->name)
 		obs_data_set_string(response, "name", t->name);
 	obs_data_set_bool(response, "deferUpdate",
@@ -600,7 +623,34 @@ static void get_properties_schema(obs_data_t *request, obs_data_t *response, voi
 	target_release(&t);
 }
 
-/* SetPropertiesSettings {selector, settings}: overlays settings (masked values left out), then the fresh schema */
+/* Advanced output mode keeps its encoders' settings in the profile, as OBS's Settings window writes them; without
+ * this a change would be lost at the next ResetOutputs or start. Returns the file written, or NULL. */
+static const char *persist_encoder(obs_encoder_t *encoder)
+{
+	static const struct {
+		const char *output, *file;
+	} owners[] = {{"adv_stream", "streamEncoder.json"}, {"adv_file_output", "recordEncoder.json"}};
+	const char *file = NULL;
+	for (size_t i = 0; !file && i < sizeof(owners) / sizeof(owners[0]); i++) {
+		obs_output_t *output = obs_get_output_by_name(owners[i].output);
+		if (output && obs_output_get_video_encoder(output) == encoder)
+			file = owners[i].file;
+		obs_output_release(output);
+	}
+	char *dir = file ? obs_frontend_get_current_profile_path() : NULL;
+	if (!dir)
+		return NULL;
+	struct dstr path = {0};
+	dstr_printf(&path, "%s/%s", dir, file);
+	obs_data_t *settings = obs_encoder_get_settings(encoder);
+	const bool saved = obs_data_save_json_safe(settings, path.array, "tmp", "bak");
+	obs_data_release(settings);
+	dstr_free(&path);
+	bfree(dir);
+	return saved ? file : NULL;
+}
+
+/* SetPropertiesSettings {selector, settings, replace?, remove?}: overlays settings (masked values left out), then the fresh schema */
 static void set_properties_settings(obs_data_t *request, obs_data_t *response, void *param)
 {
 	UNUSED_PARAMETER(param);
@@ -615,7 +665,21 @@ static void set_properties_settings(obs_data_t *request, obs_data_t *response, v
 		return;
 	}
 
-	/* a copy without the masked values sent back unchanged */
+	/* keys to drop back to their defaults: null values, and remove: [{name}] */
+	struct pj_names removals = {0};
+	for (obs_data_item_t *item = obs_data_first(incoming); item; obs_data_item_next(&item))
+		if (obs_data_item_gettype(item) == OBS_DATA_NULL)
+			pj_names_add(&removals, obs_data_item_get_name(item));
+	obs_data_array_t *remove = obs_data_get_array(request, "remove");
+	for (size_t i = 0; remove && i < obs_data_array_count(remove); i++) {
+		obs_data_t *entry = obs_data_array_item(remove, i);
+		pj_names_add(&removals, obs_data_get_string(entry, "name"));
+		obs_data_release(entry);
+	}
+	obs_data_array_release(remove);
+	const bool replace = obs_data_get_bool(request, "replace");
+
+	/* a copy without the nulls and the masked values sent back unchanged */
 	obs_data_t *changes = obs_data_create();
 	obs_data_apply(changes, incoming);
 	obs_data_release(incoming);
@@ -626,6 +690,8 @@ static void set_properties_settings(obs_data_t *request, obs_data_t *response, v
 			pj_names_add(&unchanged, obs_data_item_get_name(item));
 	for (size_t i = 0; i < unchanged.count; i++)
 		obs_data_erase(changes, unchanged.names[i]);
+	for (size_t i = 0; i < removals.count; i++)
+		obs_data_erase(changes, removals.names[i]);
 
 	/* paths: inside the server's volumes, when it has any */
 	char roots[PJ_MAX_ROOTS][PJ_PATH_MAX];
@@ -652,6 +718,19 @@ static void set_properties_settings(obs_data_t *request, obs_data_t *response, v
 		}
 	}
 
+	/* the object's own settings: cleared for replace (keeping secrets sent back masked), keys removed */
+	obs_data_t *live = target_settings(&t, NULL);
+	if (replace) {
+		for (size_t i = 0; i < unchanged.count; i++)
+			if (obs_data_has_user_value(live, unchanged.names[i]))
+				obs_data_set_string(changes, unchanged.names[i],
+						    obs_data_get_string(live, unchanged.names[i]));
+		obs_data_clear(live);
+	}
+	for (size_t i = 0; i < removals.count; i++)
+		obs_data_unset_user_value(live, removals.names[i]);
+	obs_data_release(live);
+
 	if (t.source)
 		obs_source_update(t.source, changes);
 	else if (t.output)
@@ -664,8 +743,11 @@ static void set_properties_settings(obs_data_t *request, obs_data_t *response, v
 			obs_frontend_save_streaming_service();
 	}
 	obs_data_release(changes);
+	const char *persisted = t.encoder ? persist_encoder(t.encoder) : NULL;
 	respond_schema(response, &t, NULL);
 	write_roots(response, roots, root_count);
+	if (persisted)
+		obs_data_set_string(response, "persisted", persisted);
 	target_release(&t);
 }
 
@@ -757,6 +839,7 @@ static void get_kinds(obs_data_t *request, obs_data_t *response, void *param)
 			display = obs_source_get_display_name(id);
 			obs_data_set_bool(item, "video", (flags & OBS_SOURCE_VIDEO) != 0);
 			obs_data_set_bool(item, "audio", (flags & OBS_SOURCE_AUDIO) != 0);
+			obs_data_set_bool(item, "async", (flags & OBS_SOURCE_ASYNC) != 0);
 		} else if (k == T_OUTPUT) {
 			display = obs_output_get_display_name(id);
 		} else if (k == T_ENCODER) {

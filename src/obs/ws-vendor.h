@@ -12,6 +12,8 @@
 
 #include <obs-data.h>
 
+#include <stddef.h>
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -22,6 +24,8 @@ void ws_vendor_register(void);
 void ws_vendor_shutdown(void);
 /* Any thread. Does nothing without obs-websocket, or once OBS has started closing. */
 void ws_vendor_emit(const char *event_type, obs_data_t *data);
+/* The idx-th request registered under "ctd", or NULL past the last (for GetCapabilities) */
+const char *ws_vendor_request_name(size_t idx);
 
 #ifdef __cplusplus
 }
