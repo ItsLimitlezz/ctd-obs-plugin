@@ -11,6 +11,8 @@
 #include "show/library-mirror.h"
 #include "obs/ctd-settings.h"
 #include "show/json.h"
+#include "supervised-core.h"
+#include "obs/relay-feed-core.h"
 
 #include <obs-module.h>
 #include <plugin-support.h>
@@ -84,7 +86,16 @@ static struct {
 	bool profile_locked;
 	enum ms_link link;
 	char *message;
-	bool token_refused; /* 401: stop polling until the user connects again */
+	bool token_refused; /* 401: stop polling until the user connects again (managed: until the file is read again) */
+
+	/* Supervised mode (docs/supervised.md): Relay Pro gave the address and a token file; no pairing, nothing secret
+	 * saved. Set once in ms_init and never changed. */
+	bool managed;
+	char *token_file;         /* where Relay Pro writes this CTD OBS's token (read again after a 401) */
+	char *env_profile;        /* CTD_OBS_RELAY_PROFILE, or NULL: the token's only profile, else the first */
+	unsigned token_failures;  /* refusals or failed reads in a row: the backoff */
+	uint64_t token_retry_ns;  /* when to read the file again (0: not waiting) */
+	bool env_profile_missing; /* the token's profiles don't include env_profile (said once in the log) */
 
 	bool pairing_requested;
 	char *pairing_id;
@@ -384,6 +395,12 @@ static char *config_file(void)
 	return ctd_settings_path("multistream.json");
 }
 
+/* supervised mode keeps only what isn't secret, and never touches multistream.json (a desktop pairing) */
+static char *managed_config_file(void)
+{
+	return ctd_settings_path("multistream-managed.json");
+}
+
 static void load_settings(void)
 {
 	char *file = config_file();
@@ -424,6 +441,18 @@ static void load_settings(void)
 /* call with the mutex held */
 static void save_settings(void)
 {
+	if (ms.managed) {
+		/* the address and token are Relay Pro's: only the app id this OBS registers under is kept */
+		obs_data_t *data = obs_data_create();
+		if (ms.app_id && *ms.app_id)
+			obs_data_set_string(data, "app_id", ms.app_id);
+		char *file = managed_config_file();
+		if (file && !obs_data_save_json_safe(data, file, "tmp", "bak"))
+			blog(LOG_WARNING, "[CTD] relay: couldn't save the managed connection's settings");
+		bfree(file);
+		obs_data_release(data);
+		return;
+	}
 	obs_data_t *data = obs_data_create();
 	obs_data_set_string(data, "server", ms.server ? ms.server : "");
 	obs_data_set_string(data, "token", ms.token ? ms.token : "");
@@ -663,9 +692,20 @@ static void note_result(enum http_status status, const char *server)
 {
 	pthread_mutex_lock(&ms.mutex);
 	if (status == HTTP_OK) {
+		ms.token_failures = 0;
 		/* also from the start-up "Connecting…", which is already MS_CONNECTED */
 		if (ms.link != MS_CONNECTED || !same(ms.message, obs_module_text("Relay.Status.Connected")))
 			set_link(MS_CONNECTED, obs_module_text("Relay.Status.Connected"));
+	} else if (status == HTTP_UNAUTHORIZED && ms.managed) {
+		/* Relay Pro may have issued a new token: read the file again, after a backoff */
+		if (!ms.token_refused) {
+			const unsigned wait = sv_token_retry_ms(ms.token_failures++);
+			ms.token_retry_ns = os_gettime_ns() + (uint64_t)wait * 1000000ull;
+			blog(LOG_WARNING, "[CTD] relay: Relay Pro refused the token; reading its file again in %u s",
+			     wait / 1000);
+		}
+		ms.token_refused = true;
+		set_link(MS_ERROR, obs_module_text("Relay.Status.ManagedRefused"));
 	} else if (status == HTTP_UNAUTHORIZED) {
 		if (!ms.token_refused)
 			blog(LOG_WARNING, "[CTD] relay: CTD Relay refused the token");
@@ -711,6 +751,35 @@ static bool transient(enum http_status status)
 	       status == HTTP_BAD_RESPONSE;
 }
 
+/* call with the mutex held: supervised mode's profile, from the environment or the token's profiles (supervised-core.h) */
+static void managed_pick_profile(obs_data_array_t *items)
+{
+	const size_t count = items ? obs_data_array_count(items) : 0;
+	const char **ids = count ? bzalloc(count * sizeof(char *)) : NULL;
+	obs_data_t **held = count ? bzalloc(count * sizeof(obs_data_t *)) : NULL;
+	for (size_t i = 0; i < count; i++) {
+		held[i] = obs_data_array_item(items, i);
+		ids[i] = obs_data_get_string(held[i], "id");
+	}
+	bool found = false;
+	const char *pick = sv_pick_profile(ms.env_profile, ids, count, &found);
+	if (ms.env_profile && !found && count && !ms.env_profile_missing)
+		blog(LOG_WARNING, "[CTD] relay: Relay Pro's token doesn't list the profile it named (%s)",
+		     ms.env_profile);
+	ms.env_profile_missing = ms.env_profile && !found && count;
+	if (pick && !same(ms.profile_id, pick)) {
+		set_string(&ms.profile_id, pick);
+		clear_profile_state();
+		ms.resync_needed = true;
+		ms.reset_requested = true;
+		blog(LOG_INFO, "[CTD] relay: this CTD OBS runs profile %s (managed by Relay Pro)", pick);
+	}
+	for (size_t i = 0; i < count; i++)
+		obs_data_release(held[i]);
+	bfree(held);
+	bfree(ids);
+}
+
 static void fetch_profiles(const char *base, const char *token, const char *server)
 {
 	obs_data_t *reply = NULL;
@@ -725,8 +794,10 @@ static void fetch_profiles(const char *base, const char *token, const char *serv
 	pthread_mutex_lock(&ms.mutex);
 	release_array(&ms.profiles);
 	ms.profiles = items;
-	/* nothing chosen yet: start on the default profile, so there is something to show */
-	if (!safe_id(ms.profile_id) && items && obs_data_array_count(items)) {
+	if (ms.managed) {
+		managed_pick_profile(items);
+	} else if (!safe_id(ms.profile_id) && items && obs_data_array_count(items)) {
+		/* nothing chosen yet: start on the default profile, so there is something to show */
 		const char *pick = NULL;
 		for (size_t i = 0; i < obs_data_array_count(items) && !pick; i++) {
 			obs_data_t *item = obs_data_array_item(items, i);
@@ -1291,6 +1362,10 @@ static void update_guest_feed(const char *profile, obs_data_t *feed)
 		obs_data_t *item = obs_data_array_item(items, i);
 		if (strcmp(obs_data_get_string(item, "slot"), slot) == 0) {
 			obs_data_t *fresh = clone_data(feed);
+			/* an event may leave the RTSP read address out: the listing's stays until the next listing */
+			if (!obs_data_has_user_value(fresh, "rtspReadUrl") &&
+			    obs_data_has_user_value(item, "rtspReadUrl"))
+				obs_data_set_string(fresh, "rtspReadUrl", obs_data_get_string(item, "rtspReadUrl"));
 			obs_data_array_erase(items, i);
 			obs_data_array_insert(items, i, fresh);
 			obs_data_release(fresh);
@@ -1388,6 +1463,9 @@ static enum hb_result heartbeat(const char *base, const char *token)
 	machine_name(machine, sizeof(machine));
 	char id[48];
 	app_id(id, sizeof(id));
+	/* supervised: the container's host name means nothing to anyone */
+	if (ms.managed)
+		snprintf(machine, sizeof(machine), "server, Relay Pro");
 	struct dstr body = {0};
 	dstr_printf(&body,
 		    "{\"name\":\"CTD OBS plugin (%s)\",\"kind\":\"ctd-obs-plugin\",\"version\":\"%s\","
@@ -2216,6 +2294,50 @@ static void *ms_events_thread(void *unused)
 	return NULL;
 }
 
+/* ------------------------------------------------------------- supervised mode --- */
+
+/* Reads Relay Pro's token file (any thread, not with the mutex held: it reads a file). A token that differs from the
+ * one held, or any token after a refusal, is taken: the connection starts over with it. A failed read waits longer
+ * each time. The token is never logged. */
+static void managed_read_token(void)
+{
+	pthread_mutex_lock(&ms.mutex);
+	char *file = ms.token_file ? bstrdup(ms.token_file) : NULL;
+	pthread_mutex_unlock(&ms.mutex);
+	char token[1024];
+	bool loose = false;
+	const enum sv_token_read read = sv_token_read_file(file, token, sizeof(token), &loose);
+	if (read == SV_TOKEN_OK && loose)
+		blog(LOG_WARNING, "[CTD] relay: Relay Pro's token file can be read by other users (it should be 0600)");
+
+	pthread_mutex_lock(&ms.mutex);
+	ms.token_retry_ns = 0;
+	if (read != SV_TOKEN_OK) {
+		const unsigned wait = sv_token_retry_ms(ms.token_failures++);
+		ms.token_retry_ns = os_gettime_ns() + (uint64_t)wait * 1000000ull;
+		if (ms.token_failures == 1)
+			blog(LOG_WARNING, "[CTD] relay: Relay Pro's token file %s; trying again",
+			     read == SV_TOKEN_MISSING ? "can't be read" : "holds no token");
+		if (!ms.token)
+			set_link(MS_ERROR, obs_module_text("Relay.Status.ManagedNoToken"));
+	} else if (!same(ms.token, token) || ms.token_refused) {
+		const bool changed = !same(ms.token, token);
+		set_string(&ms.token, token);
+		ms.token_refused = false;
+		if (changed) {
+			clear_access_state();
+			ms.app_id_renewed = false;
+		}
+		ms.refresh_requested = true;
+		set_link(MS_CONNECTED, obs_module_text("Relay.Status.Connecting"));
+		blog(LOG_INFO, "[CTD] relay: %s Relay Pro's token", changed ? "using" : "trying again with");
+		events_restart_now();
+	}
+	pthread_mutex_unlock(&ms.mutex);
+	memset(token, 0, sizeof(token));
+	bfree(file);
+}
+
 /* ------------------------------------------------------------- client thread --- */
 
 static void *ms_thread(void *unused)
@@ -2239,6 +2361,14 @@ static void *ms_thread(void *unused)
 		os_event_timedwait(ms.wake, 500);
 		if (os_atomic_load_bool(&ms.stopping))
 			break;
+		/* supervised: no token yet, or Relay refused it: read the file again once the backoff is over */
+		if (ms.managed) {
+			pthread_mutex_lock(&ms.mutex);
+			const bool reread = (!ms.token || ms.token_refused) && os_gettime_ns() >= ms.token_retry_ns;
+			pthread_mutex_unlock(&ms.mutex);
+			if (reread)
+				managed_read_token();
+		}
 
 		pthread_mutex_lock(&ms.mutex);
 		char *base = api_base(ms.server);
@@ -2504,15 +2634,58 @@ static void proc_relay_paired(void *data, calldata_t *cd)
 	calldata_set_bool(cd, "paired", paired);
 }
 
+static const char *env_get(const char *name)
+{
+	return getenv(name);
+}
+
+/* Supervised mode: the connection comes from Relay Pro's environment, not the saved pairing (which stays untouched
+ * in multistream.json). Without a usable address and token file it stays managed (nothing to pair) but unconnected. */
+static void managed_init(const struct sv_env *env)
+{
+	ms.managed = true;
+	ms.profile_locked = true;
+	char *file = managed_config_file();
+	obs_data_t *data = file ? obs_data_create_from_json_file_safe(file, "bak") : NULL;
+	bfree(file);
+	set_string(&ms.app_id, data ? obs_data_get_string(data, "app_id") : NULL);
+	obs_data_release(data);
+	if (!ms.app_id)
+		set_string(&ms.app_id, "ctd-obs-server"); /* the container's host name changes at every start */
+	set_string(&ms.env_profile, env->profile);
+	set_string(&ms.profile_id, env->profile);
+	if (*env->error)
+		blog(LOG_WARNING, "[CTD] relay: supervised: %s", env->error);
+	if (!env->link) {
+		ms.link = MS_ERROR;
+		set_string(&ms.message, obs_module_text("Relay.Status.ManagedNoLink"));
+		return;
+	}
+	set_string(&ms.server, env->url);
+	set_string(&ms.token_file, env->token_file);
+	blog(LOG_INFO, "[CTD] relay: supervised by Relay Pro: CTD Relay at %s%s%s", env->url,
+	     *env->profile ? ", profile " : "", env->profile);
+	ms.link = MS_ERROR;
+	set_string(&ms.message, obs_module_text("Relay.Status.ManagedNoToken"));
+	managed_read_token(); /* MS_CONNECTED "Connecting…" when the file holds a token */
+}
+
 void ms_init(void)
 {
 	pthread_mutex_init(&ms.mutex, NULL);
 	os_event_init(&ms.wake, OS_EVENT_TYPE_AUTO);
 	os_event_init(&ms.events_wake, OS_EVENT_TYPE_AUTO);
 	os_atomic_set_bool(&ms.alive, true);
-	load_settings(); /* no default server: nothing is contacted until the user types one */
-	ms.link = ms.token ? MS_CONNECTED : MS_DISCONNECTED;
-	set_string(&ms.message, obs_module_text(ms.token ? "Relay.Status.Connecting" : "Relay.Status.NotConnected"));
+	struct sv_env env;
+	sv_env_parse(env_get, &env);
+	if (env.supervised) {
+		managed_init(&env);
+	} else {
+		load_settings(); /* no default server: nothing is contacted until the user types one */
+		ms.link = ms.token ? MS_CONNECTED : MS_DISCONNECTED;
+		set_string(&ms.message,
+			   obs_module_text(ms.token ? "Relay.Status.Connecting" : "Relay.Status.NotConnected"));
+	}
 	ms.refresh_requested = true;
 	ms.events_boot_ms = epoch_ms();
 	library_mirror_init();
@@ -2571,6 +2744,8 @@ void ms_shutdown(void)
 	set_string(&ms.token, NULL);
 	set_string(&ms.profile_id, NULL);
 	set_string(&ms.message, NULL);
+	set_string(&ms.token_file, NULL);
+	set_string(&ms.env_profile, NULL);
 }
 
 static char *copy_or_empty(const char *value)
@@ -2591,6 +2766,7 @@ void ms_snapshot_get(struct ms_snapshot *out)
 	out->approve_url = copy_or_empty(ms.approve_url);
 	out->profile_id = copy_or_empty(ms.profile_id);
 	out->profile_locked = ms.profile_locked;
+	out->managed = ms.managed;
 	out->events_live = ms.events_live;
 	out->profiles = ms.profiles;
 	obs_data_array_addref(out->profiles);
@@ -2636,6 +2812,46 @@ void ms_snapshot_get(struct ms_snapshot *out)
 bool ms_snapshot_has_scope(const struct ms_snapshot *snapshot, const char *scope)
 {
 	return !snapshot->scopes || !*snapshot->scopes || csv_has(snapshot->scopes, scope);
+}
+
+bool ms_managed(void)
+{
+	return ms.managed; /* set once in ms_init, before any other thread */
+}
+
+char *ms_feed_rtsp_read_url(const char *profile_id, const char *feed)
+{
+	if (!os_atomic_load_bool(&ms.alive) || !safe_id(profile_id) || !feed)
+		return NULL;
+	char *url = NULL;
+	pthread_mutex_lock(&ms.mutex);
+	obs_data_array_t *items = NULL;
+	const char *key = NULL, *want = NULL;
+	if (strncmp(feed, "guest/", 6) == 0) {
+		/* §18: the profile's extra feeds, by slot */
+		obs_data_t *list = ms.guest_feeds ? obs_data_get_obj(ms.guest_feeds, profile_id) : NULL;
+		items = list ? obs_data_get_array(list, "guestFeeds") : NULL;
+		obs_data_release(list);
+		key = "slot";
+		want = feed + 6;
+	} else if ((strcmp(feed, "landscape") == 0 || strcmp(feed, "vertical") == 0) && ms.status &&
+		   same(ms.profile_id, profile_id)) {
+		/* the chosen profile's own feeds, from GET /status */
+		items = obs_data_get_array(ms.status, "feeds");
+		key = "feed";
+		want = feed;
+	}
+	for (size_t i = 0; items && i < obs_data_array_count(items) && !url; i++) {
+		obs_data_t *item = obs_data_array_item(items, i);
+		const char *rtsp = obs_data_get_string(item, "rtspReadUrl");
+		/* only rtsp:// to 127.0.0.1 or [::1] (relay-feed-core.c): anything else stays on HLS */
+		if (strcmp(obs_data_get_string(item, key), want) == 0 && rf_rtsp_check(rtsp, NULL, 0))
+			url = bstrdup(rtsp);
+		obs_data_release(item);
+	}
+	obs_data_array_release(items);
+	pthread_mutex_unlock(&ms.mutex);
+	return url;
 }
 
 long ms_access_generation(void)
@@ -2710,7 +2926,7 @@ void ms_snapshot_free(struct ms_snapshot *snapshot)
 
 void ms_set_server(const char *server)
 {
-	if (!os_atomic_load_bool(&ms.alive))
+	if (!os_atomic_load_bool(&ms.alive) || ms.managed) /* supervised: Relay Pro's */
 		return;
 	pthread_mutex_lock(&ms.mutex);
 	if (!server || !*server || same(ms.server, server)) {
@@ -2744,7 +2960,7 @@ void ms_set_server(const char *server)
 
 void ms_start_pairing(void)
 {
-	if (!os_atomic_load_bool(&ms.alive))
+	if (!os_atomic_load_bool(&ms.alive) || ms.managed) /* supervised: Relay Pro's */
 		return;
 	pthread_mutex_lock(&ms.mutex);
 	clear_pairing();
@@ -2756,7 +2972,7 @@ void ms_start_pairing(void)
 
 void ms_disconnect(void)
 {
-	if (!os_atomic_load_bool(&ms.alive))
+	if (!os_atomic_load_bool(&ms.alive) || ms.managed) /* supervised: Relay Pro's */
 		return;
 	pthread_mutex_lock(&ms.mutex);
 	/* the worker unregisters this OBS with the old token first (not on the UI thread: it's a network call) */
@@ -2781,7 +2997,7 @@ void ms_disconnect(void)
 
 void ms_set_share_obs_websocket(bool on)
 {
-	if (!os_atomic_load_bool(&ms.alive))
+	if (!os_atomic_load_bool(&ms.alive) || ms.managed) /* supervised: Relay Pro's */
 		return;
 	pthread_mutex_lock(&ms.mutex);
 	if (ms.share_obsws == on) {
@@ -2802,7 +3018,7 @@ void ms_set_share_obs_websocket(bool on)
 
 void ms_set_profile(const char *profile_id)
 {
-	if (!os_atomic_load_bool(&ms.alive))
+	if (!os_atomic_load_bool(&ms.alive) || ms.managed) /* supervised: Relay Pro's */
 		return;
 	pthread_mutex_lock(&ms.mutex);
 	if (ms.profile_locked || !safe_id(profile_id) || same(ms.profile_id, profile_id)) {

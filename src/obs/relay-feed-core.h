@@ -42,6 +42,24 @@ bool rf_safe_profile_id(const char *id);
  * api_base is CTD Relay's ".../api/v1", without a trailing slash. False if anything is missing or unsafe. */
 bool rf_live_url(const char *api_base, const char *profile_id, const struct rf_feed *feed, char *out, size_t size);
 
+/*
+ * RTSP read path (optional, docs/relay-feed.md "RTSP when Relay offers it"): Relay Pro's media lane gives a feed an
+ * `rtspReadUrl` on its internal link ("rtsp://ctdobs:<password>@127.0.0.1:8554/<path>": read only, one password per
+ * path, bound to loopback). The source plays it through the engine over RTSP/TCP, about a second sooner than HLS.
+ * HLS stays the fallback.
+ */
+
+/* Which transport this attempt uses: RTSP for the first RF_RTSP_TRIES attempts in a row; after that HLS and RTSP take
+ * turns (an HLS attempt is the one that can say why a feed doesn't play: offline, no permission, ...). A session that
+ * played resets failures to 0, so the next one tries RTSP first again. */
+#define RF_RTSP_TRIES 3
+bool rf_use_rtsp(bool has_rtsp, unsigned failures);
+
+/* An rtspReadUrl the source may play: "rtsp://" (nothing else), optional user info, host exactly 127.0.0.1 or [::1],
+ * optional port, a path; no whitespace, control characters or fragment; under 1024 bytes. shown (may be NULL) gets
+ * what may be logged: the URL without its user info (the password). */
+bool rf_rtsp_check(const char *rtsp_read_url, char *shown, size_t shown_size);
+
 /* What the source shows. The order matters to nobody; the names are logged. */
 enum rf_state {
 	RF_STATE_IDLE,              /* no profile or feed chosen */

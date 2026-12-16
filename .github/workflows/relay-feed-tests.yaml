@@ -5,7 +5,10 @@ on:
       - src/obs/relay-feed-core.*
       - src/engine/**
       - src/http-client.*
+      - src/multistream.*
+      - src/supervised-core.*
       - test/relay-feed/**
+      - test/supervised/**
       - .github/workflows/relay-feed-tests.yaml
   push:
     branches: [main]
@@ -13,7 +16,10 @@ on:
       - src/obs/relay-feed-core.*
       - src/engine/**
       - src/http-client.*
+      - src/multistream.*
+      - src/supervised-core.*
       - test/relay-feed/**
+      - test/supervised/**
   workflow_dispatch:
 permissions:
   contents: read
@@ -35,6 +41,13 @@ jobs:
           cmake --build build-relay-feed-tests --config Debug
           ctest --test-dir build-relay-feed-tests -C Debug --output-on-failure
 
+      - name: Build and run the supervised mode rules tests (Relay Pro Max) 🧪
+        shell: bash
+        run: |
+          cmake -S test/supervised -B build-supervised-tests -DCMAKE_BUILD_TYPE=Debug
+          cmake --build build-supervised-tests --config Debug
+          ctest --test-dir build-supervised-tests -C Debug --output-on-failure
+
   e2e:
     name: Relay feed player, end to end (ubuntu-24.04) 📺
     runs-on: ubuntu-24.04
@@ -49,3 +62,25 @@ jobs:
 
       - name: Play live HLS through a Relay stand-in, token in the header only 📺
         run: test/relay-feed/e2e/hls-e2e.sh
+
+  supervised-e2e:
+    name: Supervised Relay link and RTSP read path, end to end (ubuntu-24.04) 🔗
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install FFmpeg, libcurl and libobs 📦
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ffmpeg pkg-config libavformat-dev libavcodec-dev \
+            libavutil-dev libswresample-dev libcurl4-openssl-dev libobs-dev
+
+      - name: Install MediaMTX 📦
+        run: |
+          curl -fsSL -o "$RUNNER_TEMP/mediamtx.tar.gz" \
+            https://github.com/bluenviron/mediamtx/releases/download/v1.9.3/mediamtx_v1.9.3_linux_amd64.tar.gz
+          mkdir -p "$RUNNER_TEMP/mediamtx" && tar -xzf "$RUNNER_TEMP/mediamtx.tar.gz" -C "$RUNNER_TEMP/mediamtx"
+          echo "MEDIAMTX=$RUNNER_TEMP/mediamtx/mediamtx" >>"$GITHUB_ENV"
+
+      - name: Managed link (401, token re-read, profile from env), rtspReadUrl over RTSP/TCP, Send stream targets 🔗
+        run: test/relay-feed/e2e/supervised-e2e.sh

@@ -4,6 +4,9 @@
 #if !defined(_WIN32) && !defined(_XOPEN_SOURCE)
 #define _XOPEN_SOURCE 700 /* mkdtemp, symlink */
 #endif
+#if defined(__APPLE__) && !defined(_DARWIN_C_SOURCE)
+#define _DARWIN_C_SOURCE /* _XOPEN_SOURCE alone hides mkdtemp and friends on macOS */
+#endif
 #include "props-json.h"
 
 #include <math.h>
