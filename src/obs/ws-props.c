@@ -21,8 +21,10 @@
 
 #ifdef _WIN32
 #define CTD_REALPATH(path, out) _fullpath(out, path, PJ_PATH_MAX)
+#define CTD_IS_DIR(mode) (((mode) & _S_IFMT) == _S_IFDIR)
 #else
 #define CTD_REALPATH(path, out) realpath(path, out)
+#define CTD_IS_DIR(mode) S_ISDIR(mode)
 #endif
 
 /* props-json.h mirrors libobs's enums; a libobs that renumbers them must fail here, not at run time */
@@ -556,7 +558,7 @@ static size_t allowed_roots(char roots[][PJ_PATH_MAX])
 	size_t count = 0;
 	for (size_t i = 0; i < n; i++) {
 		struct stat st;
-		if (stat(parsed[i], &st) == 0 && (st.st_mode & S_IFMT) == S_IFDIR)
+		if (os_stat(parsed[i], &st) == 0 && CTD_IS_DIR(st.st_mode))
 			memcpy(roots[count++], parsed[i], PJ_PATH_MAX);
 	}
 	return count;
@@ -869,7 +871,7 @@ static void list_directory(obs_data_t *request, obs_data_t *response, void *para
 		return;
 	}
 	struct stat st;
-	if (stat(clean, &st) != 0 || (st.st_mode & S_IFMT) != S_IFDIR) {
+	if (os_stat(clean, &st) != 0 || !CTD_IS_DIR(st.st_mode)) {
 		fail(response, "no such folder");
 		return;
 	}
@@ -894,10 +896,10 @@ static void list_directory(obs_data_t *request, obs_data_t *response, void *para
 		if (full.len >= PJ_PATH_MAX || !sandboxed(full.array, inside, roots, root_count))
 			continue; /* a symlink out of the volumes */
 		struct stat est;
-		if (stat(full.array, &est) != 0)
+		if (os_stat(full.array, &est) != 0)
 			continue;
 		struct dir_entry *e = &items[count];
-		e->dir = (est.st_mode & S_IFMT) == S_IFDIR;
+		e->dir = CTD_IS_DIR(est.st_mode);
 		if ((dirs_only && !e->dir) || (!e->dir && !pj_filter_match(filter, ent->d_name)))
 			continue;
 		snprintf(e->name, sizeof(e->name), "%s", ent->d_name);
