@@ -193,16 +193,28 @@ static bool run_on_ui(struct ui_job *job, int timeout_ms)
 
 /* --------------------------------------------------------- OBS helpers --- */
 
+static const char *env_get(const char *name);
+
 struct find_canvas {
 	obs_canvas_t *main;
 	obs_canvas_t *found;
 };
 
+/* the vertical canvas's own name (ctd-vertical-canvas CANVAS_NAME, and upstream's before the rename) */
+static bool vertical_canvas_name(obs_canvas_t *canvas)
+{
+	const char *name = obs_canvas_get_name(canvas);
+	return name && (strcmp(name, "Vertical") == 0 || strcmp(name, "Aitum Vertical") == 0);
+}
+
 static bool find_vertical(void *param, obs_canvas_t *canvas)
 {
 	struct find_canvas *f = param;
 	struct obs_video_info ovi = {0};
-	if (canvas != f->main && obs_canvas_get_video_info(canvas, &ovi) && ovi.base_height > ovi.base_width) {
+	/* by its size while it has video; by its name while it is switched off (no video then) */
+	const bool video = obs_canvas_get_video_info(canvas, &ovi);
+	if (canvas != f->main &&
+	    ((video && ovi.base_height > ovi.base_width) || (!video && vertical_canvas_name(canvas)))) {
 		f->found = obs_canvas_get_ref(canvas);
 		return false;
 	}
@@ -383,7 +395,14 @@ static void collection_run(struct ui_job *base)
 	struct vertical_scenes vscenes = {0};
 	struct obs_video_info vovi = {0};
 	bool vertical = false;
-	if (canvas && obs_canvas_get_video_info(canvas, &vovi)) {
+	if (canvas && !obs_canvas_get_video_info(canvas, &vovi)) {
+		/* switched off (no video, no GPU): its scenes are built at the size a fresh profile gives it */
+		struct sv_fresh_video fv;
+		sv_fresh_video_get(env_get, &fv);
+		vovi.base_width = (uint32_t)fv.vertical_width;
+		vovi.base_height = (uint32_t)fv.vertical_height;
+	}
+	if (canvas) {
 		obs_canvas_enum_scenes(canvas, collect_vertical, &vscenes);
 		vertical = sv_vertical_is_fresh(vscenes.count, vscenes.first ? scene_items(vscenes.first) : 0);
 		if (!vertical)
@@ -1333,7 +1352,6 @@ static void profile_destroy(struct ui_job *base)
 /* UI thread, before any output starts: a profile first-run just created gets sizes fit for a CPU-bound server
  * (landscape 1280x720 at 30 fps, 4500 kb/s; vertical 720x1280 at 30 fps, 3500 kb/s; x264 veryfast without a hardware
  * encoder; 2 s keyframes). An existing profile is never changed. */
-static const char *env_get(const char *name);
 
 static void profile_run(struct ui_job *base)
 {
