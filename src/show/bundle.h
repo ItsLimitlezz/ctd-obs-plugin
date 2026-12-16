@@ -56,9 +56,12 @@ struct show_bundle {
 
 void show_bundle_init(struct show_bundle *b);
 void show_bundle_free(struct show_bundle *b);
-/* Adds or replaces a file (data is copied). Returns false on an unsafe path or no memory. */
+/* Adds or replaces a file (data is copied). Returns false on an unsafe path, a reserved name (show_path_is_reserved:
+ * the collection is b->collection), a path that differs from another file's only in letter case, or no memory. */
 bool show_bundle_set_file(struct show_bundle *b, const char *path, const void *data, size_t size);
 const struct show_file *show_bundle_file(const struct show_bundle *b, const char *path);
+/* The file whose path equals path ignoring ASCII case (show_path_same_nocase), or NULL. */
+const struct show_file *show_bundle_file_nocase(const struct show_bundle *b, const char *path);
 
 #ifdef __cplusplus
 }

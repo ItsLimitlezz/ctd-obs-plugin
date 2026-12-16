@@ -295,6 +295,29 @@ static const char *relay_scene(struct fake_relay *f, int64_t revision)
 
 /* ------------------------------------------------------------- tests --- */
 
+/* renames the tar entry called from to to (same block layout) and fixes its header checksum */
+static bool rename_entry(char *tar, size_t size, const char *from, const char *to)
+{
+	for (size_t at = 0; at + 512 <= size;) {
+		char *h = tar + at;
+		if (!h[0])
+			return false;
+		unsigned long long file_size = strtoull(h + 124, NULL, 8);
+		if (strncmp(h, from, 100) == 0) {
+			memset(h, 0, 100);
+			memcpy(h, to, strlen(to));
+			memset(h + 148, ' ', 8);
+			unsigned sum = 0;
+			for (int i = 0; i < 512; i++)
+				sum += (unsigned char)h[i];
+			snprintf(h + 148, 8, "%06o", sum);
+			return true;
+		}
+		at += 512 + (size_t)((file_size + 511) / 512 * 512);
+	}
+	return false;
+}
+
 static void test_tar(void)
 {
 	struct show_bundle b, back;
@@ -369,6 +392,42 @@ static void test_tar(void)
 	show_bundle_free(&back);
 	free(etar);
 	show_bundle_free(&evil);
+
+	/* the bundle's own names in another letter case, or two paths that differ only in case: refused (on Windows and
+	 * macOS they are the same file) */
+	{
+		struct show_bundle two;
+		make_bundle(&two, ID, "Main");
+		CHECK(show_bundle_set_file(&two, "profile/aaaa.json", "{}", 2));
+		CHECK(show_bundle_set_file(&two, "profile/bbbb.json", "{}", 2));
+		char *ctar = NULL;
+		size_t csize = 0;
+		CHECK(show_tar_write(&two, &ctar, &csize));
+		show_bundle_init(&back);
+		CHECK(show_tar_read(ctar, csize, &back, err, sizeof(err))); /* as written: fine */
+		show_bundle_free(&back);
+		CHECK(rename_entry(ctar, csize, "profile/bbbb.json", "PROFILE/AAAA.json"));
+		show_bundle_init(&back);
+		CHECK(!show_tar_read(ctar, csize, &back, err, sizeof(err)));
+		CHECK(unit_contains(err, "letter case"));
+		show_bundle_free(&back);
+		CHECK(rename_entry(ctar, csize, "PROFILE/AAAA.json", "Manifest.JSON"));
+		show_bundle_init(&back);
+		CHECK(!show_tar_read(ctar, csize, &back, err, sizeof(err)));
+		CHECK(unit_contains(err, "may not"));
+		show_bundle_free(&back);
+		CHECK(rename_entry(ctar, csize, "Manifest.JSON", "COLLECTION.json"));
+		show_bundle_init(&back);
+		CHECK(!show_tar_read(ctar, csize, &back, err, sizeof(err)));
+		show_bundle_free(&back);
+		free(ctar);
+		/* written: a case clash forced past set_file isn't tarred */
+		memcpy(two.files[two.file_count - 1].path, "profile/AAAA.json", 17);
+		ctar = NULL;
+		CHECK(!show_tar_write(&two, &ctar, &csize));
+		free(ctar);
+		show_bundle_free(&two);
+	}
 	free(tar);
 	free(tar2);
 	show_bundle_free(&b);

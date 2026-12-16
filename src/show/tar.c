@@ -108,6 +108,10 @@ bool show_tar_write(const struct show_bundle *b, char **out, size_t *size)
 	for (size_t i = 0; i < count; i++) {
 		if (!show_path_is_safe(entries[i].path) || (i && strcmp(entries[i].path, entries[i - 1].path) == 0))
 			goto done;
+		/* the same file on a case-insensitive disk ("Profile/basic.ini" next to "profile/basic.ini") */
+		for (size_t k = 0; k < i; k++)
+			if (show_path_same_nocase(entries[i].path, entries[k].path))
+				goto done;
 		total += BLOCK + (entries[i].size + BLOCK - 1) / BLOCK * BLOCK;
 	}
 	buf = calloc(1, total);
@@ -214,18 +218,20 @@ bool show_tar_read(const char *data, size_t size, struct show_bundle *b, char *e
 			return fail(err, err_size, "the bundle is bigger than 16 MB");
 		/* "./x" from other tar tools */
 		const char *rel = strncmp(path, "./", 2) == 0 ? path + 2 : path;
-		if (!show_path_is_safe(rel) || strcmp(rel, SHOW_FILE_MANIFEST) == 0 ||
-		    strcmp(rel, SHOW_FILE_CHECKSUMS) == 0)
+		/* the bundle's own names in any letter case (Manifest.JSON is manifest.json on Windows and macOS) */
+		const bool is_collection = strcmp(rel, SHOW_FILE_COLLECTION) == 0;
+		if (!show_path_is_safe(rel) || (!is_collection && show_path_is_reserved(rel)))
 			return fail(err, err_size, "the bundle holds a file it may not (%s)", path);
-		if (strcmp(rel, SHOW_FILE_COLLECTION) == 0) {
+		if (is_collection) {
 			if (b->collection)
 				return fail(err, err_size, "the bundle holds collection.json twice");
 			b->collection = cj_parse(data + at, (size_t)file_size, err, err_size);
 			if (!cj_is_object(b->collection))
 				return fail(err, err_size, "the bundle's collection.json is not a scene collection");
 		} else {
-			if (show_bundle_file(b, rel))
-				return fail(err, err_size, "the bundle holds %s twice", rel);
+			if (show_bundle_file_nocase(b, rel))
+				return fail(err, err_size, "the bundle holds %s twice (or in another letter case)",
+					    rel);
 			if (!show_bundle_set_file(b, rel, data + at, (size_t)file_size))
 				return fail(err, err_size, "out of memory");
 		}

@@ -13,15 +13,18 @@ the address.
 |---|---|
 | Queued | OBS reports the file: when a recording stops, at each split of a split recording (the output's `file_changed`), or when a replay clip is saved. Only while signed in, and only for the kinds that are ticked. |
 | Settling | It waits until the file's size and time haven't changed for 10 s, so a file that OBS is still finishing (or remuxing) is never sent half-written. |
-| Hashing | It reads the file once for its SHA-256 and notes its size and time. |
-| Uploading | It sends it to `<folder>/<OBS profile>/<YYYY-MM-DD>/<file>`, with replay clips in a `Clips` folder there. If a file with that name is already there, or another queued file has claimed the name, it uses `name (2).ext`. An upload never replaces a file: the PUT says `If-None-Match: *` and the assembly says `Overwrite: F`, so if another device took the name in the meantime, CTD OBS picks the next free name. Files under 5 MB go in one PUT. Bigger files go in 32 MB chunks (Nextcloud's chunked upload v2), which survive a cut, a crash or quitting: next time, only the missing chunks are sent. The file keeps its time on Nextcloud (`X-OC-Mtime`). |
+| Hashing | It reads the file once for its SHA-256 and notes its size and time. A read error is tried again (after 5, 10 and 20 s) before the file is marked failed. |
+| Uploading | It sends it to `<folder>/<OBS profile>/<YYYY-MM-DD>/<file>`, with replay clips in a `Clips` folder there. If a file with that name is already there, or another queued file has claimed the name, it uses `name (2).ext`. An upload never replaces a file: the PUT says `If-None-Match: *` and the assembly says `Overwrite: F`, so if another device took the name in the meantime, CTD OBS picks the next free name. Files under 5 MB go in one PUT. Bigger files go in 32 MB chunks (Nextcloud's chunked upload v2), which survive a cut, a crash or quitting: next time, only the missing chunks are sent. If the server refuses a chunk that big, the chunk size is halved, but never under 5 MB or below what keeps the file within Nextcloud's 10000 chunks. The file keeps its time on Nextcloud (`X-OC-Mtime`). |
 | Check 1 | The size Nextcloud reports for the file must equal the local size. |
 | Check 2 | It reads the file back from Nextcloud and its SHA-256 must equal the local one: the same bytes, end to end. This downloads the file once. |
 | Offer | With **offer to delete** ticked (the default), CTD OBS lists the checked files and asks: **Move to Trash**, **Keep all on this computer**, or **Ask me later**. |
 
 CTD OBS keeps the ETag Nextcloud gives the file its upload created. It takes a file at the target as its own (after a
 crash, or for the checks) only if it still has that ETag. If another file is there by then, CTD OBS leaves it alone
-and sends its file again under another name.
+and sends its file again under another name. One exception: when a chunked upload's final assembly was cut off (a
+quit, a sign-out, a timeout) while Nextcloud finished it, there is no ETag. A file of the same size at the target is
+then read back, and taken as CTD OBS's own (both checks passed) only if its SHA-256 is the local file's; anything else
+is left alone (never deleted) and the file goes under another name.
 
 If a check fails, CTD OBS removes its own wrong copy from Nextcloud (`DELETE` with `If-Match` on that ETag, so never
 anyone else's file) and sends the file again. If a check fails twice, the file is marked failed, its wrong copy is
@@ -46,7 +49,9 @@ isn't read again for a retry.
 
 **Pause uploads while streaming** is on by default. While any output streams (OBS's stream, the vertical canvas's,
 multistream targets), nothing is hashed, sent or read back. A transfer in progress stops within a second and picks up
-where it was when the stream ends; a partly sent chunk is sent again. With the option off, uploads run at full speed
+where it was when the stream ends; a partly sent chunk is sent again. The final assembly of a chunked upload (one
+request; the server joins the chunks) is the exception: it is not stopped by a stream starting, since Nextcloud
+finishes it anyway and stopping it would only lose the new file's ETag. With the option off, uploads run at full speed
 during a stream, which only makes sense when the connection has plenty to spare.
 
 ## The app password
@@ -62,9 +67,11 @@ during a stream, which only makes sense when the connection has plenty to spare.
   answers must come from the server the person typed.
 - **Sign out** stops a transfer in progress at once, revokes the password on the server, then removes it from the
   keychain. If CTD OBS quits first, or the server can't be reached, the sign-out is finished at the next start
-  (`nextcloud.json` names the server and login to revoke; the password stays in the keychain until then).
-- A sign-in that doesn't complete (the person cancelled, the account couldn't be read, the keychain refused) revokes
-  the app password it got, so none is left on the server unused.
+  (`nextcloud.json` names the server and login to revoke; the password stays in the keychain until then, under an
+  entry of its own, `revoke:<login>@<server>`, so signing in again to the same account meanwhile never has the new
+  password revoked or deleted).
+- A sign-in that doesn't complete (the person cancelled, the account couldn't be read, the keychain refused, the
+  sign-in's answer named another server) revokes the app password it got, so none is left on the server unused.
 - If Nextcloud refuses it (401), uploads stop and the section asks the person to sign in again. Queued files wait.
 - On macOS, a CTD OBS build signed differently from the one that stored the password (an ad-hoc signed test build
   after an update) may make macOS ask once whether CTD OBS may read it.
@@ -80,7 +87,7 @@ during a stream, which only makes sense when the connection has plenty to spare.
 
 | | |
 |---|---|
-| `src/nextcloud/nc-core.c` | the rules, in pure C: server address, folder names, paths, PROPFIND parsing, chunk plan and resume, the checks, when a file may be offered, retry waits, the journal. Tests: `test/nextcloud` (161 checks). |
+| `src/nextcloud/nc-core.c` | the rules, in pure C: server address, folder names, paths, PROPFIND parsing, chunk plan and resume, the checks, when a file may be offered, retry waits, the journal. Tests: `test/nextcloud` (179 checks). |
 | `src/nextcloud/nc-client.c` | the calls (libcurl): Login Flow v2, the user id (OCS), revoking, MKCOL, PROPFIND, PUT, chunked upload v2, read-back, DELETE. End-to-end test: `test/nextcloud/e2e/nc-e2e.sh` against `nc_stub.py`, a stand-in Nextcloud that cuts a chunk off halfway and corrupts a file on request. |
 | `src/nextcloud/nc-keychain.c` | the keychain (macOS, Windows) or the `0600` file (Linux) |
 | `src/nextcloud/nextcloud.c` | OBS's side: settings, the queue, the worker thread, OBS's events, pausing while live |

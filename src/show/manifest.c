@@ -1,5 +1,6 @@
 /* Show-profile manifest, schema 1; see manifest.h. */
 #include "manifest.h"
+#include "bundle.h"
 
 #include <stdarg.h>
 #include <stdio.h>
@@ -114,6 +115,26 @@ bool show_path_is_safe(const char *path)
 		seg = end + 1;
 	}
 	return utf8_clean(path);
+}
+
+bool show_path_same_nocase(const char *a, const char *b)
+{
+	if (!a || !b)
+		return false;
+	for (; *a && *b; a++, b++) {
+		const unsigned char x = (unsigned char)*a, y = (unsigned char)*b;
+		const unsigned char lx = x >= 'A' && x <= 'Z' ? (unsigned char)(x + 32) : x;
+		const unsigned char ly = y >= 'A' && y <= 'Z' ? (unsigned char)(y + 32) : y;
+		if (lx != ly)
+			return false;
+	}
+	return *a == *b;
+}
+
+bool show_path_is_reserved(const char *path)
+{
+	return show_path_same_nocase(path, SHOW_FILE_MANIFEST) || show_path_same_nocase(path, SHOW_FILE_CHECKSUMS) ||
+	       show_path_same_nocase(path, SHOW_FILE_COLLECTION);
 }
 
 bool show_asset_placeholder_parse(const char *value, char out[65])

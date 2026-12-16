@@ -73,10 +73,12 @@ bool show_sync_save_up(const char *id);
 /* Download Relay profile relay_profile_id's head into this machine (a new local profile if needed); switch_after:
  * switch to it once it's here (refused while live, like any switch). */
 bool show_sync_pull(const char *relay_profile_id, bool switch_after);
-/* The answer to the pending conflict. */
-bool show_sync_resolve(enum show_conflict_choice choice);
-/* "Decide later": the profile stays "Not backed up" (and in conflict) until the next Save to Relay. */
-void show_sync_dismiss_conflict(void);
+/* The answer to the conflict the dock asked about: id and conflict_seq as they were when it asked. Refused (false, the
+ * status line says why) when that conflict isn't the pending one any more; the dock then asks about the new one. */
+bool show_sync_resolve(enum show_conflict_choice choice, const char *id, uint64_t conflict_seq);
+/* "Decide later" for that conflict: the profile stays "Not backed up" (and in conflict) until the next Save to Relay.
+ * A newer conflict is left pending. */
+void show_sync_dismiss_conflict(const char *id, uint64_t conflict_seq);
 
 #ifdef __cplusplus
 }

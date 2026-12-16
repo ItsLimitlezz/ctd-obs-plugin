@@ -38,6 +38,7 @@ on Ubuntu, Windows and macOS.
 <plugin config>/show-profiles/<id>/revisions/<seq>/{manifest.json, collection.json, profile/…, checksums.json}
 <plugin config>/show-profiles/<id>/local.json                (this machine's secrets + stream service; never uploaded)
 <plugin config>/show-profiles/<id>/device-map.<machine>.json (M4)
+<plugin config>/show-profiles/<id>/kept/{collection.json, profile/} (its OBS files from before the latest switch to it)
 <plugin config>/show-profiles/device-aliases.<machine>.json  (M4: a captured device -> this machine's device, all profiles)
 <plugin config>/show-sync.json                              (M3: save-ups waiting for CTD Relay)
 <plugin config>/sync-tmp/                                   (M3: a bundle tar being sent or received)
