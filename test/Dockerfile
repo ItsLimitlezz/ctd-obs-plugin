@@ -7,6 +7,7 @@ RUN apt-get update \
       libavformat-dev libavcodec-dev libavutil-dev libswresample-dev \
  && rm -rf /var/lib/apt/lists/*
 COPY src/engine /src/src/engine
+COPY src/sync /src/src/sync
 COPY tools/ctd-live-probe /src/tools/ctd-live-probe
 RUN cmake -S /src/tools/ctd-live-probe -B /build -DCMAKE_BUILD_TYPE=Release \
  && cmake --build /build -j \
