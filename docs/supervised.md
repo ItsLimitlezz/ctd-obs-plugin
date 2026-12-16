@@ -202,7 +202,7 @@ For example, a 2-core box or CI runner: `CTD_OBS_FRESH_LANDSCAPE=960x540`, `CTD_
 what was applied, and why the vertical size wasn't when the canvas refused it.
 
 "Just created" (`sv_profile_is_fresh`): no `supervised.json` yet (the first supervised run in this data folder),
-OBS's fresh scene collection, Simple output mode at OBS's default 2500 kb/s, and no CTD Relay stream server saved in
+OBS's fresh scene collection, Simple output mode with the video bitrate left at OBS's own default (6000 kb/s in OBS 33), and no CTD Relay stream server saved in
 the profile. Anything else: an existing profile, never changed. The vertical canvas's size and bitrate are set through
 its proc `ctd_vertical_set_video(in int width, in int height, in int fps, in int bitrate, in int keyint_sec, out bool
 success)` when it offers it (proposed for ctd-vertical-canvas); until then the vertical canvas keeps its own settings

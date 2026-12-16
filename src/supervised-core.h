@@ -216,7 +216,6 @@ bool sv_state_path(sv_getenv_fn get, char *out, size_t size);
 #define SV_LANDSCAPE_KBPS 4500
 #define SV_VERTICAL_KBPS 3500
 #define SV_KEYFRAME_S 2
-#define SV_OBS_DEFAULT_KBPS 2500 /* OBS's own default video bitrate (Simple output) */
 
 /* The fresh profile's video, from the defaults above or the container's environment (any CTD_OBS_* on Relay Pro
  * Max's container reaches CTD OBS): a lighter profile for a small box or a CI runner. Each variable is optional and an
@@ -236,10 +235,11 @@ struct sv_fresh_video {
 void sv_fresh_video_get(sv_getenv_fn get, struct sv_fresh_video *out);
 
 /* The OBS profile counts as just created by this first run: the first supervised run in this data folder, OBS's
- * fresh scene collection, Simple output mode at OBS's default video bitrate, and no CTD Relay stream server saved.
- * output_mode may be NULL (OBS's default: Simple). */
-bool sv_profile_is_fresh(bool first_supervised_run, bool collection_fresh, const char *output_mode, long long kbps,
-			 bool has_relay_server);
+ * fresh scene collection, Simple output mode with the video bitrate left at OBS's own default (bitrate_is_default:
+ * not saved in the profile, or saved at the default OBS sets, which is 6000 kb/s in OBS 33 and was 2500 before), and no
+ * CTD Relay stream server saved. output_mode may be NULL (OBS's default: Simple). */
+bool sv_profile_is_fresh(bool first_supervised_run, bool collection_fresh, const char *output_mode,
+			 bool bitrate_is_default, bool has_relay_server);
 
 /* An H.264 hardware encoder in OBS's Simple output mode (kept when the profile already uses one); else x264. */
 bool sv_simple_encoder_is_hardware(const char *encoder);
