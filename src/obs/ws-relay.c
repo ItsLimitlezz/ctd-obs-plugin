@@ -4,6 +4,8 @@
 
 #include "ws-relay.h"
 #include "../multistream.h"
+#include "../supervised-core.h"
+#include "supervised.h"
 
 #include <obs-module.h>
 
@@ -32,6 +34,16 @@ static const char *web_link(const char *url)
 	return "";
 }
 
+/* supervised mode: the connection is Relay Pro's; the requests that would change it answer this */
+static bool refuse_managed(const char *type, obs_data_t *response)
+{
+	if (!ms_managed() || !sv_refused_when_managed(type))
+		return false;
+	obs_data_set_bool(response, "ok", false);
+	obs_data_set_string(response, "error", SV_MANAGED_ERROR);
+	return true;
+}
+
 static void get_relay_status(obs_data_t *request, obs_data_t *response, void *param)
 {
 	(void)request;
@@ -47,6 +59,7 @@ static void get_relay_status(obs_data_t *request, obs_data_t *response, void *pa
 	obs_data_set_string(response, "approveUrl", pairing ? web_link(s.approve_url) : "");
 	obs_data_set_string(response, "profileId", s.profile_id ? s.profile_id : "");
 	obs_data_set_bool(response, "profileLocked", s.profile_locked);
+	obs_data_set_bool(response, "managed", s.managed);
 	obs_data_set_bool(response, "eventsLive", s.events_live);
 
 	/* the profiles, with only what a picker needs */
@@ -72,6 +85,8 @@ static void get_relay_status(obs_data_t *request, obs_data_t *response, void *pa
 static void set_relay_server(obs_data_t *request, obs_data_t *response, void *param)
 {
 	(void)param;
+	if (refuse_managed("SetRelayServer", response))
+		return;
 	const char *server = obs_data_get_string(request, "server");
 	if (!server || !*server || strlen(server) > 512) {
 		obs_data_set_bool(response, "ok", false);
@@ -86,6 +101,8 @@ static void start_relay_pairing(obs_data_t *request, obs_data_t *response, void 
 {
 	(void)request;
 	(void)param;
+	if (refuse_managed("StartRelayPairing", response))
+		return;
 	struct ms_snapshot s = {0};
 	ms_snapshot_get(&s);
 	const bool has_server = s.server && *s.server;
@@ -104,6 +121,8 @@ static void disconnect_relay(obs_data_t *request, obs_data_t *response, void *pa
 {
 	(void)request;
 	(void)param;
+	if (refuse_managed("DisconnectRelay", response))
+		return;
 	ms_disconnect();
 	obs_data_set_bool(response, "ok", true);
 }
@@ -111,6 +130,8 @@ static void disconnect_relay(obs_data_t *request, obs_data_t *response, void *pa
 static void set_relay_profile(obs_data_t *request, obs_data_t *response, void *param)
 {
 	(void)param;
+	if (refuse_managed("SetRelayProfile", response))
+		return;
 	const char *id = obs_data_get_string(request, "profileId");
 	struct ms_snapshot s = {0};
 	ms_snapshot_get(&s);
@@ -142,5 +163,6 @@ bool ws_relay_register(bool (*reg)(const char *type, ws_relay_request_fn fn))
 {
 	return reg("GetRelayStatus", get_relay_status) && reg("SetRelayServer", set_relay_server) &&
 	       reg("StartRelayPairing", start_relay_pairing) && reg("DisconnectRelay", disconnect_relay) &&
-	       reg("SetRelayProfile", set_relay_profile);
+	       reg("SetRelayProfile", set_relay_profile) && reg("SendStreamToRelay", supervised_ws_send_stream) &&
+	       reg("GetSupervisedState", supervised_ws_state);
 }

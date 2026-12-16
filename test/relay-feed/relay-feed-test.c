@@ -137,6 +137,39 @@ static void test_feedback(void)
 	CHECK(!rf_is_feedback("default", &land, "", "landscape"));         /* this OBS sends nowhere */
 }
 
+static void test_rtsp(void)
+{
+	/* no rtspReadUrl: always HLS */
+	CHECK(!rf_use_rtsp(false, 0) && !rf_use_rtsp(false, 7));
+	/* RTSP first, three times; then HLS and RTSP take turns (HLS can say why a feed won't play) */
+	CHECK(rf_use_rtsp(true, 0) && rf_use_rtsp(true, 1) && rf_use_rtsp(true, 2));
+	CHECK(!rf_use_rtsp(true, 3) && rf_use_rtsp(true, 4) && !rf_use_rtsp(true, 5) && rf_use_rtsp(true, 6));
+
+	char shown[256];
+	CHECK(rf_rtsp_check("rtsp://ctdobs:s3cretPass@127.0.0.1:8554/live/show/guest/q7m2x9k4tb", shown,
+			    sizeof(shown)));
+	/* what may be logged: no user info */
+	CHECK(strcmp(shown, "rtsp://127.0.0.1:8554/live/show/guest/q7m2x9k4tb") == 0);
+	CHECK(rf_rtsp_check("rtsp://ctdobs:pw@[::1]:8554/x", shown, sizeof(shown)) &&
+	      strcmp(shown, "rtsp://[::1]:8554/x") == 0);
+	CHECK(rf_rtsp_check("rtsp://127.0.0.1/x", NULL, 0));
+	/* only rtsp://, only 127.0.0.1 or ::1 */
+	CHECK(!rf_rtsp_check("rtsps://ctdobs:pw@127.0.0.1:8554/x", shown, sizeof(shown)) && !shown[0]);
+	CHECK(!rf_rtsp_check("rtmp://127.0.0.1/x", NULL, 0));
+	CHECK(!rf_rtsp_check("srt://127.0.0.1:8890?streamid=read:x", NULL, 0));
+	CHECK(!rf_rtsp_check("rtsp://ctdobs:pw@127.0.0.2:8554/x", NULL, 0));
+	CHECK(!rf_rtsp_check("rtsp://ctdobs:pw@localhost:8554/x", NULL, 0));
+	CHECK(!rf_rtsp_check("rtsp://ctdobs:pw@127.0.0.1.example.com:8554/x", NULL, 0));
+	CHECK(!rf_rtsp_check("rtsp://ctdobs:pw@192.0.2.10:8554/x", NULL, 0));
+	CHECK(!rf_rtsp_check("rtsp://a@b@127.0.0.1:8554/x", NULL, 0));
+	CHECK(!rf_rtsp_check("rtsp://127.0.0.1:85x4/x", NULL, 0));
+	CHECK(!rf_rtsp_check("rtsp://127.0.0.1:/x", NULL, 0));
+	CHECK(!rf_rtsp_check("rtsp://127.0.0.1:8554", NULL, 0)); /* no path */
+	CHECK(!rf_rtsp_check("rtsp://127.0.0.1:8554/x y", NULL, 0));
+	CHECK(!rf_rtsp_check("rtsp://127.0.0.1:8554/x#f", NULL, 0));
+	CHECK(!rf_rtsp_check("", NULL, 0) && !rf_rtsp_check(NULL, NULL, 0));
+}
+
 int main(void)
 {
 	test_parse();
@@ -145,6 +178,7 @@ int main(void)
 	test_wait();
 	test_titles();
 	test_feedback();
+	test_rtsp();
 	if (failures) {
 		fprintf(stderr, "%d check(s) failed\n", failures);
 		return 1;

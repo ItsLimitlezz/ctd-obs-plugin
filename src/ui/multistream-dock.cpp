@@ -47,6 +47,7 @@
 #include "../multistream.h"
 #include "../uplink/uplink.h"
 #include "../obs/servers.h"
+#include "../obs/supervised.h"
 #include "../overlay-scenes.h"
 #include "../relay-encoder.h"
 #include "../show/show.h"
@@ -898,6 +899,12 @@ public:
 							 uiText("Relay.StopStreamingReason"));
 				return;
 			}
+			if (ms_managed()) {
+				/* supervised: Relay's loopback SRT addresses, never RTMP (docs/supervised.md); off this thread */
+				supervised_send_stream_async();
+				action_->setText(uiText("Relay.Managed.SendStream"));
+				return;
+			}
 			wantIngest_ = true;
 			ms_request_ingest();
 			updateRoute();
@@ -1336,8 +1343,19 @@ private:
 			server_->setText(QString::fromUtf8(s.server));
 		/* while paired, the address can't change by accident: leaving the field after a stray keystroke set a new
 		 * server, which unpaired OBS mid-show (Disconnect first, as in Settings) */
-		server_->setReadOnly(s.link != MS_DISCONNECTED);
+		server_->setReadOnly(s.link != MS_DISCONNECTED || s.managed);
 		QString text = QString::fromUtf8(s.message);
+		/* supervised: Relay Pro owns the connection; nothing here pairs, disconnects or shares (read-only line) */
+		if (s.managed) {
+			text = uiText("Relay.Managed") + "\n" + text;
+			/* what Send stream did with each output (an input Relay gives no srtUrl stays unset, with why) */
+			char *outputs = supervised_outputs_line();
+			if (outputs && *outputs)
+				text += "\n" + QString::fromUtf8(outputs);
+			bfree(outputs);
+		}
+		connect_->setVisible(!s.managed);
+		shareObsws_->setEnabled(!s.managed);
 		approveUrl_ = QString::fromUtf8(s.approve_url);
 		const QUrl pairingUrl(approveUrl_);
 		/* the address comes from the server: open a web page only */

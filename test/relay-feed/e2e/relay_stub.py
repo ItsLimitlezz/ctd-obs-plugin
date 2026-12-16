@@ -9,6 +9,12 @@ header (there must be none) and writes them to STATS on exit.
   relay_stub.py PORT DIR TOKEN STATS
 Feeds: /api/v1/profiles/default/guest-feeds/q7m2x9k4tb (plays), .../guest-feeds/c4n8w1p6zd (offline),
 /api/v1/profiles/default/feeds/landscape (HEVC: feed_codec), /api/v1/profiles/default/feeds/vertical (full).
+
+Supervised mode (supervised-e2e.sh, docs/supervised.md): with STUB_ACCEPT_FILE set, it also answers the API calls
+CTD OBS makes over Relay Pro's internal link: GET /api/v1/ (whoami), /profiles (show-a, show-b), /status,
+/profiles/{id}/guest-feeds (q7m2x9k4tb with rtspReadUrl = STUB_RTSP_READ, c4n8w1p6zd without) and
+/profiles/{id}/ingest (srtUrl = STUB_SRT_PUBLISH_<FEED>, null when empty: an input not fed by CTD OBS). Only the token in STUB_ACCEPT_FILE (read at every request,
+as Relay Pro would hold a re-issued one) is accepted; any other gets 401, counted in "unauthorized".
 """
 import json
 import os
@@ -20,7 +26,13 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs
 
 PORT, DIR, TOKEN, STATS = int(sys.argv[1]), sys.argv[2], sys.argv[3], sys.argv[4]
-stats = {"requests": 0, "no_auth": 0, "wrong_token": 0, "segments": 0, "viewers": 0, "query_token": 0}
+stats = {"requests": 0, "no_auth": 0, "wrong_token": 0, "segments": 0, "viewers": 0, "query_token": 0,
+         "unauthorized": 0, "api_ok": 0, "ingest": 0}
+ACCEPT_FILE = os.environ.get("STUB_ACCEPT_FILE")
+RTSP_READ = os.environ.get("STUB_RTSP_READ", "")
+SRT_PUBLISH = {"landscape": os.environ.get("STUB_SRT_PUBLISH_LANDSCAPE", ""),
+               "vertical": os.environ.get("STUB_SRT_PUBLISH_VERTICAL", "")}
+API = re.compile(r"/api/v1/(|profiles|status|profiles/([A-Za-z0-9_-]+)/(guest-feeds|ingest))")
 lock = threading.Lock()
 PLAYING = "/api/v1/profiles/default/guest-feeds/q7m2x9k4tb/"
 
@@ -40,6 +52,55 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    def accepted(self):
+        try:
+            with open(ACCEPT_FILE) as f:
+                return f.read().strip()
+        except OSError:
+            return None
+
+    def api(self, url):
+        """The internal link's API routes (supervised mode); False when the path isn't one of them."""
+        m = API.fullmatch(url.path)
+        if not ACCEPT_FILE or not m:
+            return False
+        want = self.accepted()
+        if not want or self.headers.get("Authorization") != "Bearer " + want:
+            with lock:
+                stats["unauthorized"] += 1
+            self.problem(401, "unauthenticated", "Unknown token")
+            return True
+        with lock:
+            stats["api_ok"] += 1
+        route = m.group(1)
+        if route == "":
+            body = {"token": {"name": "CTD OBS (built in)", "scopes": ["status:read", "chat:read", "ingest:read",
+                    "apps:read", "apps:write", "obs:write", "feeds:watch"]}, "apiRevision": "1.22"}
+        elif route == "profiles":
+            body = {"items": [{"id": "show-a", "name": "Show A"}, {"id": "show-b", "name": "Show B"}]}
+        elif route == "status":
+            body = {"feeds": [{"feed": "landscape", "online": False}, {"feed": "vertical", "online": False}]}
+        elif m.group(3) == "guest-feeds":
+            cam1 = {"slot": "q7m2x9k4tb", "name": "Remote cam 1", "online": True}
+            if RTSP_READ:
+                cam1["rtspReadUrl"] = RTSP_READ
+            body = {"maxSlots": 4, "maxViewers": 2,
+                    "guestFeeds": [cam1, {"slot": "c4n8w1p6zd", "name": "Remote cam 2", "online": False}]}
+        else:
+            with lock:
+                stats["ingest"] += 1
+            body = {"serverUrl": "rtmp://127.0.0.1:1935/live",
+                    "feeds": [{"feed": f, "streamKey": "%s?key=StubKey" % f, "srtUrl": SRT_PUBLISH[f] or None}
+                              for f in ("landscape", "vertical")]}
+        self.send(json.dumps(body).encode(), "application/json")
+        return True
+
+    def do_PUT(self):
+        self.problem(404, "not_found", "Not in this stub")
+
+    def do_POST(self):
+        self.problem(404, "not_found", "Not in this stub")
+
     def do_GET(self):
         url = urlparse(self.path)
         query = parse_qs(url.query)
@@ -49,6 +110,8 @@ class Handler(BaseHTTPRequestHandler):
                 stats["query_token"] += 1
         if "access_token" in query:
             return self.problem(400, "invalid", "?access_token= is refused here")
+        if self.api(url):
+            return
         if self.headers.get("Authorization") != "Bearer " + TOKEN:
             wrong = self.headers.get("Authorization", "").startswith("Bearer ")
             with lock:
