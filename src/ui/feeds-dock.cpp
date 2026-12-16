@@ -26,6 +26,7 @@
 #include <QHeaderView>
 #include <QHideEvent>
 #include <QShowEvent>
+#include <QSignalBlocker>
 #include <QLabel>
 #include <QMenu>
 #include <QPainter>
@@ -57,6 +58,7 @@
 #include "../obs/issues.h"
 #include "../obs/relay-feed-core.h"
 #include "../obs/sync-groups.h"
+#include "../sync/sync-plan.h"
 #include "../obs/servers.h"
 #include "icons.hpp"
 #include "../obs/ctd-settings.h"
@@ -372,6 +374,77 @@ public:
 		layout->addWidget(sync_);
 		syncLabel_->hide();
 		sync_->hide();
+
+		/* F6 (docs/timecode-sync.md): the selected group's Auto-sync and Sync all, local members, nudges */
+		syncControls_ = new QWidget(this);
+		auto *controls = new QHBoxLayout(syncControls_);
+		controls->setContentsMargins(0, 0, 0, 0);
+		autoSync_ = new QCheckBox(uiText("Feeds.Sync.AutoSync"), syncControls_);
+		autoSync_->setToolTip(uiText("Feeds.Sync.AutoSync.Tooltip"));
+		syncAll_ = new QPushButton(uiText("Feeds.Sync.SyncAll"), syncControls_);
+		syncAll_->setToolTip(uiText("Feeds.Sync.SyncAll.Tooltip"));
+		addLocal_ = new QPushButton(uiText("Feeds.Sync.AddSource"), syncControls_);
+		addLocal_->setToolTip(uiText("Feeds.Sync.AddSource.Tooltip"));
+		removeLocal_ = new QPushButton(uiText("Feeds.Sync.Remove"), syncControls_);
+		nudgeMinus_ = new QPushButton(QString::fromUtf8("−"), syncControls_);
+		nudgePlus_ = new QPushButton("+", syncControls_);
+		nudgeMinus_->setToolTip(uiText("Feeds.Sync.Nudge.Tooltip"));
+		nudgePlus_->setToolTip(uiText("Feeds.Sync.Nudge.Tooltip"));
+		nudgeMinus_->setFixedWidth(28);
+		nudgePlus_->setFixedWidth(28);
+		nudgeLabel_ = new QLabel(syncControls_);
+		controls->addWidget(autoSync_);
+		controls->addWidget(syncAll_);
+		controls->addStretch(1);
+		controls->addWidget(addLocal_);
+		controls->addWidget(removeLocal_);
+		controls->addWidget(nudgeMinus_);
+		controls->addWidget(nudgeLabel_);
+		controls->addWidget(nudgePlus_);
+		layout->addWidget(syncControls_);
+		syncControls_->hide();
+		connect(autoSync_, &QCheckBox::clicked, this, [this](bool on) {
+			const QString group = selectedGroup();
+			if (!group.isEmpty())
+				sync_groups_set_auto(group.toUtf8().constData(), on);
+			showSyncGroups();
+		});
+		connect(syncAll_, &QPushButton::clicked, this, [this] {
+			const QString group = selectedGroup();
+			if (!group.isEmpty())
+				sync_groups_sync_now(group.toUtf8().constData());
+		});
+		connect(addLocal_, &QPushButton::clicked, this, [this] { addLocalMember(); });
+		connect(removeLocal_, &QPushButton::clicked, this, [this] {
+			const QString source = selectedLocal();
+			if (!source.isEmpty())
+				sync_groups_remove_local(source.toUtf8().constData());
+			showSyncGroups();
+		});
+		connect(nudgeMinus_, &QPushButton::clicked, this, [this] { nudgeSelected(-1); });
+		connect(nudgePlus_, &QPushButton::clicked, this, [this] { nudgeSelected(1); });
+		connect(sync_, &QTreeWidget::itemSelectionChanged, this, [this] { updateSyncControls(); });
+
+		/* F6: CTD Relay's feed timing (API §19), read-only, asked for only while this panel shows */
+		timingLabel_ = ctd::eyebrow(uiText("Feeds.Timing"), this);
+		layout->addWidget(timingLabel_);
+		timing_ = new QTreeWidget(this);
+		timing_->setColumnCount(6);
+		timing_->setHeaderLabels({uiText("Feeds.Timing.Column.Feed"), uiText("Feeds.Timing.Column.Online"),
+					  uiText("Feeds.Timing.Column.Transit"), uiText("Feeds.Timing.Column.Jitter"),
+					  uiText("Feeds.Timing.Column.Fps"), uiText("Feeds.Timing.Column.Timecode")});
+		timing_->setRootIsDecorated(false);
+		timing_->setMaximumHeight(110);
+		timing_->header()->setStretchLastSection(false);
+		timing_->header()->setSectionResizeMode(0, QHeaderView::Stretch);
+		timing_->header()->setFont(ctd::font(ctd::Face::Mono, 10, QFont::Bold, true, 1.0));
+		layout->addWidget(timing_);
+		timingNote_ = new QLabel(this);
+		timingNote_->setWordWrap(true);
+		layout->addWidget(timingNote_);
+		timingLabel_->hide();
+		timing_->hide();
+		timingNote_->hide();
 		auto *syncTimer = new QTimer(this);
 		connect(syncTimer, &QTimer::timeout, this, [this] { showSyncGroups(); });
 		syncTimer->start(500);
@@ -492,6 +565,7 @@ private:
 	{
 		QWidget::hideEvent(event);
 		updatePoller();
+		ms_set_timing_interest(MS_TIMING_WANT_DOCK, false); /* F6: CTD Relay measures only while asked */
 	}
 
 	/* ------------------------------------------------------- H13 auto-add -- */
@@ -959,53 +1033,274 @@ private:
 		}).detach();
 	}
 
-	/* S15: rebuilt twice a second; the groups stay expanded */
+	/* S15, F6: rebuilt twice a second; the groups stay expanded and the selection is kept */
 	void showSyncGroups()
 	{
-		if (!isVisible())
+		if (!isVisible()) {
+			ms_set_timing_interest(MS_TIMING_WANT_DOCK, false);
 			return;
+		}
 		std::vector<struct ctd_sync_group_view> groups(16);
 		const size_t count = sync_groups_snapshot(groups.data(), groups.size());
 		syncLabel_->setVisible(count > 0);
 		sync_->setVisible(count > 0);
+		syncControls_->setVisible(count > 0);
+		/* feed timing only while the panel shows: asking is what makes CTD Relay measure */
+		ms_set_timing_interest(MS_TIMING_WANT_DOCK, count > 0);
+		showTiming(count > 0);
 		if (!count) {
 			sync_->clear();
+			syncGroups_.clear();
 			return;
 		}
+		/* the selection, by group and source name, survives the rebuild */
+		QString pickedGroup, pickedSource;
+		if (QTreeWidgetItem *item = sync_->currentItem()) {
+			pickedGroup = item->data(0, Qt::UserRole).toString();
+			pickedSource = item->data(0, Qt::UserRole + 1).toString();
+		}
+		syncGroups_.assign(groups.begin(), groups.begin() + (long)count);
+		const QSignalBlocker blocker(sync_);
 		sync_->clear();
+		QTreeWidgetItem *reselect = nullptr;
 		for (size_t g = 0; g < count; g++) {
 			const struct ctd_sync_group_view &v = groups[g];
 			auto *top = new QTreeWidgetItem(sync_);
-			top->setText(0, QString::fromUtf8(v.name));
+			const QString groupName = QString::fromUtf8(v.name);
+			top->setText(0, groupName);
+			top->setData(0, Qt::UserRole, groupName);
 			bool lost = false, locked = true;
 			for (int m = 0; m < v.count; m++) {
+				if (v.members[m].kind == SYNC_KIND_LOCAL)
+					continue;
 				lost |= sync_state_lost(v.members[m].state);
 				locked &= v.members[m].state == SYNC_LOCKED;
 			}
-			top->setText(1, uiText(lost     ? "Feeds.Sync.Lost"
+			QString state = uiText(lost     ? "Feeds.Sync.Lost"
 					       : locked ? "Feeds.Sync.Locked"
-							: "Feeds.Sync.Working"));
+							: "Feeds.Sync.Working");
+			if (v.pending)
+				state += " · " + uiText("Feeds.Sync.Pending").arg(v.pending);
+			top->setText(1, state);
 			top->setText(2, v.mode == SYNC_FIXED_LATENCY
 						? uiText("Feeds.Sync.Fixed").arg(v.fixed_latency_ms)
 						: uiText("Feeds.Sync.AlignToSlowest"));
+			top->setText(3, v.auto_sync ? uiText("Feeds.Sync.AutoOn") : QString());
 			top->setText(4, uiText("Feeds.Sync.Max").arg(v.max_delay_ms));
 			if (lost)
 				top->setForeground(1, ctd::magenta());
+			else if (v.pending)
+				top->setForeground(1, ctd::cyan());
+			if (pickedSource.isEmpty() && groupName == pickedGroup)
+				reselect = top;
 			for (int m = 0; m < v.count; m++) {
 				const struct ctd_sync_member_view &mv = v.members[m];
+				const bool local = mv.kind == SYNC_KIND_LOCAL;
 				auto *item = new QTreeWidgetItem(top);
-				item->setText(0, QString::fromUtf8(mv.source) +
-							 (mv.reference ? " " + uiText("Feeds.Sync.Reference")
-								       : QString()));
-				item->setText(1, sync_state_name(mv.state));
-				item->setText(2, mv.timecode[0] ? QString::fromUtf8(mv.timecode) : QString("—"));
-				item->setText(3, uiText("Common.Ms").arg(mv.offset_ms, 0, 'f', 0));
-				item->setText(4, uiText("Common.Ms").arg(mv.delay_ms, 0, 'f', 0));
-				if (sync_state_lost(mv.state))
+				const QString source = QString::fromUtf8(mv.source);
+				item->setData(0, Qt::UserRole, groupName);
+				item->setData(0, Qt::UserRole + 1, source);
+				item->setData(0, Qt::UserRole + 2, local);
+				item->setText(
+					0, source + (mv.reference ? " " + uiText("Feeds.Sync.Reference") : QString()) +
+						   (local ? " " + uiText("Feeds.Sync.LocalTag") : QString()));
+				const QString why = reasonText(mv.reason);
+				item->setText(1, local ? why : sync_state_name(mv.state));
+				item->setToolTip(1, why.isEmpty() ? QString() : why);
+				if (!local && !why.isEmpty())
+					item->setToolTip(0, why);
+				item->setText(2, local            ? uiText("Feeds.Sync.Nudge").arg(mv.nudge_ms)
+						 : mv.timecode[0] ? QString::fromUtf8(mv.timecode)
+								  : QString("—"));
+				item->setText(3,
+					      local ? QString("—") : uiText("Common.Ms").arg(mv.offset_ms, 0, 'f', 0));
+				QString delay = uiText("Common.Ms").arg(mv.delay_ms, 0, 'f', 0);
+				if (mv.pending)
+					delay += QString::fromUtf8(" → ") + uiText("Common.Ms").arg(mv.pending_ms);
+				if (mv.at_limit)
+					delay += " " + uiText("Feeds.Sync.AtLimit");
+				item->setText(4, delay);
+				if (sync_state_lost(mv.state) || mv.at_limit)
 					item->setForeground(1, ctd::magenta());
+				if (mv.pending)
+					item->setForeground(4, ctd::cyan());
+				if (groupName == pickedGroup && source == pickedSource)
+					reselect = item;
 			}
 			top->setExpanded(true);
 		}
+		if (!reselect)
+			reselect = sync_->topLevelItem(0);
+		sync_->setCurrentItem(reselect);
+		updateSyncControls();
+	}
+
+	/* why a member isn't measured, for people (sync-plan.h) */
+	static QString reasonText(enum sync_reason reason)
+	{
+		switch (reason) {
+		case SYNC_REASON_LOCAL_LINE:
+			return uiText("Feeds.Sync.Reason.Local");
+		case SYNC_REASON_LOCAL_BY_HAND:
+			return uiText("Feeds.Sync.Reason.ByHand");
+		case SYNC_REASON_TIMECODE_OFF:
+			return uiText("Feeds.Sync.Reason.TimecodeOff");
+		case SYNC_REASON_NO_TIMECODE:
+			return uiText("Feeds.Sync.Reason.NoTimecode");
+		case SYNC_REASON_RELAY_SEES_NONE:
+			return uiText("Feeds.Sync.Reason.RelaySeesNone");
+		case SYNC_REASON_RELAY_SEES_SEI:
+			return uiText("Feeds.Sync.Reason.RelaySeesSei");
+		case SYNC_REASON_FEED_OFFLINE:
+			return uiText("Feeds.Sync.Reason.FeedOffline");
+		case SYNC_REASON_NONE:
+			break;
+		}
+		return QString();
+	}
+
+	/* the group the selection is in, and the selected local member's name (empty when not a local member) */
+	QString selectedGroup() const
+	{
+		QTreeWidgetItem *item = sync_->currentItem();
+		return item ? item->data(0, Qt::UserRole).toString() : QString();
+	}
+
+	QString selectedLocal() const
+	{
+		QTreeWidgetItem *item = sync_->currentItem();
+		return item && item->data(0, Qt::UserRole + 2).toBool() ? item->data(0, Qt::UserRole + 1).toString()
+									: QString();
+	}
+
+	const struct ctd_sync_group_view *groupView(const QString &name) const
+	{
+		for (const auto &v : syncGroups_)
+			if (QString::fromUtf8(v.name) == name)
+				return &v;
+		return nullptr;
+	}
+
+	void updateSyncControls()
+	{
+		const struct ctd_sync_group_view *v = groupView(selectedGroup());
+		autoSync_->setEnabled(v != nullptr);
+		autoSync_->setChecked(v && v->auto_sync);
+		syncAll_->setEnabled(v && v->pending > 0);
+		syncAll_->setText(v && v->pending ? uiText("Feeds.Sync.SyncAllCount").arg(v->pending)
+						  : uiText("Feeds.Sync.SyncAll"));
+		addLocal_->setEnabled(v != nullptr);
+		const QString local = selectedLocal();
+		const struct ctd_sync_member_view *member = nullptr;
+		for (int m = 0; v && m < v->count; m++)
+			if (v->members[m].kind == SYNC_KIND_LOCAL && QString::fromUtf8(v->members[m].source) == local)
+				member = &v->members[m];
+		removeLocal_->setVisible(member != nullptr);
+		nudgeMinus_->setVisible(member != nullptr);
+		nudgePlus_->setVisible(member != nullptr);
+		nudgeLabel_->setVisible(member != nullptr);
+		if (member)
+			nudgeLabel_->setText(uiText("Feeds.Sync.Nudge").arg(member->nudge_ms));
+	}
+
+	void nudgeSelected(int direction)
+	{
+		const struct ctd_sync_group_view *v = groupView(selectedGroup());
+		const QString local = selectedLocal();
+		for (int m = 0; v && m < v->count; m++) {
+			const struct ctd_sync_member_view &mv = v->members[m];
+			if (mv.kind != SYNC_KIND_LOCAL || QString::fromUtf8(mv.source) != local)
+				continue;
+			const int step = mv.nudge_step > 0 ? mv.nudge_step : 10;
+			sync_groups_nudge(local.toUtf8().constData(), mv.nudge_ms + direction * step);
+			break;
+		}
+		showSyncGroups();
+	}
+
+	/* "Add source…": the scene collection's other sources with a picture or sound */
+	void addLocalMember()
+	{
+		const QString group = selectedGroup();
+		if (group.isEmpty())
+			return;
+		char *names = sync_groups_local_candidates();
+		const QStringList list = QString::fromUtf8(names).split('\n', Qt::SkipEmptyParts);
+		bfree(names);
+		QMenu menu(this);
+		if (list.isEmpty())
+			menu.addAction(uiText("Feeds.Sync.AddSource.None"))->setEnabled(false);
+		for (const QString &name : list) {
+			menu.addAction(name, [this, group, name] {
+				char error[256] = "";
+				if (!sync_groups_add_local(group.toUtf8().constData(), name.toUtf8().constData(), error,
+							   sizeof(error)))
+					QMessageBox::warning(this, uiText("Feeds.Sync.AddSource"),
+							     QString::fromUtf8(error));
+				showSyncGroups();
+			});
+		}
+		menu.exec(addLocal_->mapToGlobal(QPoint(0, addLocal_->height())));
+	}
+
+	/* F6: CTD Relay's feed timing for the dock's profile, or why there is none */
+	void showTiming(bool shown)
+	{
+		timingLabel_->setVisible(shown);
+		if (!shown) {
+			timing_->hide();
+			timingNote_->hide();
+			return;
+		}
+		auto *t = static_cast<struct relay_timing *>(bzalloc(sizeof(struct relay_timing)));
+		enum ms_timing_status status;
+		char profile[64];
+		ms_feed_timing(t, &status, profile, sizeof(profile));
+		QString note;
+		switch (status) {
+		case MS_TIMING_IDLE:
+			note = uiText("Feeds.Timing.Waiting");
+			break;
+		case MS_TIMING_NOT_CONNECTED:
+			note = uiText("Feeds.Timing.NotConnected");
+			break;
+		case MS_TIMING_OLD_RELAY:
+			note = uiText("Feeds.Timing.OldRelay");
+			break;
+		case MS_TIMING_NO_SCOPE:
+			note = uiText("Feeds.Timing.NoScope");
+			break;
+		case MS_TIMING_FAILED:
+			note = uiText("Feeds.Timing.Failed");
+			break;
+		case MS_TIMING_OK:
+			if (!t->enabled)
+				note = uiText("Feeds.Timing.Off");
+			break;
+		}
+		const bool table = status == MS_TIMING_OK && t->enabled;
+		timing_->setVisible(table);
+		timingNote_->setVisible(!note.isEmpty());
+		timingNote_->setText(note);
+		if (table) {
+			timing_->clear();
+			for (int i = 0; i < t->count; i++) {
+				const struct relay_feed_timing &f = t->feeds[i];
+				auto *item = new QTreeWidgetItem(timing_);
+				item->setText(0, f.name[0] ? QString::fromUtf8(f.name) : QString::fromUtf8(f.id));
+				item->setText(1, uiText(f.online ? "Feeds.Timing.Yes" : "Feeds.Timing.No"));
+				const bool numbers = f.has_numbers;
+				item->setText(2, numbers ? uiText("Common.Ms").arg(f.transit_ms, 0, 'f', 0)
+							 : QString("—"));
+				item->setText(3,
+					      numbers ? uiText("Common.Ms").arg(f.jitter_ms, 0, 'f', 1) : QString("—"));
+				item->setText(4, numbers ? QString::number(f.fps, 'f', 2) : QString("—"));
+				item->setText(5, f.timecode[0] ? QString::fromUtf8(f.timecode) : QString("—"));
+				if (!f.online)
+					item->setForeground(1, ctd::inkMuted());
+			}
+		}
+		bfree(t);
 	}
 
 	/* D2: the issues panel, newest first */
@@ -1741,6 +2036,19 @@ private:
 	QListWidget *issues_;
 	QLabel *syncLabel_;
 	QTreeWidget *sync_;
+	/* F6 */
+	QWidget *syncControls_;
+	QCheckBox *autoSync_;
+	QPushButton *syncAll_;
+	QPushButton *addLocal_;
+	QPushButton *removeLocal_;
+	QPushButton *nudgeMinus_;
+	QPushButton *nudgePlus_;
+	QLabel *nudgeLabel_;
+	QLabel *timingLabel_;
+	QTreeWidget *timing_;
+	QLabel *timingNote_;
+	std::vector<struct ctd_sync_group_view> syncGroups_;
 	std::map<std::string, std::deque<double>> history_;
 	std::map<std::string, InObs> inObs_;
 	std::vector<std::string> live_;

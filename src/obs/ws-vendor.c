@@ -15,6 +15,7 @@
 #include "obs-watch.h"
 #include "webhook.h"
 #include "../api/poller.h"
+#include "../multistream.h"
 
 #include <obs-module.h>
 #include <obs-frontend-api.h>
@@ -330,6 +331,9 @@ static void get_sync_groups(obs_data_t *request, obs_data_t *response, void *par
 		obs_data_set_string(group, "mode", v->mode == SYNC_FIXED_LATENCY ? "fixed" : "align");
 		obs_data_set_int(group, "maxDelayMs", v->max_delay_ms);
 		obs_data_set_int(group, "fixedLatencyMs", v->fixed_latency_ms);
+		obs_data_set_bool(group, "autoSync", v->auto_sync);
+		obs_data_set_bool(group, "live", v->live);
+		obs_data_set_int(group, "pending", v->pending);
 		obs_data_array_t *members = obs_data_array_create();
 		for (int m = 0; m < v->count; m++) {
 			const struct ctd_sync_member_view *mv = &v->members[m];
@@ -341,6 +345,15 @@ static void get_sync_groups(obs_data_t *request, obs_data_t *response, void *par
 			obs_data_set_double(member, "offsetMs", mv->offset_ms);
 			obs_data_set_double(member, "delayMs", mv->delay_ms);
 			obs_data_set_bool(member, "reference", mv->reference);
+			/* F6 */
+			obs_data_set_string(member, "kind", mv->kind == SYNC_KIND_LOCAL ? "local" : "timecode");
+			if (mv->pending)
+				obs_data_set_int(member, "pendingDelayMs", mv->pending_ms);
+			if (mv->kind == SYNC_KIND_LOCAL) {
+				obs_data_set_int(member, "nudgeMs", mv->nudge_ms);
+				obs_data_set_bool(member, "atLimit", mv->at_limit);
+			}
+			obs_data_set_string(member, "reason", sync_reason_name(mv->reason));
 			obs_data_array_push_back(members, member);
 			obs_data_release(member);
 		}
@@ -364,8 +377,9 @@ static void set_sync_group(obs_data_t *request, obs_data_t *response, void *para
 	const char *error = NULL;
 	if (*source_name) {
 		obs_source_t *source = obs_get_source_by_name(source_name);
-		if (!source || !is_ctd_source(source)) {
-			error = "no such CTD source";
+		const char *id = source ? obs_source_get_unversioned_id(source) : NULL;
+		if (!source || !(is_ctd_source(source) || (id && strcmp(id, "ctd_relay_feed_source") == 0))) {
+			error = "no such CTD source (for any other source, AddSyncSource)";
 		} else if (strlen(group) >= 64) {
 			error = "a group name is under 64 characters";
 		} else {
@@ -379,6 +393,9 @@ static void set_sync_group(obs_data_t *request, obs_data_t *response, void *para
 	const bool settings = obs_data_has_user_value(request, "mode") ||
 			      obs_data_has_user_value(request, "maxDelayMs") ||
 			      obs_data_has_user_value(request, "fixedLatencyMs");
+	const bool auto_setting = obs_data_has_user_value(request, "autoSync");
+	if (!error && auto_setting && (!*group || !sync_groups_set_auto(group, obs_data_get_bool(request, "autoSync"))))
+		error = "name the group (under 64 characters)";
 	if (!error && settings) {
 		const char *mode = obs_data_get_string(request, "mode");
 		const int mode_value = !*mode                       ? -1
@@ -393,11 +410,87 @@ static void set_sync_group(obs_data_t *request, obs_data_t *response, void *para
 		if (!*group || !sync_groups_configure(group, mode_value, max, fixed))
 			error = "name the group (under 64 characters)";
 	}
-	if (!error && !*source_name && !settings)
+	if (!error && !*source_name && !settings && !auto_setting)
 		error = "give a sourceName and group, or a group and its settings";
 	obs_data_set_bool(response, "ok", !error);
 	if (error)
 		obs_data_set_string(response, "error", error);
+}
+
+/* F6 (docs/timecode-sync.md). SyncGroupNow {group}: Sync all. AddSyncSource {group, sourceName}: a local member.
+ * RemoveSyncSource {sourceName}. NudgeSyncSource {sourceName, nudgeMs}: a local member's nudge, absolute. */
+static void reply(obs_data_t *response, bool ok, const char *error)
+{
+	obs_data_set_bool(response, "ok", ok);
+	if (!ok && error)
+		obs_data_set_string(response, "error", error);
+}
+
+static void sync_group_now(obs_data_t *request, obs_data_t *response, void *param)
+{
+	UNUSED_PARAMETER(param);
+	reply(response, sync_groups_sync_now(obs_data_get_string(request, "group")), "no such sync group");
+}
+
+static void add_sync_source(obs_data_t *request, obs_data_t *response, void *param)
+{
+	UNUSED_PARAMETER(param);
+	char error[256] = "";
+	const bool ok = sync_groups_add_local(obs_data_get_string(request, "group"),
+					      obs_data_get_string(request, "sourceName"), error, sizeof(error));
+	reply(response, ok, error);
+}
+
+static void remove_sync_source(obs_data_t *request, obs_data_t *response, void *param)
+{
+	UNUSED_PARAMETER(param);
+	reply(response, sync_groups_remove_local(obs_data_get_string(request, "sourceName")),
+	      "not a local member of a sync group");
+}
+
+static void nudge_sync_source(obs_data_t *request, obs_data_t *response, void *param)
+{
+	UNUSED_PARAMETER(param);
+	reply(response,
+	      sync_groups_nudge(obs_data_get_string(request, "sourceName"), (int)obs_data_get_int(request, "nudgeMs")),
+	      "not a local member of a sync group");
+}
+
+/* GetFeedTiming: the last CTD Relay feed timing read (Relay API §19), or why there is none */
+static void get_feed_timing(obs_data_t *request, obs_data_t *response, void *param)
+{
+	UNUSED_PARAMETER(request);
+	UNUSED_PARAMETER(param);
+	struct relay_timing *t = bzalloc(sizeof(*t));
+	enum ms_timing_status status;
+	char profile[64];
+	ms_feed_timing(t, &status, profile, sizeof(profile));
+	static const char *names[] = {"idle", "ok", "not-connected", "old-relay", "no-scope", "failed"};
+	obs_data_set_string(response, "status", (unsigned)status < 6 ? names[status] : "failed");
+	obs_data_set_string(response, "profileId", profile);
+	obs_data_array_t *feeds = obs_data_array_create();
+	if (status == MS_TIMING_OK) {
+		obs_data_set_bool(response, "enabled", t->enabled);
+		for (int i = 0; i < t->count; i++) {
+			const struct relay_feed_timing *f = &t->feeds[i];
+			obs_data_t *feed = obs_data_create();
+			obs_data_set_string(feed, "id", f->id);
+			obs_data_set_string(feed, "name", f->name);
+			obs_data_set_bool(feed, "online", f->online);
+			obs_data_set_bool(feed, "measuring", f->measuring);
+			if (f->has_numbers) {
+				obs_data_set_double(feed, "transitMs", f->transit_ms);
+				obs_data_set_double(feed, "jitterMs", f->jitter_ms);
+				obs_data_set_double(feed, "fps", f->fps);
+			}
+			obs_data_set_string(feed, "sourceTimecode", f->timecode);
+			obs_data_array_push_back(feeds, feed);
+			obs_data_release(feed);
+		}
+	}
+	obs_data_set_array(response, "feeds", feeds);
+	obs_data_array_release(feeds);
+	bfree(t);
 }
 
 /* GetProgramScenes: every canvas's program scene ("landscape", "vertical" for Aitum's), for overlays that follow it */
@@ -666,7 +759,11 @@ void ws_vendor_register(void)
 			register_request("AddFeedToScene", add_feed_to_scene) &&
 			register_request("ApplySyncCheck", apply_sync_check) &&
 			register_request("SetSyncGroup", set_sync_group) && register_request("GetIssues", get_issues) &&
-			register_request("ApplyFix", apply_fix) &&
+			register_request("SyncGroupNow", sync_group_now) &&
+			register_request("AddSyncSource", add_sync_source) &&
+			register_request("RemoveSyncSource", remove_sync_source) &&
+			register_request("NudgeSyncSource", nudge_sync_source) &&
+			register_request("GetFeedTiming", get_feed_timing) && register_request("ApplyFix", apply_fix) &&
 			register_request("KeepScenesLive", keep_scenes_live) &&
 			register_request("ReleaseScenesLive", release_scenes_live) &&
 			register_request("GetKeepScenesLive", get_keep_scenes_live);

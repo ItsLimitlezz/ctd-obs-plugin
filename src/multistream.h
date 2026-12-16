@@ -195,6 +195,28 @@ void ms_set_share_obs_websocket(bool on);
  * with the hub's clock. data is copied. Dropped quietly while not connected or without the obs:write scope. */
 void ms_post_event(const char *type, obs_data_t *data);
 
+/* ---- CTD Relay feed timing (API §19, v1.18; F6 docs/timecode-sync.md): read-only ---- */
+
+struct relay_timing; /* src/sync/sync-plan.h */
+
+enum ms_timing_status {
+	MS_TIMING_IDLE,          /* nobody asked, or not read yet */
+	MS_TIMING_OK,            /* the last read worked */
+	MS_TIMING_NOT_CONNECTED, /* not paired, or no profile chosen */
+	MS_TIMING_OLD_RELAY,     /* 404: a CTD Relay before API 1.18 */
+	MS_TIMING_NO_SCOPE,      /* 403 missing_scope (status:read) */
+	MS_TIMING_FAILED,        /* no answer, or one that isn't feed timing */
+};
+
+/* who wants feed timing: the Feeds dock's sync panel, or the sync groups (a member plays a Relay feed). The profile is
+ * read every 2 s while anyone wants it; asking is what makes Relay measure (§19.1), so nothing is asked otherwise. */
+#define MS_TIMING_WANT_DOCK 1u
+#define MS_TIMING_WANT_SYNC 2u
+void ms_set_timing_interest(unsigned who, bool on);
+/* The last read (out may be NULL), its status and the profile it is for (profile_id may be NULL). Returns a counter
+ * that goes up with every read, so callers can skip copying when nothing changed. */
+uint64_t ms_feed_timing(struct relay_timing *out, enum ms_timing_status *status, char *profile_id, size_t size);
+
 #ifdef __cplusplus
 }
 #endif

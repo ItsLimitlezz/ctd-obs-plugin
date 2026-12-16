@@ -53,8 +53,9 @@ sources; the result is held between 0 and the group's max delay. Fine-tune by ey
 How the delay is applied (never by re-encoding):
 
 - **Sound:** the source's own **sync offset** (Advanced Audio Properties). CTD keeps the offset the user had as the
-  base, adds the group delay to it, and puts the base back when the source leaves the group or the plugin unloads.
-  The base is saved in `sync-groups.json`, so a crash can't lose it.
+  base, adds the group delay to it, and puts the base back when the source leaves the group. The base is saved in
+  `sync-groups.json`, so quitting OBS (or a crash) doesn't lose it: the offset and the filter are saved with the scene
+  collection, and the next start carries on from them.
 - **Picture:** a filter CTD adds and names **"CTD sync delay"**: OBS's *Video Delay (Async)* on a source with async
   video (capture devices, media, CTD sources), up to 20 000 ms; OBS's *Render Delay* on any other video source (screen
   capture, browser, images), which OBS limits to 500 ms. A delay past what the filter allows is held at its limit and
@@ -118,7 +119,7 @@ The **CTD Relay · Feeds** dock's sync panel (S15), extended:
 | `NudgeSyncSource {sourceName, nudgeMs}` | a local member's nudge, absolute |
 | `GetFeedTiming` | the last feed timing read from CTD Relay, or why there is none |
 
-`SyncStatusChanged` gains `pendingDelayMs`.
+`SyncStatusChanged` gains `pendingDelayMs` (present only while a new delay waits).
 
 ## Limits
 

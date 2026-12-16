@@ -7,6 +7,7 @@
 #include "obsws-config.h"
 #include "uplink/uplink.h"
 #include "uplink/uplink-core.h"
+#include "sync/sync-plan.h"
 #include "show/library-mirror.h"
 #include "obs/ctd-settings.h"
 #include "show/json.h"
@@ -207,6 +208,13 @@ static struct {
 	bool refresh_requested;
 	bool reset_requested; /* the server or profile changed: start over */
 	uint64_t seq;
+
+	/* F6: CTD Relay feed timing (API §19), read-only, only while someone wants it (docs/timecode-sync.md) */
+	unsigned timing_interest; /* MS_TIMING_WANT_* */
+	struct relay_timing *timing;
+	enum ms_timing_status timing_status;
+	char timing_profile[64];
+	uint64_t timing_seq;
 } ms;
 
 /* ------------------------------------------------------------- helpers --- */
@@ -1132,6 +1140,77 @@ static void set_guest_list(const char *profile, obs_data_t *list)
 	release_data(&ms.guest_feeds);
 	ms.guest_feeds = copy;
 	ms.seq++;
+}
+
+/* F6: GET /profiles/{id}/timing (§19). Asking is what makes Relay measure the profile's feeds for the next 30 s. */
+static void set_timing_status(enum ms_timing_status status, const char *profile, const struct relay_timing *timing)
+{
+	pthread_mutex_lock(&ms.mutex);
+	if (!ms.timing)
+		ms.timing = bzalloc(sizeof(*ms.timing));
+	if (timing)
+		*ms.timing = *timing;
+	else
+		memset(ms.timing, 0, sizeof(*ms.timing));
+	ms.timing_status = status;
+	snprintf(ms.timing_profile, sizeof(ms.timing_profile), "%s", profile ? profile : "");
+	ms.timing_seq++;
+	pthread_mutex_unlock(&ms.mutex);
+}
+
+static void fetch_timing(const char *base, const char *token, const char *profile)
+{
+	struct dstr url = {0};
+	dstr_printf(&url, "%s/profiles/%s/timing", base, profile);
+	struct http_call c = {.method = "GET", .url = url.array, .bearer = token, .interrupt = interrupt_cb};
+	char *text = NULL;
+	const enum http_status status = http_call_text(&c, &text);
+	dstr_free(&url);
+	struct relay_timing *t = bzalloc(sizeof(*t));
+	enum ms_timing_status result = MS_TIMING_FAILED;
+	if (status == HTTP_OK)
+		result = text && relay_timing_parse(text, strlen(text), t) ? MS_TIMING_OK : MS_TIMING_FAILED;
+	else if (status == HTTP_NOT_FOUND)
+		/* the route itself (a Relay before 1.18), not a profile that went away */
+		result = text && strstr(text, "unknown_profile") ? MS_TIMING_FAILED : MS_TIMING_OLD_RELAY;
+	else if (status == HTTP_FORBIDDEN)
+		result = text && strstr(text, "missing_scope") ? MS_TIMING_NO_SCOPE : MS_TIMING_FAILED;
+	bfree(text);
+	pthread_mutex_lock(&ms.mutex);
+	const bool current = same(ms.token, token);
+	pthread_mutex_unlock(&ms.mutex);
+	if (current)
+		set_timing_status(result, profile, result == MS_TIMING_OK ? t : NULL);
+	bfree(t);
+}
+
+void ms_set_timing_interest(unsigned who, bool on)
+{
+	pthread_mutex_lock(&ms.mutex);
+	const unsigned before = ms.timing_interest;
+	ms.timing_interest = on ? before | who : before & ~who;
+	const bool woke = !before && ms.timing_interest;
+	pthread_mutex_unlock(&ms.mutex);
+	if (woke && os_atomic_load_bool(&ms.alive))
+		os_event_signal(ms.wake);
+}
+
+uint64_t ms_feed_timing(struct relay_timing *out, enum ms_timing_status *status, char *profile_id, size_t size)
+{
+	pthread_mutex_lock(&ms.mutex);
+	if (out) {
+		if (ms.timing)
+			*out = *ms.timing;
+		else
+			memset(out, 0, sizeof(*out));
+	}
+	if (status)
+		*status = ms.timing_status;
+	if (profile_id && size)
+		snprintf(profile_id, size, "%s", ms.timing_profile);
+	const uint64_t seq = ms.timing_seq;
+	pthread_mutex_unlock(&ms.mutex);
+	return seq;
 }
 
 /* GET /profiles/{id}/guest-feeds into ms.guest_feeds[id]. A 404 (a CTD Relay before 0.2.90, or no such profile) and a
@@ -2133,6 +2212,7 @@ static void *ms_thread(void *unused)
 	uint64_t next_obsws_check = 0, next_obsws_send = 0; /* v1.6: every 30 s for changes, every 5 min anyway */
 	uint64_t next_release = 0;
 	uint64_t next_guest_feeds = 0, next_whoami = 0, next_upgrade_poll = 0;
+	uint64_t next_timing = 0;    /* F6 */
 	bool registered = false;     /* this connection's latest definite registration answer (heartbeat) was yes */
 	bool obsws_server_on = true; /* OBS's WebSocket server is on (read every 30 s while shared) */
 	uint64_t next_obsws_on_check = 0;
@@ -2158,6 +2238,8 @@ static void *ms_thread(void *unused)
 		const bool pairing_requested = ms.pairing_requested;
 		const int pairing_interval = ms.pairing_interval_s;
 		const bool refresh = ms.refresh_requested || ms.reset_requested;
+		const bool timing_wanted = ms.timing_interest != 0;
+		const enum ms_timing_status timing_status = ms.timing_status;
 		const bool resync = ms.resync_needed;
 		const bool profiles_dirty = ms.profiles_dirty;
 		const bool overlays_dirty = ms.overlays_dirty;
@@ -2208,6 +2290,13 @@ static void *ms_thread(void *unused)
 			if (refresh || whoami_dirty || now >= next_whoami) {
 				/* soon again after a failure: until it answers, OBS's settings aren't shared */
 				next_whoami = now + (fetch_whoami(base, token) ? WHOAMI_EVERY_NS : 30 * NS_PER_S);
+			}
+			/* F6: feed timing, every 2 s while someone wants it (asking is what makes Relay measure) */
+			if (timing_wanted && profile && now >= next_timing) {
+				fetch_timing(base, token, profile);
+				next_timing = now + 2 * NS_PER_S;
+			} else if (timing_wanted && !profile && timing_status != MS_TIMING_NOT_CONNECTED) {
+				set_timing_status(MS_TIMING_NOT_CONNECTED, NULL, NULL);
 			}
 			/* API v1.18: more scopes for the same token (§9.3.1) */
 			if (upgrade_requested && upgrade_want) {
@@ -2352,6 +2441,8 @@ static void *ms_thread(void *unused)
 			}
 		} else {
 			obs_uplink_set(NULL, NULL, NULL, 0, false); /* not connected: no uplink */
+			if (timing_wanted && timing_status != MS_TIMING_NOT_CONNECTED)
+				set_timing_status(MS_TIMING_NOT_CONNECTED, NULL, NULL);
 			registered = false;
 			pthread_mutex_lock(&ms.mutex);
 			if (overlay_send)
@@ -2446,6 +2537,8 @@ void ms_shutdown(void)
 	release_array(&ms.chat);
 	release_array(&ms.alerts);
 	release_data(&ms.overlay_created);
+	bfree(ms.timing);
+	ms.timing = NULL;
 	release_array(&ms.events);
 	set_string(&ms.last_event_id, NULL);
 	set_string(&ms.overlay_template, NULL);

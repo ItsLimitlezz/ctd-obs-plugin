@@ -1595,7 +1595,9 @@ static void proc_get_sync(void *data, calldata_t *cd)
 	memset(info, 0, sizeof(*info));
 	pthread_mutex_lock(&ctx->settings_mutex);
 	snprintf(info->group, sizeof(info->group), "%s", ctx->sync_group ? ctx->sync_group : "");
+	snprintf(info->path, sizeof(info->path), "%s", ctx->path ? ctx->path : "");
 	pthread_mutex_unlock(&ctx->settings_mutex);
+	info->timecode_input = (int)os_atomic_load_long(&ctx->timecode_source);
 	info->delay_ms = (int)os_atomic_load_long(&ctx->sync_delay_ms);
 	struct ctd_engine_stats st;
 	bool running = false;

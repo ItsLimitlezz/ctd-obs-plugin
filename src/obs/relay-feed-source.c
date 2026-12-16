@@ -14,6 +14,8 @@
  *   backoff (relay-feed-core.c). The one problem a click can fix here, a connection that may not watch feeds, gets
  *   an "Allow video" button: it asks CTD Relay to add feeds:watch to the same token (API v1.18 scope upgrade).
  * - Pictures and sound go to OBS paced, through the engine's bounded queue (an HLS segment decodes in a burst).
+ * - Timecode sync (F6, docs/timecode-sync.md): with Timecode set to SEI and a Sync group named, it joins that group
+ *   like a CTD Live source (get_sync / set_sync for src/obs/sync-groups.c); the group delay rides the same queue.
  */
 
 #include <obs-module.h>
@@ -31,10 +33,13 @@
 #include "../multistream.h"
 #include "loss-card.h"
 #include "relay-feed-core.h"
+#include "sync-groups.h"
 
 #define S_PROFILE    "profile"    /* the CTD Relay profile id */
 #define S_FEED       "feed"       /* "landscape", "vertical" or "guest/<slot>" */
 #define S_FEED_LABEL "feed_label" /* not shown: the feed's name as it was when chosen, for the card */
+#define S_TIMECODE   "timecode_input" /* F6: CTD_TIMECODE_NONE or CTD_TIMECODE_SEI, as the CTD Live source's */
+#define S_SYNC_GROUP "sync_group"     /* F6: a sync group's name; empty for none */
 
 #define FEED_SCOPE      "feeds:watch"
 #define CARD_RESEND_NS  (2000000000ull)
@@ -52,6 +57,7 @@ struct rf_source {
 	char *feed_label;
 	char *name;
 	char detail[256]; /* what Relay said (the codec guard's message), for the properties */
+	char *sync_group; /* F6 */
 
 	/* One worker thread for the source's life: it idles while the source is hidden and runs a player while it is
 	 * shown. show and hide come on OBS's graphics thread, so they only flip showing and wake or stop the player;
@@ -66,6 +72,10 @@ struct rf_source {
 
 	volatile long state;      /* enum rf_state */
 	volatile long generation; /* ms_access_generation() the player last used */
+
+	/* F6 timecode sync */
+	volatile long timecode_source; /* enum ctd_timecode_source: none or SEI */
+	volatile long sync_delay_ms;   /* the group delay handed out last (carried to every new player) */
 
 	/* engine thread only */
 	struct loss_card card;
@@ -373,6 +383,11 @@ static struct ctd_engine *create_engine(struct rf_source *ctx)
 	if (engine) {
 		ctd_engine_set_loss(engine, CTD_LOSS_CARD, HOLD_MS);
 		ctd_engine_set_delay(engine, 0, 0, DELAY_CAP_MB);
+		/* F6: the timecode input, and the group delay it already holds (a new player starts on it at once) */
+		ctd_engine_set_timecode(engine, (int)os_atomic_load_long(&ctx->timecode_source));
+		const long group_ms = os_atomic_load_long(&ctx->sync_delay_ms);
+		if (group_ms > 0)
+			ctd_engine_set_group_delay(engine, (int)group_ms, true);
 	}
 	return engine;
 }
@@ -453,7 +468,18 @@ static void rf_update(void *data, obs_data_t *settings)
 	replace_string(&ctx->profile_id, profile);
 	ctx->feed = feed;
 	replace_string(&ctx->feed_label, obs_data_get_string(settings, S_FEED_LABEL));
+	replace_string(&ctx->sync_group, obs_data_get_string(settings, S_SYNC_GROUP));
 	pthread_mutex_unlock(&ctx->mutex);
+
+	/* F6: only none or SEI make sense for HLS (no LTC channel choice here) */
+	const long timecode = obs_data_get_int(settings, S_TIMECODE) == CTD_TIMECODE_SEI ? CTD_TIMECODE_SEI
+											 : CTD_TIMECODE_NONE;
+	if (os_atomic_set_long(&ctx->timecode_source, timecode) != timecode) {
+		pthread_mutex_lock(&ctx->engine_mutex);
+		if (ctx->engine)
+			ctd_engine_set_timecode(ctx->engine, (int)timecode);
+		pthread_mutex_unlock(&ctx->engine_mutex);
+	}
 
 	/* another feed: the player reads the feed at every attempt, so ending this session is enough */
 	if (changed) {
@@ -510,6 +536,61 @@ static void proc_state(void *data, calldata_t *cd)
 	dstr_free(&text);
 }
 
+/* "void get_sync(in ptr info)": what the sync group manager needs this round (F6, as the CTD Live source's) */
+static void proc_get_sync(void *data, calldata_t *cd)
+{
+	struct rf_source *ctx = data;
+	struct ctd_sync_info *info = calldata_ptr(cd, "info");
+	if (!info)
+		return;
+	memset(info, 0, sizeof(*info));
+	pthread_mutex_lock(&ctx->mutex);
+	snprintf(info->group, sizeof(info->group), "%s", ctx->sync_group ? ctx->sync_group : "");
+	snprintf(info->relay_profile, sizeof(info->relay_profile), "%s", ctx->profile_id ? ctx->profile_id : "");
+	rf_feed_setting(&ctx->feed, info->relay_feed, sizeof(info->relay_feed));
+	pthread_mutex_unlock(&ctx->mutex);
+	info->timecode_input = (int)os_atomic_load_long(&ctx->timecode_source);
+	info->delay_ms = (int)os_atomic_load_long(&ctx->sync_delay_ms);
+	struct ctd_engine_stats st;
+	bool running = false;
+	pthread_mutex_lock(&ctx->engine_mutex);
+	if (ctx->engine) {
+		ctd_engine_get_stats(ctx->engine, &st);
+		running = true;
+	}
+	pthread_mutex_unlock(&ctx->engine_mutex);
+	if (!running)
+		return; /* hidden: no player, so no timecode; the manager freewheels it */
+	const struct ctd_timecode *tc = &st.timecode;
+	info->engine = true;
+	info->timecode = tc->locked && tc->clock_ns;
+	info->pinned = tc->clock_ns != 0;
+	const int base = tc->fps > 29 ? 30 : tc->fps > 24.5 ? 25 : 24;
+	info->tc_seconds = tc->hours * 3600.0 + tc->minutes * 60.0 + tc->seconds + (double)tc->frames / base;
+	info->pin_ns = tc->clock_ns;
+	info->fps = tc->fps;
+	info->settled = st.delay_settled;
+	if (tc->locked)
+		snprintf(info->timecode_text, sizeof(info->timecode_text), "%02d:%02d:%02d%c%02d", tc->hours,
+			 tc->minutes, tc->seconds, tc->drop_frame ? ';' : ':', tc->frames);
+}
+
+/* "void set_sync(...)": the manager's word for this round: the group delay, applied when apply is set (at once when
+ * jump is) */
+static void proc_set_sync(void *data, calldata_t *cd)
+{
+	struct rf_source *ctx = data;
+	if (!calldata_bool(cd, "apply"))
+		return;
+	const long delay_ms = (long)calldata_int(cd, "delay_ms");
+	os_atomic_set_long(&ctx->sync_delay_ms, delay_ms);
+	const bool jump = calldata_bool(cd, "jump");
+	pthread_mutex_lock(&ctx->engine_mutex);
+	if (ctx->engine)
+		ctd_engine_set_group_delay(ctx->engine, (int)delay_ms, jump);
+	pthread_mutex_unlock(&ctx->engine_mutex);
+}
+
 static void *rf_create(obs_data_t *settings, obs_source_t *source)
 {
 	struct rf_source *ctx = bzalloc(sizeof(*ctx));
@@ -528,6 +609,13 @@ static void *rf_create(obs_data_t *settings, obs_source_t *source)
 		obs_source_get_proc_handler(source),
 		"void ctd_relay_feed_state(out string state, out string text, out string profile, out string feed)",
 		proc_state, ctx);
+	proc_handler_t *ph = obs_source_get_proc_handler(source);
+	proc_handler_add(ph, "void get_sync(in ptr info)", proc_get_sync, ctx);
+	proc_handler_add(
+		ph,
+		"void set_sync(in int delay_ms, in bool apply, in bool jump, in int state, in float offset_ms, "
+		"in bool reference)",
+		proc_set_sync, ctx);
 	return ctx;
 }
 
@@ -546,6 +634,7 @@ static void rf_destroy(void *data)
 	loss_card_free(&ctx->card);
 	bfree(ctx->profile_id);
 	bfree(ctx->feed_label);
+	bfree(ctx->sync_group);
 	bfree(ctx->name);
 	pthread_mutex_destroy(&ctx->mutex);
 	pthread_mutex_destroy(&ctx->engine_mutex);
@@ -557,6 +646,8 @@ static void rf_defaults(obs_data_t *settings)
 	obs_data_set_default_string(settings, S_PROFILE, "");
 	obs_data_set_default_string(settings, S_FEED, "landscape");
 	obs_data_set_default_string(settings, S_FEED_LABEL, "");
+	obs_data_set_default_int(settings, S_TIMECODE, CTD_TIMECODE_NONE);
+	obs_data_set_default_string(settings, S_SYNC_GROUP, "");
 }
 
 /* -------------------------------------------------------- properties --- */
@@ -785,6 +876,16 @@ static obs_properties_t *rf_properties(void *data)
 						   allow_video_clicked, ctx);
 		}
 	}
+
+	/* F6: timecode sync, as the CTD Live source's */
+	obs_property_t *tc = obs_properties_add_list(props, S_TIMECODE, obs_module_text("Source.Prop.Timecode"),
+						     OBS_COMBO_TYPE_LIST, OBS_COMBO_FORMAT_INT);
+	obs_property_list_add_int(tc, obs_module_text("Source.Timecode.None"), CTD_TIMECODE_NONE);
+	obs_property_list_add_int(tc, obs_module_text("Source.Timecode.Sei"), CTD_TIMECODE_SEI);
+	obs_property_set_long_description(tc, obs_module_text("RelayFeed.Timecode.Description"));
+	obs_property_t *group = obs_properties_add_text(props, S_SYNC_GROUP, obs_module_text("Source.Prop.SyncGroup"),
+							OBS_TEXT_DEFAULT);
+	obs_property_set_long_description(group, obs_module_text("Source.SyncGroup.Description"));
 
 	obs_properties_add_text(props, "help", obs_module_text("RelayFeed.Help"), OBS_TEXT_INFO);
 	obs_data_release(settings);
