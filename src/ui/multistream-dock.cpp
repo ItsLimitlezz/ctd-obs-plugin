@@ -49,6 +49,7 @@
 #include "../obs/servers.h"
 #include "../overlay-scenes.h"
 #include "../relay-encoder.h"
+#include "../show/show.h"
 #include "icons.hpp"
 #include "overlay-sources.hpp"
 #include "show-section.hpp"
@@ -528,6 +529,16 @@ void writeStreamEncoderSettings(const char *encoderId, bool encoderChanged, Rela
 bool reloadActiveProfile(QString &error)
 {
 	static const char *const files[] = {"basic.ini", "service.json", "streamEncoder.json", "recordEncoder.json"};
+	/* reloading the profile rebuilds every output: never while anything runs (recording, replay buffer, virtual
+	 * camera, the vertical canvas's or another plugin's outputs), not only a stream. The settings are written
+	 * already; the caller reports that a reload is still needed. */
+	char why[256];
+	if (!show_guard_idle(why, sizeof(why))) {
+		error = QString::fromUtf8(why);
+		while (error.endsWith('.'))
+			error.chop(1);
+		return false;
+	}
 	config_t *profile = obs_frontend_get_profile_config();
 	char *dir = obs_frontend_get_current_profile_path();
 	char *stage = obs_module_config_path("relay-profile-stage");
@@ -1299,6 +1310,18 @@ private:
 	/* OBS's main stream or the vertical canvas's is running: the button would change a live output */
 	static bool streamingBlocked() { return obs_frontend_streaming_active() || ctdVerticalStreaming(); }
 
+	/* nothing at all is running (show_guard_idle); else tells the user what to stop and returns false */
+	bool outputsIdle()
+	{
+		char why[256] = "";
+		const bool streaming = streamingBlocked();
+		if (!streaming && show_guard_idle(why, sizeof(why)))
+			return true;
+		const QString reason = streaming ? uiText("Relay.StopStreamingReason") : QString::fromUtf8(why);
+		QMessageBox::information(this, uiText("Common.DialogTitle"), uiText("Relay.Ingest.NotNow").arg(reason));
+		return false;
+	}
+
 	void updateRoute()
 	{
 		const bool blocked = streamingBlocked();
@@ -1605,11 +1628,10 @@ private:
 			}
 			return;
 		}
-		if (streamingBlocked()) {
-			QMessageBox::information(this, uiText("Common.DialogTitle"),
-						 uiText("Relay.StopStreamingReason"));
+		/* the stream service changes and the profile may be reloaded: nothing may be running (show_guard_idle, the
+		 * guard Show Profiles uses), not only a stream */
+		if (!outputsIdle())
 			return;
-		}
 		/* RTMP on the LAN; from another network, SRT as CTD Relay gives it (Relay API v1.22) */
 		const bool srt = relayOffLan(server_->text());
 		QString landscapeKey, verticalKey, verticalUrl, landscapeSrt, verticalSrt;
@@ -1702,6 +1724,9 @@ private:
 		if (obsMultitrackEnabled())
 			question += "\n\n" + uiText("Relay.Ingest.Warning").arg(uiText("Relay.MultitrackWarning"));
 		if (QMessageBox::question(this, uiText("Common.DialogTitle"), question) != QMessageBox::Yes)
+			return;
+		/* a stream (or a recording...) may have started while the question was open */
+		if (!outputsIdle())
 			return;
 
 		obs_data_t *settings = obs_data_create();

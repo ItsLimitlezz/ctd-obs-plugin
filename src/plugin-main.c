@@ -32,6 +32,8 @@ extern struct obs_source_info ctd_relay_feed_source_info;
 /* src/ui/multistream-dock.cpp, src/ui/feeds-dock.cpp */
 void ctd_multistream_dock_register(void);
 void ctd_feeds_dock_register(void);
+/* src/ui/feeds-dock.cpp: stops and waits for the docks' and dialogs' network workers (src/ui/ui-workers.hpp) */
+void ctd_ui_workers_shutdown(void);
 /* src/ui/failover-dialog.cpp: Tools ▸ CTD failover */
 void ctd_failover_dialog_register(void);
 /* src/ui/settings-section.cpp: CTD OBS's Settings ▸ CTD page */
@@ -96,8 +98,9 @@ void obs_module_post_load(void)
 
 void obs_module_unload(void)
 {
-	keep_live_stop(); /* gives back any show references still held */
-	show_shutdown();  /* waits for a running save or switch step */
+	ctd_ui_workers_shutdown(); /* first: their calls use the issues, the servers and libcurl */
+	keep_live_stop();          /* gives back any show references still held */
+	show_shutdown();           /* waits for a running save or switch step */
 	sync_groups_stop();
 	issues_stop();
 	failover_stop(); /* after the issues, which ask it what is on program */

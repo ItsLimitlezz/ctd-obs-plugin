@@ -61,7 +61,10 @@
 #include "../sync/sync-plan.h"
 #include "../obs/servers.h"
 #include "icons.hpp"
+#include "ui-workers.hpp"
 #include "../obs/ctd-settings.h"
+
+#include <chrono>
 
 namespace {
 
@@ -719,10 +722,13 @@ private:
 		action_->setText(doing);
 		QPointer<QLabel> label = action_;
 		QPointer<FeedsDock> self = this;
-		std::thread([=] {
-			const struct mtx_api_server api = {host.c_str(), port,    user.c_str(), pass.c_str(),
-							   nullptr,      nullptr, token.c_str()};
+		ctd::workers::run([=] {
+			const struct mtx_api_server api = {
+				host.c_str(), port,         user.c_str(), pass.c_str(), ctd::workers::interrupt,
+				nullptr,      token.c_str()};
 			const enum mtx_api_status status = call(api);
+			if (ctd::workers::stopping())
+				return; /* the module is unloading: nothing goes back to the UI */
 			const QString text = status == MTX_API_OK             ? done
 					     : status == MTX_API_UNAUTHORIZED ? uiText("Feeds.Write.Unauthorized")
 					     : status == MTX_API_NOT_FOUND    ? uiText("Feeds.Write.NotFound")
@@ -738,7 +744,7 @@ private:
 						mtx_poller_refresh(self->poller_);
 				},
 				Qt::QueuedConnection);
-		}).detach();
+		});
 	}
 
 	void kickPublisher(const std::string &path)
@@ -1016,9 +1022,11 @@ private:
 		action_->setText(uiText("Feeds.Applying"));
 		QPointer<QLabel> label = action_;
 		const std::string issueId = issue.toStdString(), actionId = action.toStdString();
-		std::thread([label, issueId, actionId] {
+		ctd::workers::run([label, issueId, actionId] {
 			char message[256], url[512];
 			issues_apply(issueId.c_str(), actionId.c_str(), message, sizeof(message), url, sizeof(url));
+			if (ctd::workers::stopping())
+				return;
 			const QString text = QString::fromUtf8(message), link = QString::fromUtf8(url);
 			QMetaObject::invokeMethod(
 				qApp,
@@ -1030,7 +1038,7 @@ private:
 									      : text + " " + uiText("Feeds.Copied"));
 				},
 				Qt::QueuedConnection);
-		}).detach();
+		});
 	}
 
 	/* S15, F6: rebuilt twice a second; the groups stay expanded and the selection is kept */
@@ -2092,6 +2100,18 @@ extern "C" void ctd_feeds_dock_show(void)
 			break;
 		}
 	}
+}
+
+/* Module unload, first: the docks' and dialogs' network workers (ui-workers.hpp) stop and are waited for, before the
+ * issues, the servers and libcurl they use go. A MediaMTX call polls the interrupt; the rest end within their
+ * timeouts. */
+extern "C" void ctd_ui_workers_shutdown(void)
+{
+	ctd::workers::Pool &p = ctd::workers::pool();
+	p.stopping = true;
+	std::unique_lock<std::mutex> lock(p.mutex);
+	if (!p.idle.wait_for(lock, std::chrono::seconds(15), [&p] { return p.running == 0; }))
+		blog(LOG_WARNING, "[CTD] %d network call(s) of the docks didn't stop in time", p.running);
 }
 
 extern "C" void ctd_feeds_dock_register(void)

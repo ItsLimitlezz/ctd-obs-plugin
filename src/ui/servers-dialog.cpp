@@ -30,6 +30,7 @@
 #include "../api/mediamtx-api.h"
 #include "../obs/servers.h"
 #include "icons.hpp"
+#include "ui-workers.hpp"
 
 namespace {
 
@@ -276,12 +277,17 @@ private:
 		}
 		testResult_->setText(uiText("Servers.Testing"));
 		QPointer<QLabel> result = testResult_;
-		std::thread([result, apiHost = std::string(host), port, user = utf8(apiUser_),
-			     pass = apiPass_->text().toStdString(), token = utf8(apiToken_)] {
-			const struct mtx_api_server server = {apiHost.c_str(), port,    user.c_str(), pass.c_str(),
-							      nullptr,         nullptr, token.c_str()};
+		ctd::workers::run([result, apiHost = std::string(host), port, user = utf8(apiUser_),
+				   pass = apiPass_->text().toStdString(), token = utf8(apiToken_)] {
+			const struct mtx_api_server server = {
+				apiHost.c_str(),         port,    user.c_str(), pass.c_str(),
+				ctd::workers::interrupt, nullptr, token.c_str()};
 			struct mtx_path_list list = {};
 			const enum mtx_api_status status = mtx_api_list_paths(&server, &list);
+			if (ctd::workers::stopping()) {
+				mtx_path_list_free(&list);
+				return; /* the module is unloading: nothing goes back to the UI */
+			}
 			size_t live = 0;
 			for (size_t i = 0; i < list.count; i++)
 				live += list.items[i].live;
@@ -308,7 +314,7 @@ private:
 						result->setText(text);
 				},
 				Qt::QueuedConnection);
-		}).detach();
+		});
 	}
 
 	QListWidget *list_;
