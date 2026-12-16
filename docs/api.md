@@ -156,8 +156,25 @@ A member's `state`: `no-timecode`, `measuring`, `locked`, `adjusting`, `freewhee
 (needs more than `maxDelayMs`); the last two are `lost`.
 
 **`SetSyncGroup`** — `{sourceName, group}` puts a source in a group (`""` for none); `{group, mode?, maxDelayMs?,
-fixedLatencyMs?}` changes a group's settings (`mode`: `align` or `fixed`; `maxDelayMs` up to 5000). Both can be in one
-request.
+fixedLatencyMs?, autoSync?}` changes a group's settings (`mode`: `align` or `fixed`; `maxDelayMs` up to 5000;
+`autoSync` F6, off by default). Both can be in one request. A CTD Live or CTD Relay Feed source joins this way; any
+other source with `AddSyncSource`.
+
+**Timecode sync (CTD OBS F6, `docs/timecode-sync.md`)**. `GetSyncGroups` also gives, per group, `autoSync`, `live`
+(an OBS output is active) and `pending` (members waiting for Sync all); per member `kind` (`timecode` or `local`),
+`pendingDelayMs` (only while a new delay waits), `reason` (why it isn't measured: `local`, `by-hand`, `timecode-off`,
+`no-timecode`, `relay-sees-none`, `relay-sees-sei`, `feed-offline`, or empty), and for a local member `nudgeMs` and
+`atLimit`.
+
+| Request | Fields | What |
+|---|---|---|
+| `SyncGroupNow` | `group` | Sync all: applies the group's waiting delays |
+| `AddSyncSource` | `group`, `sourceName` | a local member: any source with a picture or sound that isn't a CTD source |
+| `RemoveSyncSource` | `sourceName` | takes a local member out (its sync offset back, its "CTD sync delay" filter removed) |
+| `NudgeSyncSource` | `sourceName`, `nudgeMs` | a local member's nudge, absolute, −5000 to 5000; applied at once |
+| `GetFeedTiming` | | the last CTD Relay feed timing read: `status` (`idle`, `ok`, `not-connected`, `old-relay`, `no-scope`, `failed`), `profileId`, `enabled`, `feeds[]` (`id`, `name`, `online`, `measuring`, `transitMs`, `jitterMs`, `fps`, `sourceTimecode`) |
+
+Each answers `{"ok": true}` or `{"ok": false, "error": "…"}` (`GetFeedTiming` answers its data).
 
 ### Scenes
 
@@ -263,7 +280,7 @@ disconnect).
 | `FeedStateChanged` | a CTD source's state changes | `sourceName`, `path`, `serverId`, `state`, `previous` |
 | `IssueRaised`, `IssueCleared` | an issue is raised, or has been gone for 10 s | `GetIssues`'s fields, plus, for an issue about one source, `onProgram` (it is visible on the program scene) and `scene` (that scene) |
 | `FailoverTriggered` | the plugin switched program away from a dead feed, or back ([failover.md](failover.md)) | `canvas` (`landscape`), `from`, `to`, `source`, `reason` (`signal-lost`, `color-bars`, `image-match`, `frozen-picture`; empty for a return), `mode` (`target`, `list`, `return`), `title` |
-| `SyncStatusChanged` | a sync group member's state changes | `group`, `sourceName`, `state`, `previous`, `lost`, `offsetMs`, `delayMs` |
+| `SyncStatusChanged` | a sync group member's state changes | `group`, `sourceName`, `state`, `previous`, `lost`, `offsetMs`, `delayMs`, `pendingDelayMs` (only while a new delay waits for Sync all) |
 | `ProgramSceneChanged` | a canvas's program scene changes (within 100 ms; a transition counts from its start) | `canvas`, `scene`, `sceneUuid`, `previous`, `atMs`, `scenes` (the canvas's whole list) |
 | `OutputStateChanged` | a stream or OBS's recording goes live, reconnects or stops (within 1 s) | `output` (`main`, `record`, or the output's name, e.g. `vertical_canvas_stream` for Aitum Vertical's), `canvas` (`landscape`, `vertical`, …; missing if none matched), `state` (`live`, `reconnecting`, `stopped`), `previous`, `error` (why it stopped, when OBS says) |
 

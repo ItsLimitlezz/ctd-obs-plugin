@@ -16,7 +16,7 @@ trap 'kill ${FF:-} ${STUB:-} 2>/dev/null || true; wait 2>/dev/null || true; rm -
 FF_LIBS="$(pkg-config --cflags --libs libavformat libavcodec libavutil libswresample)"
 E="$ROOT/src/engine"
 gcc -std=gnu11 -O1 -Wall -Wextra -I"$E" -o "$WORK/hls-play" "$HERE/hls-play.c" "$E/engine.c" "$E/audio-norm.c" \
-	"$E/hw-decode.c" "$E/delay-queue.c" "$E/ltc.c" "$E/sync-group.c" $FF_LIBS -lpthread -lm
+	"$E/hw-decode.c" "$E/delay-queue.c" "$E/ltc.c" "$E/sync-group.c" "$E/tc-text.c" $FF_LIBS -lpthread -lm
 gcc -std=gnu11 -O1 -Wall -Wextra -I"$ROOT/src" $(pkg-config --cflags libobs) -o "$WORK/probe" "$HERE/probe.c" \
 	"$ROOT/src/http-client.c" "$ROOT/src/obs/relay-feed-core.c" $(pkg-config --libs libobs libcurl) $FF_LIBS
 

@@ -56,6 +56,16 @@ static double raw_now(const struct sync_input *in, uint64_t now_ns)
 	return in->tc_seconds + (double)((int64_t)now_ns - (int64_t)in->pin_ns) / 1e9;
 }
 
+double sync_input_now(const struct sync_input *in, uint64_t now_ns)
+{
+	double t = raw_now(in, now_ns);
+	while (t >= DAY_S)
+		t -= DAY_S;
+	while (t < 0)
+		t += DAY_S;
+	return t;
+}
+
 static int compare_doubles(const void *a, const void *b)
 {
 	const double x = *(const double *)a, y = *(const double *)b;

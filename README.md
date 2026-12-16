@@ -589,7 +589,7 @@ with `cmake -S tools/ctd-live-probe -B build-probe`.
 with B-frames and AAC, with a white flash and a beep at the top of every second:
 
 ```bash
-bash test/scenarios.sh            # T1 to T21 (those built) with Docker Compose (needs docker, curl and python3)
+bash test/scenarios.sh            # T1 to T23 (those built) with Docker Compose (needs docker, curl and python3)
 T6_MINUTES=3 bash test/scenarios.sh T6
 ```
 
@@ -600,7 +600,9 @@ expects it locked at the right rate with under 0.1% of the words lost; T18 and T
 losing its timecode and then its link; T21 runs the sync check against a publisher whose beep is on time, then 200 ms
 late, and expects 0 and 200 ms within 40; T20 changes the delays to 1500 ms (video)
 and 800 ms (audio) while live and expects them reached smoothly: no video timestamp going back, no audio hole, and the
-queue inside its memory cap.
+queue inside its memory cap. T22 and T23 (timecode sync, F6, `docs/timecode-sync.md`) run three feeds whose video
+carries a plain-text SEI timecode (`sei-tc`, built with the probe): T22 locks them within a frame; T23 goes live with
+Auto-sync off, changes one feed's delay, expects nothing applied until Sync all, then settles within a frame.
 
 On Windows without Docker, `test/run-local.ps1` runs the same scenarios with local `mediamtx.exe`, `ffmpeg.exe` and
 the probe. GitHub Actions runs the harness whenever the engine, the probe or the harness changes.

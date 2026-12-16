@@ -1595,7 +1595,9 @@ static void proc_get_sync(void *data, calldata_t *cd)
 	memset(info, 0, sizeof(*info));
 	pthread_mutex_lock(&ctx->settings_mutex);
 	snprintf(info->group, sizeof(info->group), "%s", ctx->sync_group ? ctx->sync_group : "");
+	snprintf(info->path, sizeof(info->path), "%s", ctx->path ? ctx->path : "");
 	pthread_mutex_unlock(&ctx->settings_mutex);
+	info->timecode_input = (int)os_atomic_load_long(&ctx->timecode_source);
 	info->delay_ms = (int)os_atomic_load_long(&ctx->sync_delay_ms);
 	struct ctd_engine_stats st;
 	bool running = false;
@@ -1611,7 +1613,7 @@ static void proc_get_sync(void *data, calldata_t *cd)
 	info->engine = true;
 	info->timecode = tc->locked && tc->clock_ns;
 	info->pinned = tc->clock_ns != 0;
-	const int base = tc->fps > 29 ? 30 : tc->fps > 24.5 ? 25 : 24;
+	const int base = tc->fps > 30.5 ? (int)lround(tc->fps) : tc->fps > 29 ? 30 : tc->fps > 24.5 ? 25 : 24;
 	info->tc_seconds = tc->hours * 3600.0 + tc->minutes * 60.0 + tc->seconds + (double)tc->frames / base;
 	info->pin_ns = tc->clock_ns;
 	info->fps = tc->fps;

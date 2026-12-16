@@ -23,6 +23,7 @@
 #include "delay-queue.h"
 #include "hw-decode.h"
 #include "ltc.h"
+#include "tc-text.h"
 
 #include <libavcodec/avcodec.h>
 #include <libavformat/avformat.h>
@@ -126,6 +127,7 @@ struct ctd_engine {
 	double decode_avg_ms;
 	volatile long decode_us;
 	volatile long nominal_fps_x100;
+	struct tc_rate sei_rate; /* F6: the rate an SEI timecode counts in (worker thread) */
 
 	/* section 7, audio repair: set from any thread */
 	bool no_audio;               /* A6 */
@@ -1269,14 +1271,47 @@ static int bcd(unsigned value)
 	return (int)((value >> 4) * 10 + (value & 0xF));
 }
 
-/* S4: the SMPTE 12M timecode a picture carries (H.264 picture timing SEI, HEVC time code SEI) */
+/* F6: the rate an SEI timecode counts in: from its frame numbers once they have wrapped, else the stream's rate
+ * checked against the measured one (a short probe after a keyframe gives 0 or double) */
+static double sei_fps(struct ctd_engine *e, const struct ltc_word *w)
+{
+	return tc_rate_update(&e->sei_rate, w->frames, w->drop_frame, eng_load_long(&e->nominal_fps_x100) / 100.0,
+			      eng_load_long(&e->fps_x100) / 100.0);
+}
+
+/* F6: a timecode written as text in a "user data unregistered" SEI (the form CTD Relay reads, its API §19.4) */
+static bool read_sei_text_timecode(const AVFrame *frame, struct ltc_word *w)
+{
+	for (int i = 0; i < frame->nb_side_data; i++) {
+		const AVFrameSideData *side = frame->side_data[i];
+		struct tc_text tc;
+		if (side->type != AV_FRAME_DATA_SEI_UNREGISTERED ||
+		    !tc_text_from_user_data(side->data, side->size, &tc))
+			continue;
+		memset(w, 0, sizeof(*w));
+		w->hours = tc.hours;
+		w->minutes = tc.minutes;
+		w->seconds = tc.seconds;
+		w->frames = tc.frames;
+		w->drop_frame = tc.drop_frame;
+		return true;
+	}
+	return false;
+}
+
+/* S4: the SMPTE 12M timecode a picture carries (H.264 picture timing SEI, HEVC time code SEI), or (F6) one written as
+ * text in a user data unregistered SEI */
 static void read_sei_timecode(struct ctd_engine *e, const AVFrame *frame, int64_t pts_ns, uint64_t clock_ns)
 {
 	if (eng_load_long(&e->timecode_source) != CTD_TIMECODE_SEI)
 		return;
 	const AVFrameSideData *side = av_frame_get_side_data(frame, AV_FRAME_DATA_S12M_TIMECODE);
-	if (!side || side->size < 2 * sizeof(uint32_t))
+	if (!side || side->size < 2 * sizeof(uint32_t)) {
+		struct ltc_word text;
+		if (read_sei_text_timecode(frame, &text))
+			publish_timecode(e, &text, sei_fps(e, &text), pts_ns, clock_ns);
 		return;
+	}
 	const uint32_t *codes = (const uint32_t *)side->data;
 	if (codes[0] < 1)
 		return;
@@ -1288,7 +1323,7 @@ static void read_sei_timecode(struct ctd_engine *e, const AVFrame *frame, int64_
 		.frames = bcd(t >> 24 & 0x3f),
 		.drop_frame = (t >> 30 & 1) != 0,
 	};
-	publish_timecode(e, &w, eng_load_long(&e->nominal_fps_x100) / 100.0, pts_ns, clock_ns);
+	publish_timecode(e, &w, sei_fps(e, &w), pts_ns, clock_ns);
 }
 
 /* -------------------------------------------------------- video decoder --- */
@@ -1537,6 +1572,7 @@ static bool run_session(struct ctd_engine *e, const char *url, const char *strea
 			rate = format->streams[video_index]->r_frame_rate;
 		const double fps = rate.num && rate.den ? av_q2d(rate) : 0.0;
 		eng_store_long(&e->nominal_fps_x100, fps > 1 && fps <= 240 ? (long)(fps * 100.0) : 0);
+		tc_rate_reset(&e->sei_rate); /* a new session: learn the timecode's rate afresh */
 	}
 	e->have_checksum = false;
 	e->picture_same_since_ns = 0;

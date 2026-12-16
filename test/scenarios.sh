@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # The harness scenarios (SPEC 10.4) on Docker Compose. Needs docker, curl and python3.
 #
-#   test/scenarios.sh            T1 T2 T6 T11 T15 T17 T18 T19 T20
+#   test/scenarios.sh            T1 T2 T6 T11 T15 T17 T18 T19 T20 T21 T22 T23
 #   test/scenarios.sh T1 T11     just those
 #   T6_MINUTES=3 test/scenarios.sh T6   (the spec's 15 minutes is the default)
 #
@@ -47,6 +47,12 @@ publish_ltc() {
 }
 
 stop_ltc() { docker container stop -t 0 "$@" >/dev/null 2>&1; }
+
+# an extra plain-text SEI timecode publisher on a path (F6): publish_sei NAME PATH "sei-tc options"; stop it with stop_ltc
+publish_sei() {
+  dc run -d --rm --name "ctd-$1" -e PUBLISH_URL="srt://mediamtx:8890?streamid=publish:$2&pkt_size=1316" \
+    -e PUBLISH_SEI_TC="$3" -e PUBLISH_SIZE=640x360 publisher >/dev/null
+}
 
 wait_api() {
   for _ in $(seq 1 300); do
@@ -220,6 +226,50 @@ T19() {
   return "$status"
 }
 
+# T22 (F6): three feeds whose H.264 carries a plain-text SEI time-of-day timecode (user data unregistered, the form CTD
+# Relay reads), arriving 0, 180 and 420 ms late, lock within 10 s, then stay within a frame of each other on screen,
+# with no jump after the first lock.
+T22() {
+  fresh
+  publish_sei a cam1 "--fps 25 --time-of-day"
+  publish_sei b cam2 "--fps 25 --time-of-day --offset-ms 180"
+  publish_sei c cam3 "--fps 25 --time-of-day --offset-ms 420"
+  wait_path cam1 && wait_path cam2 && wait_path cam3 || return 1
+  sleep 3
+  dc run --rm -T probe ctd-live-probe --host mediamtx --group cam1,cam2,cam3 --timecode 9 --json --seconds 30 \
+    --lock-within 10 --max-spread-frames 1 --no-jumps-after-lock --all-locked-at-end >out/T22.jsonl
+  local status=$?
+  stop_ltc ctd-a ctd-b ctd-c
+  tail -n 1 out/T22.jsonl
+  return "$status"
+}
+
+# T23 (F6, hold while live): three SEI feeds lock; the group goes live at 12 s with Auto-sync off; the 180 ms feed is
+# restarted at about 15 s running 300 ms late, so its delay (and, as it may become the reference, the others') changes.
+# Nothing applied may change until Sync all at 30 s (and something must be pending); then the group settles within a
+# frame. A restarted feed comes back later than its offset says (the engine's clock picks it up at its ffmpeg's start,
+# then corrects slowly), so the change is more than 120 ms: hence a 3 s max delay and 10 s to ramp there.
+T23() {
+  fresh
+  publish_sei a cam1 "--fps 25 --time-of-day"
+  publish_sei b cam2 "--fps 25 --time-of-day --offset-ms 180"
+  publish_sei c cam3 "--fps 25 --time-of-day --offset-ms 420"
+  wait_path cam1 && wait_path cam2 && wait_path cam3 || return 1
+  sleep 3
+  dc run --rm -T probe ctd-live-probe --host mediamtx --group cam1,cam2,cam3 --timecode 9 --json --seconds 48 \
+    --max-delay 3000 --lock-within 10 --max-spread-frames 1 --no-jumps-after-lock --all-locked-at-end \
+    --live-from 12 --sync-now-at 30 --no-change-while-held --expect-pending --settled-after-sync 10 >out/T23.jsonl &
+  local pid=$!
+  sleep 15
+  stop_ltc ctd-b
+  publish_sei b cam2 "--fps 25 --time-of-day --offset-ms 300"
+  wait "$pid"
+  local status=$?
+  stop_ltc ctd-a ctd-b ctd-c
+  tail -n 1 out/T23.jsonl
+  return "$status"
+}
+
 # T21 (S16): the sync check measures the publisher's A/V offset: 0, and 200 ms with the beep held back that much
 # (within 40 ms).
 T21() {
@@ -236,7 +286,7 @@ T21() {
 }
 
 scenarios=("$@")
-[ ${#scenarios[@]} -eq 0 ] && scenarios=(T1 T2 T6 T11 T15 T17 T18 T19 T20 T21)
+[ ${#scenarios[@]} -eq 0 ] && scenarios=(T1 T2 T6 T11 T15 T17 T18 T19 T20 T21 T22 T23)
 dc build >/dev/null || exit 100
 failed=0
 for t in "${scenarios[@]}"; do
