@@ -629,11 +629,19 @@ bool show_sync_pull(const char *relay_profile_id, bool switch_after)
 	return start_pull(relay_profile_id, switch_after, false);
 }
 
-bool show_sync_resolve(enum show_conflict_choice choice)
+static bool conflict_is_locked(const char *id, uint64_t conflict_seq)
+{
+	return sy.conflict && id && strcmp(sy.conflict_id, id) == 0 && sy.conflict_seq == conflict_seq;
+}
+
+bool show_sync_resolve(enum show_conflict_choice choice, const char *id, uint64_t conflict_seq)
 {
 	lock();
 	const bool pending = sy.conflict;
-	struct job *job = pending ? new_job(JOB_RESOLVE) : NULL;
+	/* a new conflict (another profile, or the same one again) replaced the one asked about while the dialog was open:
+	 * that answer was about something else */
+	const bool same = conflict_is_locked(id, conflict_seq);
+	struct job *job = pending && same ? new_job(JOB_RESOLVE) : NULL;
 	if (job) {
 		snprintf(job->id, sizeof(job->id), "%s", sy.conflict_id);
 		job->head = sy.conflict_head;
@@ -642,16 +650,23 @@ bool show_sync_resolve(enum show_conflict_choice choice)
 	}
 	unlock();
 	if (!job) {
-		show_set_message(true, "%s", obs_module_text("Show.Sync.NothingToDecide"));
+		show_set_message(true, "%s",
+				 obs_module_text(pending ? "Show.Sync.ConflictChanged" : "Show.Sync.NothingToDecide"));
 		return false;
 	}
 	job->choice = choice;
 	return start_job(job);
 }
 
-void show_sync_dismiss_conflict(void)
+void show_sync_dismiss_conflict(const char *id, uint64_t conflict_seq)
 {
-	clear_conflict();
+	lock();
+	if (conflict_is_locked(id, conflict_seq)) {
+		sy.conflict = false;
+		sy.conflict_id[0] = '\0';
+		sy.seq++;
+	}
+	unlock();
 }
 
 /* -------------------------------------------------------- the tick --- */

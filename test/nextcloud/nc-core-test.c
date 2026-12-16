@@ -236,6 +236,39 @@ static void test_chunks(void)
 	CHECK(nc_resume_from(e, 1, 27, 10) == 1); /* only the folder */
 	CHECK(nc_resume_from(NULL, 0, 27, 10) == 1);
 	CHECK(nc_resume_from(e, n, 27, 20) == 1); /* another chunk size: start over */
+
+	/* a 413: half the chunk, never under 5 MB, never more than 10000 chunks */
+	CHECK(nc_chunk_smaller(100 * MiB, NC_CHUNK_DEFAULT) == 16 * MiB);
+	CHECK(nc_chunk_smaller(100 * MiB, 8 * MiB) == NC_CHUNK_MIN);
+	CHECK(nc_chunk_smaller(100 * MiB, NC_CHUNK_MIN) == 0); /* nothing smaller to try */
+	const int64_t big = 200000 * MiB;                      /* ~195 GB: at least 20 MiB chunks */
+	const int64_t first = nc_chunk_size(big);
+	int64_t c = first;
+	int tries = 0;
+	for (int64_t next; (next = nc_chunk_smaller(big, c)) > 0; c = next) {
+		CHECK(next < c && next >= NC_CHUNK_MIN);
+		CHECK(nc_chunk_count(big, next) <= NC_CHUNK_MAX_COUNT);
+		tries++;
+	}
+	CHECK(tries >= 1 && c == 20 * MiB && nc_chunk_count(big, c) <= NC_CHUNK_MAX_COUNT);
+	CHECK(nc_chunk_smaller(big, 20 * MiB) == 0);
+}
+
+static void test_found(void)
+{
+	const int64_t MiB = 1024 * 1024;
+	const int64_t size = 70 * MiB;
+	/* our ETag recorded: ours only with that ETag and our size */
+	CHECK(nc_found_at_target("e1", NC_CHUNK_DEFAULT, size, "e1", size) == NC_FOUND_OURS);
+	CHECK(nc_found_at_target("e1", NC_CHUNK_DEFAULT, size, "e2", size) == NC_FOUND_TAKEN);
+	CHECK(nc_found_at_target("e1", NC_CHUNK_DEFAULT, size, "e1", size - 1) == NC_FOUND_TAKEN);
+	CHECK(nc_found_at_target("e1", NC_CHUNK_DEFAULT, size, NULL, size) == NC_FOUND_TAKEN);
+	/* no ETag: a chunked upload whose assembly was cut off is read back when the size is ours */
+	CHECK(nc_found_at_target("", NC_CHUNK_DEFAULT, size, "e2", size) == NC_FOUND_CHECK);
+	CHECK(nc_found_at_target(NULL, NC_CHUNK_DEFAULT, size, "e2", size) == NC_FOUND_CHECK);
+	CHECK(nc_found_at_target("", NC_CHUNK_DEFAULT, size, "e2", size + 1) == NC_FOUND_TAKEN);
+	CHECK(nc_found_at_target("", 0, size, "e2", size) == NC_FOUND_TAKEN);              /* not started */
+	CHECK(nc_found_at_target("", NC_CHUNK_DEFAULT, MiB, "e2", MiB) == NC_FOUND_TAKEN); /* one PUT, not chunked */
 }
 
 static const char SHA_A[] = "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08";
@@ -366,6 +399,7 @@ int main(int argc, char **argv)
 	test_names();
 	test_propfind();
 	test_chunks();
+	test_found();
 	test_verify();
 	test_retry();
 	test_journal();

@@ -275,12 +275,15 @@ bool setSourceSettings(obs_source_t *source, obs_data_t *overlay, const QString 
 	obs_data_set_int(settings, "width", obs_data_get_int(overlay, "width"));
 	obs_data_set_int(settings, "height", obs_data_get_int(overlay, "height"));
 	/* obs-browser's "Shut down source when not visible": an overlay's browser (a CEF renderer) runs only while its
-	 * scene shows; otherwise every overlay of every scene keeps a browser running and using memory */
-	obs_data_set_bool(settings, "shutdown", true);
+	 * scene shows; otherwise every overlay of every scene keeps a browser running and using memory. Set once: a
+	 * source re-pointed later keeps what the user chose. */
+	obs_data_t *priv = obs_source_get_private_settings(source);
+	if (!obs_data_get_bool(priv, kShutdownSet))
+		obs_data_set_bool(settings, "shutdown", true);
 	obs_source_update(source, settings);
 	obs_data_release(settings);
+	obs_data_set_bool(priv, kShutdownSet, true);
 
-	obs_data_t *priv = obs_source_get_private_settings(source);
 	obs_data_set_string(priv, kSlot, slot(overlay).toUtf8().constData());
 	obs_data_set_string(priv, kCanvas, canvas(overlay).toUtf8().constData());
 	obs_data_set_string(priv, kName, obs_data_get_string(overlay, "name"));
@@ -302,31 +305,38 @@ int shutdownHiddenOverlays()
 				return true;
 			obs_data_t *priv = obs_source_get_private_settings(source);
 			const bool ours = *obs_data_get_string(priv, kResource) || *obs_data_get_string(priv, kSlot);
+			const bool done = obs_data_get_bool(priv, kShutdownSet); /* migrated or made so already */
 			obs_data_release(priv);
-			if (!ours)
+			if (!ours || done)
 				return true;
-			obs_data_t *settings = obs_source_get_settings(source);
-			const bool off = !obs_data_get_bool(settings, "shutdown");
-			obs_data_release(settings);
-			if (off) {
-				obs_source_t *ref = obs_source_get_ref(source);
-				if (ref)
-					static_cast<std::vector<obs_source_t *> *>(param)->push_back(ref);
-			}
+			obs_source_t *ref = obs_source_get_ref(source);
+			if (ref)
+				static_cast<std::vector<obs_source_t *> *>(param)->push_back(ref);
 			return true;
 		},
 		&found);
+	int changed = 0;
 	for (obs_source_t *source : found) {
-		obs_data_t *settings = obs_data_create();
-		obs_data_set_bool(settings, "shutdown", true);
-		obs_source_update(source, settings);
+		obs_data_t *settings = obs_source_get_settings(source);
+		const bool off = !obs_data_get_bool(settings, "shutdown");
 		obs_data_release(settings);
+		if (off) {
+			obs_data_t *update = obs_data_create();
+			obs_data_set_bool(update, "shutdown", true);
+			obs_source_update(source, update);
+			obs_data_release(update);
+			changed++;
+		}
+		/* once only: the user's choice from here on */
+		obs_data_t *priv = obs_source_get_private_settings(source);
+		obs_data_set_bool(priv, kShutdownSet, true);
+		obs_data_release(priv);
 		obs_source_release(source);
 	}
-	if (!found.empty())
-		blog(LOG_INFO, "[CTD] overlays: %zu overlay browser source(s) now shut down when not visible",
-		     found.size());
-	return (int)found.size();
+	if (changed)
+		blog(LOG_INFO, "[CTD] overlays: %d older overlay browser source(s) now shut down when not visible",
+		     changed);
+	return changed;
 }
 
 std::string addSource(obs_scene_t *scene, obs_data_t *overlay, const QString &sceneId, Address address)

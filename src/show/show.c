@@ -655,6 +655,10 @@ bool show_switch(const char *id, int64_t seq)
 	if (!begin(SHOW_SWITCHING))
 		return false;
 	show_set_warnings(NULL);
+	/* OBS writes the collection in use to its file before the swap runs (obs_frontend_save defers to the event loop;
+	 * the swap is queued after it): the rollback point and, for a reload of the active show profile, the copy kept of
+	 * it are what is on screen now */
+	obs_frontend_save();
 	show_apply_start(id, seq);
 	return true;
 }
@@ -739,6 +743,8 @@ static void event_cb(enum obs_frontend_event event, void *unused)
 		unlock();
 		blog(LOG_INFO, SHOW_LOG_PREFIX "%s",
 		     available ? "CTD OBS core found: Show Profiles on" : "no CTD OBS core procs: Show Profiles off");
+	} else if (event == OBS_FRONTEND_EVENT_EXIT) {
+		show_apply_stop();
 	}
 }
 

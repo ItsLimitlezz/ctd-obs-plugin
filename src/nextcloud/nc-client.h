@@ -51,6 +51,10 @@ struct nc_conn {
 	const char *password;           /* the app password */
 	const char *user;               /* the user id in DAV paths (from nc_whoami; may differ from the login name) */
 	int (*interrupt)(void *opaque); /* may be NULL; polled at least once a second */
+	/* The chunked upload's final assembly (MOVE) polls this one instead (may be NULL: only its timeout stops it).
+	 * Give it only what must stop at once (quitting, signing out), not a pause: the server keeps assembling after
+	 * the client hangs up, and the new file's ETag would be lost. Same opaque. */
+	int (*assembly_interrupt)(void *opaque);
 	void *opaque;
 	int64_t max_send_rate; /* bytes per second for uploads, 0 for no limit */
 	/* filled in by each call */
@@ -76,7 +80,9 @@ struct nc_credentials {
 };
 
 /* NC_PENDING until the person allowed it (poll every 2 s; a login flow lasts 20 minutes), then NC_OK with an app
- * password for CTD OBS only, which the person can revoke in Nextcloud's security settings. */
+ * password for CTD OBS only, which the person can revoke in Nextcloud's security settings. An answer that carries an
+ * app password but is refused (it names another server) is NC_BAD_ANSWER, and that app password is revoked on the
+ * server the person typed first, so none is left unused. */
 enum nc_result nc_login_poll(const char *server, const struct nc_login *login, struct nc_credentials *out,
 			     int (*interrupt)(void *), void *opaque);
 
@@ -115,6 +121,7 @@ struct nc_upload {
  * same upload_id sends only the chunks the server doesn't have yet; then the server assembles them into target.
  * A file that is already at target is never replaced: the call fails with NC_EXISTS (If-None-Match: * on a PUT,
  * Overwrite: F on the assembly). On NC_OK, c->etag is the new file's ETag (when the server sends one).
+ * The assembly is stopped only by c->assembly_interrupt (see struct nc_conn).
  */
 enum nc_result nc_upload_file(struct nc_conn *c, const struct nc_upload *up);
 /* Throws a chunked upload away (after a failure that can't be resumed). NC_NOT_FOUND is fine. */

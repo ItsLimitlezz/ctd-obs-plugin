@@ -143,6 +143,58 @@ void test_store(void)
 	show_bundle_free(&b);
 	CHECK(!show_store_load(ID, 99, &b, err, sizeof(err)));
 
+	/* a file named like the bundle's own files in another case, or two paths that differ only in case, is refused:
+	 * on Windows and macOS they are the same file */
+	make_bundle(&b, lut, sha, (int64_t)strlen(lut_text), "case");
+	CHECK(!show_bundle_set_file(&b, "Collection.json", "{}", 2));
+	CHECK(!show_bundle_set_file(&b, "MANIFEST.json", "{}", 2));
+	CHECK(!show_bundle_set_file(&b, "checksums.JSON", "{}", 2));
+	CHECK(!show_bundle_set_file(&b, "Profile/Basic.INI", "x", 1));
+	CHECK(show_bundle_set_file(&b, "profile/basic.ini", "y", 1)); /* the same path: replaced */
+	CHECK(show_bundle_set_file(&b, "profile/other.ini", "z", 1));
+	memcpy(b.files[b.file_count - 1].path, "profile/BASIC.ini", 17); /* forced past set_file */
+	CHECK(!show_store_save(ID, &b, SHOW_SAVE_LOCAL, &seq, err, sizeof(err)));
+	memcpy(b.files[b.file_count - 1].path, "Checksums.json\0\0\0", 17);
+	CHECK(!show_store_save(ID, &b, SHOW_SAVE_LOCAL, &seq, err, sizeof(err)));
+	show_bundle_free(&b);
+	revs = show_store_revisions(ID);
+	CHECK(cj_int(cj_at(revs, 0), 0) == 8); /* nothing written */
+	cj_free(revs);
+	/* a stored revision listing such a file is never loaded */
+	{
+		char sums_path[2100];
+		CHECK(show_store_revision_dir(ID, 6, rev_dir, sizeof(rev_dir)));
+		snprintf(sums_path, sizeof(sums_path), "%s/checksums.json", rev_dir);
+		char *text = NULL;
+		size_t len = 0;
+		CHECK(sfs_read(sums_path, &text, &len));
+		cj *sums = text ? cj_parse(text, len, NULL, 0) : NULL;
+		free(text);
+		const char *ini_sum = cj_get_str(cj_get(sums, "files"), "profile/basic.ini");
+		CHECK(ini_sum != NULL);
+		char *copy = ini_sum ? strdup(ini_sum) : NULL;
+		cj_set_str(cj_get(sums, "files"), "PROFILE/basic.ini", copy ? copy : "");
+		free(copy);
+		snprintf(file, sizeof(file), "%s/PROFILE/basic.ini", rev_dir);
+		char upper_dir[2100];
+		snprintf(upper_dir, sizeof(upper_dir), "%s/PROFILE", rev_dir);
+		sfs_mkdirs(upper_dir);
+		sfs_write_atomic(file, "[Video]\nBaseCX=1920\n", 20);
+		char *out = cj_print(sums, true);
+		CHECK(out && sfs_write_atomic(sums_path, out, strlen(out)));
+		cj_free_str(out);
+		cj_free(sums);
+		CHECK(!show_store_load(ID, 6, &b, err, sizeof(err)));
+		CHECK(unit_contains(err, "may not be in it"));
+		show_bundle_free(&b);
+	}
+
+	/* the copy a switch keeps of the profile's earlier OBS files lives in the profile's folder */
+	char kept[2048];
+	CHECK(show_store_kept_dir(ID, kept, sizeof(kept)));
+	CHECK(unit_contains(kept, ID) && unit_contains(kept, "kept"));
+	CHECK(!show_store_kept_dir("../evil", kept, sizeof(kept)));
+
 	/* Relay's revision number (M3) */
 	CHECK(show_store_set_relay_revision(ID, 7, 12));
 	meta = show_store_meta(ID);

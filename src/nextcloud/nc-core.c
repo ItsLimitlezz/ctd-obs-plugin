@@ -660,6 +660,19 @@ int64_t nc_chunk_length(int64_t file_size, int64_t chunk_size, int index)
 	return file_size - chunk_size * (int64_t)(count - 1);
 }
 
+int64_t nc_chunk_smaller(int64_t file_size, int64_t chunk_size)
+{
+	const int64_t mib = 1024 * 1024;
+	int64_t floor = (file_size + NC_CHUNK_MAX_COUNT - 1) / NC_CHUNK_MAX_COUNT;
+	floor = (floor + mib - 1) / mib * mib;
+	if (floor < NC_CHUNK_MIN)
+		floor = NC_CHUNK_MIN;
+	int64_t next = chunk_size / 2;
+	if (next < floor)
+		next = floor;
+	return next < chunk_size ? next : 0;
+}
+
 int nc_resume_from(const struct nc_dav_entry *entries, int n, int64_t file_size, int64_t chunk_size)
 {
 	const int count = nc_chunk_count(file_size, chunk_size);
@@ -694,6 +707,17 @@ enum nc_verify nc_verify(int64_t local_size, const char *local_sha256, int64_t r
 		if (tolower((unsigned char)local_sha256[i]) != tolower((unsigned char)remote_sha256[i]))
 			return NC_VERIFY_HASH;
 	return NC_VERIFY_OK;
+}
+
+enum nc_found nc_found_at_target(const char *our_etag, int64_t chunk_size, int64_t local_size, const char *remote_etag,
+				 int64_t remote_size)
+{
+	if (our_etag && *our_etag)
+		return remote_etag && strcmp(our_etag, remote_etag) == 0 && remote_size == local_size ? NC_FOUND_OURS
+												      : NC_FOUND_TAKEN;
+	if (chunk_size > 0 && local_size >= NC_CHUNK_MIN && remote_size == local_size)
+		return NC_FOUND_CHECK;
+	return NC_FOUND_TAKEN;
 }
 
 bool nc_may_delete(bool verified, int64_t hashed_size, int64_t hashed_mtime, int64_t now_size, int64_t now_mtime)

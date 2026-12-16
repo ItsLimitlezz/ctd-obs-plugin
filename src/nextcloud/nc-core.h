@@ -92,6 +92,10 @@ int nc_chunk_count(int64_t file_size, int64_t chunk_size);
 void nc_chunk_name(int index, char out[16]);
 /* Byte length of chunk i (1-based). */
 int64_t nc_chunk_length(int64_t file_size, int64_t chunk_size, int index);
+/* After the server refused a chunk this big (413): the next size to try, half of chunk_size but never under
+ * NC_CHUNK_MIN nor so small that the file would need more than NC_CHUNK_MAX_COUNT chunks. 0 when there is no smaller
+ * size to try. */
+int64_t nc_chunk_smaller(int64_t file_size, int64_t chunk_size);
 
 /* After a restart: which chunk to send next, from what the upload folder already holds. A chunk counts only if its
  * name is a chunk number and its size is exactly right. Returns the first missing or wrong chunk (1-based), or
@@ -109,6 +113,16 @@ enum nc_verify {
 
 /* Check 1: the size Nextcloud reports. Check 2: the SHA-256 of the file read back. Both must hold. */
 enum nc_verify nc_verify(int64_t local_size, const char *local_sha256, int64_t remote_size, const char *remote_sha256);
+
+/* A file is at the upload's target before (or instead of) the upload finishing. What is it? */
+enum nc_found {
+	NC_FOUND_OURS,  /* it has the ETag our upload got, and our size */
+	NC_FOUND_CHECK, /* no ETag recorded (the chunked upload's assembly was cut off while the server finished it) and
+			 * our size: ours only if the bytes read back are ours (nc_verify), else NC_FOUND_TAKEN */
+	NC_FOUND_TAKEN, /* another file has the name: never replaced, never deleted; claim another name */
+};
+enum nc_found nc_found_at_target(const char *our_etag, int64_t chunk_size, int64_t local_size, const char *remote_etag,
+				 int64_t remote_size);
 
 /* The local copy may be offered for deletion only when it was verified and is still exactly the file that was
  * hashed: same size and same modification time. */

@@ -139,11 +139,12 @@ static bool add_scene(void *param, obs_source_t *source)
 }
 
 /*
- * To CTD Relay always (obs.scene), to obs-websocket only on a real change (ProgramSceneChanged). scenes is the canvas's
- * whole list, so an app can map scenes before OBS ever switches to them. A change of the list alone goes out like a
- * resend (no "previous"), which apps take as a resync, never as a switch.
+ * To CTD Relay always (obs.scene), to obs-websocket on a real change (ProgramSceneChanged): a switch, or the canvas's
+ * scene list changing (a scene added, renamed or removed), but not the periodic resend. scenes is the canvas's whole
+ * list, so an app can map scenes before OBS ever switches to them. A change of the list alone goes out like a resend
+ * (no "previous"), which apps take as a resync, never as a switch.
  */
-static void post_scene(const char *canvas, const char *scene, const char *uuid, const char *previous, bool changed,
+static void post_scene(const char *canvas, const char *scene, const char *uuid, const char *previous, bool to_websocket,
 		       const struct scene_list *scenes)
 {
 	obs_data_t *data = obs_data_create();
@@ -157,7 +158,7 @@ static void post_scene(const char *canvas, const char *scene, const char *uuid, 
 		obs_data_set_string(data, "previous", previous);
 	obs_data_set_int(data, "atMs", (long long)(os_gettime_ns() / 1000000)); /* host clock, for ordering */
 	ms_post_event("obs.scene", data);
-	if (changed)
+	if (to_websocket)
 		ws_vendor_emit("ProgramSceneChanged", data);
 	obs_data_release(data);
 }
@@ -204,7 +205,7 @@ static bool watch_canvas(void *param, obs_canvas_t *canvas)
 		t->list = list.array;
 		obs_data_array_addref(t->list);
 		pthread_mutex_unlock(&watch.scenes_mutex);
-		post_scene(label, scene, uuid ? uuid : "", previous, changed, &list);
+		post_scene(label, scene, uuid ? uuid : "", previous, changed || list_changed, &list);
 		obs_data_array_release(list.array);
 	}
 	obs_source_release(source);
