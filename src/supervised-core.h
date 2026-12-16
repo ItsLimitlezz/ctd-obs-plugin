@@ -151,6 +151,7 @@ enum sv_out_state {
 	SV_OUT_STOPPED,      /* "stopped": stopped by a person (persisted) */
 	SV_OUT_UNSET,        /* "unset": no srtUrl (reason: srtUrlReason) */
 	SV_OUT_ERROR,        /* "error": anything else (reason) */
+	SV_OUT_OFF,          /* "off": the vertical canvas is switched off (Relay makes the vertical itself) */
 };
 const char *sv_out_state_name(enum sv_out_state state);
 
@@ -169,6 +170,7 @@ struct sv_output {
 	bool unset;   /* Relay gave no srtUrl (or none usable): wait for an event or the next start */
 	bool error;   /* setting it failed, or Relay couldn't be asked */
 	/* what a person decided */
+	bool off;        /* its canvas is switched off (the vertical canvas): never set, started or asked about */
 	bool paused;     /* stopped by a person: never started until a person starts it (persisted) */
 	bool paused_off; /* seen not running since it was paused (until then, still running is its stop finishing) */
 	/* what OBS says */
@@ -200,6 +202,10 @@ enum sv_output_action sv_output_tick(struct sv_output *o, bool active, unsigned 
 void sv_output_set(struct sv_output *o, bool address, bool error);
 /* A person stopped it, or started it again */
 void sv_output_person(struct sv_output *o, bool started);
+/* Its canvas switched off or on (the vertical canvas's own switch). Off: nothing is set, started or asked about, and
+ * the canvas stopping it isn't a person's stop. On again: it waits for the next Send stream to be set (address
+ * forgotten), then starts as at a first start. */
+void sv_output_set_off(struct sv_output *o, bool off);
 enum sv_out_state sv_output_state(const struct sv_output *o);
 
 /* The persisted part: whether a person stopped each output. <data dir>/ctd-obs/supervised-state.json, written
@@ -231,13 +237,19 @@ bool sv_state_path(sv_getenv_fn get, char *out, size_t size);
  *   CTD_OBS_FRESH_LANDSCAPE_KBPS   500-50000
  *   CTD_OBS_FRESH_VERTICAL_KBPS    500-50000
  *   CTD_OBS_FRESH_X264_PRESET      ultrafast, superfast, veryfast, faster, fast or medium (when the encoder is x264)
+ *   CTD_OBS_FRESH_VERTICAL_CANVAS  on, off or auto (default auto: off when OBS renders in software, no GPU; then
+ *                                  Relay makes the vertical from the landscape)
  * Applied only where the defaults are: on a profile first-run just created, never on an existing one. */
 struct sv_fresh_video {
 	int landscape_width, landscape_height, vertical_width, vertical_height, fps, landscape_kbps, vertical_kbps;
 	char x264_preset[16];
+	enum sv_vertical_canvas { SV_VCANVAS_AUTO, SV_VCANVAS_ON, SV_VCANVAS_OFF } vertical_canvas;
 	bool from_env; /* any variable was taken */
 };
 void sv_fresh_video_get(sv_getenv_fn get, struct sv_fresh_video *out);
+/* Whether a fresh profile starts with the vertical canvas on: CTD_OBS_FRESH_VERTICAL_CANVAS, else (auto) on with a GPU
+ * and off on software rendering (the CTO's no-GPU default: landscape only, 720p30). */
+bool sv_fresh_vertical_on(const struct sv_fresh_video *fv, bool software_rendering);
 
 /* The OBS profile counts as just created by this first run: the first supervised run in this data folder, OBS's
  * fresh scene collection, Simple output mode with the video bitrate left at OBS's own default (bitrate_is_default:

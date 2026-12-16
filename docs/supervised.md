@@ -193,6 +193,7 @@ defaults would (a profile just created), never to an existing profile:
 | --- | --- | --- |
 | `CTD_OBS_FRESH_LANDSCAPE` | landscape base and output size `WxH`, 64–8192 | `1280x720` |
 | `CTD_OBS_FRESH_VERTICAL` | vertical canvas size `WxH`, 64–8192 | `720x1280` |
+| `CTD_OBS_FRESH_VERTICAL_CANVAS` | `on`, `off` or `auto` | `auto`: off when OBS renders in software (no GPU), else on |
 | `CTD_OBS_FRESH_FPS` | whole frames per second, 10–60 (both canvases: the vertical canvas runs at OBS's rate) | `30` |
 | `CTD_OBS_FRESH_LANDSCAPE_KBPS` | 500–50000 | `4500` |
 | `CTD_OBS_FRESH_VERTICAL_KBPS` | 500–50000 (the vertical stream to CTD Relay follows the profile's encoder) | `3500` |
@@ -301,6 +302,14 @@ unless an admin turned it on). A desktop CTD OBS (no `CTD_OBS_SUPERVISED=1`) is 
   | `paused_by_user` | `true` exactly when `state` is `stopped` |
   | `sending` | `true` exactly when `state` is `live` |
 
+- **The vertical canvas's switch** (ctd-vertical-canvas `ctd_vertical_get_enabled` / `ctd_vertical_set_enabled`):
+  `GetSupervisedState` `verticalCanvas` (`true` / `false`), and `outputs.vertical.state` is `"off"` while it is off
+  (a seventh state; `/healthz` passes both on). Off: the plugin never sets, starts or publishes to the vertical input
+  (it still asks `/ingest` once for both, and ignores the vertical `srtUrl`), so Relay can make the vertical from the
+  landscape; the canvas stopping its output is no person's stop. On again: set from the next `/ingest` answer and
+  started, retrying with the backoff while Relay's own vertical still holds the input. A fresh profile starts with
+  it off when OBS renders in software (no GPU) and on with a GPU; `CTD_OBS_FRESH_VERTICAL_CANVAS` = `on` / `off` /
+  `auto` overrides that. An existing profile keeps what it has. A canvas without the switch (older) counts as on.
 - **`GetSupervisedState`** `renderer` / `rendererName` (once CTD OBS has loaded): what OBS draws with. `renderer` is
   `"software"` when OpenGL's renderer is a software one (Mesa llvmpipe / softpipe, lavapipe, swrast, OpenSWR,
   Microsoft Basic Render Driver: a server without a GPU), else `"gpu"`; `rendererName` is the renderer's name, printable

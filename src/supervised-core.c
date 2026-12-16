@@ -306,6 +306,8 @@ const char *sv_out_state_name(enum sv_out_state state)
 		return "stopped";
 	case SV_OUT_UNSET:
 		return "unset";
+	case SV_OUT_OFF:
+		return "off";
 	case SV_OUT_ERROR:
 	default:
 		return "error";
@@ -326,6 +328,11 @@ enum sv_output_action sv_output_tick(struct sv_output *o, bool active, unsigned 
 {
 	const bool was_active = o->active;
 	o->active = active;
+	if (o->off) {
+		/* its canvas is off: the canvas itself stops it; nothing to set, start or ask */
+		o->reconnecting = false;
+		return SV_ACT_NONE;
+	}
 	if (!active && o->paused)
 		o->paused_off = true;
 	if (active && o->paused && !o->paused_off)
@@ -383,6 +390,19 @@ void sv_output_set(struct sv_output *o, bool address, bool error)
 	}
 }
 
+void sv_output_set_off(struct sv_output *o, bool off)
+{
+	if (o->off == off)
+		return;
+	o->off = off;
+	/* either way: forget the address and the retries; on again, it is set by the next Send stream */
+	o->address = o->unset = o->error = false;
+	o->ever_live = o->dropped = false;
+	o->failures = 0;
+	o->next_start_ms = 0;
+	o->next_ask_ms = 0;
+}
+
 void sv_output_person(struct sv_output *o, bool started)
 {
 	o->paused = !started;
@@ -394,6 +414,8 @@ void sv_output_person(struct sv_output *o, bool started)
 
 enum sv_out_state sv_output_state(const struct sv_output *o)
 {
+	if (o->off)
+		return SV_OUT_OFF;
 	if (o->paused)
 		return SV_OUT_STOPPED;
 	if (o->unset)
@@ -736,5 +758,19 @@ void sv_fresh_video_get(sv_getenv_fn get, struct sv_fresh_video *out)
 			break;
 		}
 	}
+	const char *vc = get("CTD_OBS_FRESH_VERTICAL_CANVAS");
+	if (vc && (strcmp(vc, "on") == 0 || strcmp(vc, "off") == 0 || strcmp(vc, "auto") == 0)) {
+		out->vertical_canvas = vc[1] == 'n' ? SV_VCANVAS_ON : vc[1] == 'f' ? SV_VCANVAS_OFF : SV_VCANVAS_AUTO;
+		any = true;
+	}
 	out->from_env = any;
+}
+
+bool sv_fresh_vertical_on(const struct sv_fresh_video *fv, bool software_rendering)
+{
+	if (fv->vertical_canvas == SV_VCANVAS_ON)
+		return true;
+	if (fv->vertical_canvas == SV_VCANVAS_OFF)
+		return false;
+	return !software_rendering;
 }

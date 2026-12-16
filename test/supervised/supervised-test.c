@@ -403,6 +403,7 @@ static void test_outputs(void)
 	CHECK(strcmp(sv_out_state_name(SV_OUT_STOPPED), "stopped") == 0);
 	CHECK(strcmp(sv_out_state_name(SV_OUT_UNSET), "unset") == 0);
 	CHECK(strcmp(sv_out_state_name(SV_OUT_ERROR), "error") == 0);
+	CHECK(strcmp(sv_out_state_name(SV_OUT_OFF), "off") == 0);
 
 	/* 1 s doubling to 15 s */
 	CHECK(sv_restart_ms(0) == 0 && sv_restart_ms(1) == 1000 && sv_restart_ms(2) == 2000 &&
@@ -484,6 +485,26 @@ static void test_outputs(void)
 	t += 999999;
 	CHECK(sv_output_state(&o) == SV_OUT_ERROR && sv_output_tick(&o, false, t) == SV_ACT_NONE);
 	CHECK(sv_output_tick(&o, false, t + SV_UNSET_ASK_MS) == SV_ACT_REASK);
+
+	/* the vertical canvas switched off: "off", nothing set, started or asked, its stop no one's; on again: set by the
+	 * next Send stream, then a first start */
+	struct sv_output vo = {0};
+	sv_output_set(&vo, true, false);
+	CHECK(sv_output_tick(&vo, false, 1000) == SV_ACT_START);
+	CHECK(sv_output_tick(&vo, true, 2000) == SV_ACT_NONE && sv_output_state(&vo) == SV_OUT_LIVE);
+	sv_output_set_off(&vo, true);
+	CHECK(sv_output_state(&vo) == SV_OUT_OFF && !vo.address);
+	CHECK(sv_output_tick(&vo, true, 2500) == SV_ACT_NONE);  /* still stopping */
+	CHECK(sv_output_tick(&vo, false, 3000) == SV_ACT_NONE); /* stopped by its canvas: no drop, no retry */
+	CHECK(!vo.dropped && !vo.paused);
+	sv_output_set(&vo, false, false); /* a Send stream meanwhile (the glue skips it while off; even so) */
+	CHECK(sv_output_tick(&vo, false, 60000) == SV_ACT_NONE && sv_output_state(&vo) == SV_OUT_OFF);
+	sv_output_set_off(&vo, true); /* idempotent */
+	sv_output_set_off(&vo, false);
+	CHECK(sv_output_state(&vo) == SV_OUT_ERROR); /* on, nothing set yet (the glue shows "starting") */
+	CHECK(sv_output_tick(&vo, false, 61000) == SV_ACT_NONE);
+	sv_output_set(&vo, true, false);
+	CHECK(sv_output_tick(&vo, false, 61100) == SV_ACT_START);
 
 	/* the persisted stop */
 	char path[512];
@@ -568,6 +589,24 @@ static void test_fresh_video(void)
 	env_clear();
 	sv_fresh_video_get(NULL, &v);
 	CHECK(v.landscape_width == 1280 && !v.from_env);
+	/* the vertical canvas on a fresh profile: auto (off on software rendering), or as the environment says */
+	env_clear();
+	struct sv_fresh_video fa;
+	sv_fresh_video_get(fake_getenv, &fa);
+	CHECK(fa.vertical_canvas == SV_VCANVAS_AUTO && !fa.from_env);
+	CHECK(sv_fresh_vertical_on(&fa, false) && !sv_fresh_vertical_on(&fa, true));
+	env_set("CTD_OBS_FRESH_VERTICAL_CANVAS", "on");
+	sv_fresh_video_get(fake_getenv, &fa);
+	CHECK(fa.from_env && sv_fresh_vertical_on(&fa, true));
+	env_clear();
+	env_set("CTD_OBS_FRESH_VERTICAL_CANVAS", "off");
+	sv_fresh_video_get(fake_getenv, &fa);
+	CHECK(!sv_fresh_vertical_on(&fa, false));
+	env_clear();
+	env_set("CTD_OBS_FRESH_VERTICAL_CANVAS", "maybe");
+	sv_fresh_video_get(fake_getenv, &fa);
+	CHECK(fa.vertical_canvas == SV_VCANVAS_AUTO && !fa.from_env);
+	env_clear();
 }
 
 int main(void)
