@@ -184,6 +184,23 @@ supervised run, and **only when the OBS profile was just created by it**, before
 | Encoder | x264 `veryfast` (Simple output), unless the profile already uses a hardware H.264 encoder | the canvas's |
 | Keyframes | every 2 s (Simple output's own) | every 2 s |
 
+A lighter (or heavier) set can come from the container's environment: Relay Pro Max passes any `CTD_OBS_*` set on
+its container to CTD OBS. Each is optional; an invalid value keeps the default above; they apply only where the
+defaults would (a profile just created), never to an existing profile:
+
+| Variable | Value | Default |
+| --- | --- | --- |
+| `CTD_OBS_FRESH_LANDSCAPE` | landscape output size `WxH`, 64–8192 | `1280x720` |
+| `CTD_OBS_FRESH_VERTICAL` | vertical canvas size `WxH`, 64–8192 | `720x1280` |
+| `CTD_OBS_FRESH_FPS` | whole frames per second, 10–60 (both canvases: the vertical canvas runs at OBS's rate) | `30` |
+| `CTD_OBS_FRESH_LANDSCAPE_KBPS` | 500–50000 | `4500` |
+| `CTD_OBS_FRESH_VERTICAL_KBPS` | 500–50000 (the vertical stream to CTD Relay follows the profile's encoder) | `3500` |
+| `CTD_OBS_FRESH_X264_PRESET` | `ultrafast`, `superfast`, `veryfast`, `faster`, `fast`, `medium` (x264 only) | `veryfast` |
+
+For example, a 2-core box or CI runner: `CTD_OBS_FRESH_LANDSCAPE=960x540`, `CTD_OBS_FRESH_VERTICAL=540x960`,
+`CTD_OBS_FRESH_X264_PRESET=superfast`. The log line `[CTD] supervised: output sizes set (CTD_OBS_FRESH_*): …` says
+what was applied, and why the vertical size wasn't when the canvas refused it.
+
 "Just created" (`sv_profile_is_fresh`): no `supervised.json` yet (the first supervised run in this data folder),
 OBS's fresh scene collection, Simple output mode at OBS's default 2500 kb/s, and no CTD Relay stream server saved in
 the profile. Anything else: an existing profile, never changed. The vertical canvas's size and bitrate are set through

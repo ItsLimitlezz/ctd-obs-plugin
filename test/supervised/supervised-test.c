@@ -503,6 +503,39 @@ static void test_profile(void)
 	      SV_VERTICAL_HEIGHT == 1280 && SV_FPS == 30 && SV_LANDSCAPE_KBPS == 4500 && SV_VERTICAL_KBPS == 3500);
 }
 
+static void test_fresh_video(void)
+{
+	struct sv_fresh_video v;
+	env_clear();
+	sv_fresh_video_get(fake_getenv, &v);
+	CHECK(!v.from_env && v.landscape_width == 1280 && v.landscape_height == 720 && v.vertical_width == 720 &&
+	      v.vertical_height == 1280 && v.fps == 30 && v.landscape_kbps == 4500 && v.vertical_kbps == 3500 &&
+	      strcmp(v.x264_preset, "veryfast") == 0);
+	env_set("CTD_OBS_FRESH_LANDSCAPE", "960x540");
+	env_set("CTD_OBS_FRESH_VERTICAL", "540x960");
+	env_set("CTD_OBS_FRESH_FPS", "25");
+	env_set("CTD_OBS_FRESH_LANDSCAPE_KBPS", "2500");
+	env_set("CTD_OBS_FRESH_VERTICAL_KBPS", "2000");
+	env_set("CTD_OBS_FRESH_X264_PRESET", "superfast");
+	sv_fresh_video_get(fake_getenv, &v);
+	CHECK(v.from_env && v.landscape_width == 960 && v.landscape_height == 540 && v.vertical_width == 540 &&
+	      v.vertical_height == 960 && v.fps == 25 && v.landscape_kbps == 2500 && v.vertical_kbps == 2000 &&
+	      strcmp(v.x264_preset, "superfast") == 0);
+	/* invalid values keep the defaults */
+	env_clear();
+	env_set("CTD_OBS_FRESH_LANDSCAPE", "1280x");
+	env_set("CTD_OBS_FRESH_VERTICAL", "10x10");
+	env_set("CTD_OBS_FRESH_FPS", "240");
+	env_set("CTD_OBS_FRESH_LANDSCAPE_KBPS", "9x");
+	env_set("CTD_OBS_FRESH_X264_PRESET", "placebo");
+	sv_fresh_video_get(fake_getenv, &v);
+	CHECK(!v.from_env && v.landscape_width == 1280 && v.vertical_height == 1280 && v.fps == 30 &&
+	      v.landscape_kbps == 4500 && strcmp(v.x264_preset, "veryfast") == 0);
+	env_clear();
+	sv_fresh_video_get(NULL, &v);
+	CHECK(v.landscape_width == 1280 && !v.from_env);
+}
+
 int main(void)
 {
 	test_env();
@@ -511,6 +544,7 @@ int main(void)
 	test_stream();
 	test_outputs();
 	test_profile();
+	test_fresh_video();
 	test_plan();
 	test_grid();
 	if (failures) {

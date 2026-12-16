@@ -1268,6 +1268,8 @@ static void profile_destroy(struct ui_job *base)
 /* UI thread, before any output starts: a profile first-run just created gets sizes fit for a CPU-bound server
  * (landscape 1280x720 at 30 fps, 4500 kb/s; vertical 720x1280 at 30 fps, 3500 kb/s; x264 veryfast without a hardware
  * encoder; 2 s keyframes). An existing profile is never changed. */
+static const char *env_get(const char *name);
+
 static void profile_run(struct ui_job *base)
 {
 	struct profile_job *job = (struct profile_job *)base;
@@ -1281,51 +1283,81 @@ static void profile_run(struct ui_job *base)
 	struct count_inputs inputs = {0};
 	obs_enum_sources(count_input, &inputs);
 	const size_t first_items = scenes.sources.num ? scene_items(scenes.sources.array[0]) : 0;
-	const bool collection_fresh = sv_collection_is_fresh(scenes.sources.num, first_items, inputs.count);
+	const size_t scene_count = scenes.sources.num;
+	const bool collection_fresh = sv_collection_is_fresh(scene_count, first_items, inputs.count);
 	obs_frontend_source_list_free(&scenes);
-	dstr_free(&inputs.names);
 	const char *server = config_get_string(profile, "CTD", "RelayStreamServer");
-	const bool fresh =
-		sv_profile_is_fresh(sv.first_run, collection_fresh, config_get_string(profile, "Output", "Mode"),
-				    (long long)config_get_int(profile, "SimpleOutput", "VBitrate"), server && *server);
+	const char *mode = config_get_string(profile, "Output", "Mode");
+	const long long kbps = (long long)config_get_int(profile, "SimpleOutput", "VBitrate");
+	const bool fresh = sv_profile_is_fresh(sv.first_run, collection_fresh, mode, kbps, server && *server);
 	if (!fresh) {
-		snprintf(job->result, sizeof(job->result), "kept: an existing profile is never changed");
+		/* say which part made it count as an existing profile, so a wrong call can be traced */
+		if (!sv.first_run)
+			snprintf(job->result, sizeof(job->result),
+				 "kept: an existing profile is never changed (not the first supervised run here)");
+		else if (!collection_fresh)
+			snprintf(job->result, sizeof(job->result),
+				 "kept: an existing profile is never changed (the scene collection has %zu scene(s), "
+				 "%zu item(s) in the first, %zu other input(s)%s%s)",
+				 scene_count, first_items, inputs.count, inputs.count ? ": " : "",
+				 inputs.names.array ? inputs.names.array : "");
+		else
+			snprintf(
+				job->result, sizeof(job->result),
+				"kept: an existing profile is never changed (output mode %s, video bitrate %lld kb/s%s)",
+				mode && *mode ? mode : "Simple", kbps,
+				server && *server ? ", a CTD Relay server saved" : "");
+		dstr_free(&inputs.names);
 		return;
 	}
+	dstr_free(&inputs.names);
 	if (obs_frontend_streaming_active() || vertical_streaming()) {
 		snprintf(job->result, sizeof(job->result), "kept: an output was already running");
 		return;
 	}
+	/* the defaults, or a lighter set from the container's environment (CTD_OBS_FRESH_*, supervised-core.h) */
+	struct sv_fresh_video fv;
+	sv_fresh_video_get(env_get, &fv);
 	config_set_string(profile, "Output", "Mode", "Simple");
-	config_set_uint(profile, "Video", "OutputCX", SV_LANDSCAPE_WIDTH);
-	config_set_uint(profile, "Video", "OutputCY", SV_LANDSCAPE_HEIGHT);
-	config_set_uint(profile, "Video", "FPSType", 0); /* common */
-	config_set_string(profile, "Video", "FPSCommon", "30");
-	config_set_int(profile, "SimpleOutput", "VBitrate", SV_LANDSCAPE_KBPS);
+	config_set_uint(profile, "Video", "OutputCX", (uint64_t)fv.landscape_width);
+	config_set_uint(profile, "Video", "OutputCY", (uint64_t)fv.landscape_height);
+	if (fv.fps == 30) {
+		config_set_uint(profile, "Video", "FPSType", 0); /* common */
+		config_set_string(profile, "Video", "FPSCommon", "30");
+	} else {
+		config_set_uint(profile, "Video", "FPSType", 1); /* integer */
+		config_set_uint(profile, "Video", "FPSInt", (uint64_t)fv.fps);
+	}
+	config_set_int(profile, "SimpleOutput", "VBitrate", fv.landscape_kbps);
 	const char *encoder = config_get_string(profile, "SimpleOutput", "StreamEncoder");
 	const bool hardware = sv_simple_encoder_is_hardware(encoder);
 	if (!hardware) {
 		config_set_string(profile, "SimpleOutput", "StreamEncoder", "x264");
-		config_set_string(profile, "SimpleOutput", "Preset", "veryfast");
+		config_set_string(profile, "SimpleOutput", "Preset", fv.x264_preset);
 	}
 	/* Simple output's keyframes are every 2 s already (OBS sets keyint_sec 2) */
 	config_save_safe(profile, "tmp", NULL);
 	obs_frontend_reset_video();
-	/* the vertical canvas: its own size and bitrate, when it offers a way to set them */
+	/* the vertical canvas: its own size (its frame rate is OBS's; its Relay stream follows the profile's encoder) */
 	calldata_t cd = {0};
-	calldata_set_int(&cd, "width", SV_VERTICAL_WIDTH);
-	calldata_set_int(&cd, "height", SV_VERTICAL_HEIGHT);
-	calldata_set_int(&cd, "fps", SV_FPS);
-	calldata_set_int(&cd, "bitrate", SV_VERTICAL_KBPS);
+	calldata_set_int(&cd, "width", fv.vertical_width);
+	calldata_set_int(&cd, "height", fv.vertical_height);
+	calldata_set_int(&cd, "fps", fv.fps);
+	calldata_set_int(&cd, "bitrate", fv.vertical_kbps);
 	calldata_set_int(&cd, "keyint_sec", SV_KEYFRAME_S);
 	const bool vertical = proc_handler_call(obs_get_proc_handler(), "ctd_vertical_set_video", &cd) &&
 			      calldata_bool(&cd, "success");
+	const char *verror = calldata_string(&cd, "error");
+	char vresult[96];
+	if (vertical)
+		snprintf(vresult, sizeof(vresult), "%dx%d", fv.vertical_width, fv.vertical_height);
+	else
+		snprintf(vresult, sizeof(vresult), "left at the canvas's own size (%s)",
+			 verror && *verror ? verror : "it has no ctd_vertical_set_video");
 	calldata_free(&cd);
-	snprintf(job->result, sizeof(job->result), "set: landscape %dx%d at %d fps, %d kb/s, %s; vertical %s",
-		 SV_LANDSCAPE_WIDTH, SV_LANDSCAPE_HEIGHT, SV_FPS, SV_LANDSCAPE_KBPS,
-		 hardware ? encoder : "x264 veryfast",
-		 vertical ? "720x1280 at 30 fps, 3500 kb/s"
-			  : "left at the canvas's own settings (it has no ctd_vertical_set_video yet)");
+	snprintf(job->result, sizeof(job->result), "set%s: landscape %dx%d at %d fps, %d kb/s, %s%s%s; vertical %s",
+		 fv.from_env ? " (CTD_OBS_FRESH_*)" : "", fv.landscape_width, fv.landscape_height, fv.fps,
+		 fv.landscape_kbps, hardware ? encoder : "x264 ", hardware ? "" : fv.x264_preset, "", vresult);
 }
 
 static void profile_setup(void)

@@ -218,6 +218,23 @@ bool sv_state_path(sv_getenv_fn get, char *out, size_t size);
 #define SV_KEYFRAME_S 2
 #define SV_OBS_DEFAULT_KBPS 2500 /* OBS's own default video bitrate (Simple output) */
 
+/* The fresh profile's video, from the defaults above or the container's environment (any CTD_OBS_* on Relay Pro
+ * Max's container reaches CTD OBS): a lighter profile for a small box or a CI runner. Each variable is optional and an
+ * invalid value keeps the default:
+ *   CTD_OBS_FRESH_LANDSCAPE        "WxH" (landscape output size, 64-8192)
+ *   CTD_OBS_FRESH_VERTICAL         "WxH" (the vertical canvas, 64-8192)
+ *   CTD_OBS_FRESH_FPS              whole frames per second, 10-60
+ *   CTD_OBS_FRESH_LANDSCAPE_KBPS   500-50000
+ *   CTD_OBS_FRESH_VERTICAL_KBPS    500-50000
+ *   CTD_OBS_FRESH_X264_PRESET      ultrafast, superfast, veryfast, faster, fast or medium (when the encoder is x264)
+ * Applied only where the defaults are: on a profile first-run just created, never on an existing one. */
+struct sv_fresh_video {
+	int landscape_width, landscape_height, vertical_width, vertical_height, fps, landscape_kbps, vertical_kbps;
+	char x264_preset[16];
+	bool from_env; /* any variable was taken */
+};
+void sv_fresh_video_get(sv_getenv_fn get, struct sv_fresh_video *out);
+
 /* The OBS profile counts as just created by this first run: the first supervised run in this data folder, OBS's
  * fresh scene collection, Simple output mode at OBS's default video bitrate, and no CTD Relay stream server saved.
  * output_mode may be NULL (OBS's default: Simple). */
