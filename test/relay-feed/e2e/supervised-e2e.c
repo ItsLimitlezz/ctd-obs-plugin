@@ -5,9 +5,12 @@
  * the token or an SRT address's secrets:
  *   managed, link (connected after a 401 and a re-read of the token file), profile (from the environment), locked,
  *   refused (pairing, a new address and disconnect change nothing), token_matches (the file's new token is in use),
- *   rtsp_read (the extra feed's rtspReadUrl: checked, shown without its password), plan (the first-run scenes),
- *   stream (Send stream's targets from the profile's ingest: loopback SRT, never RTMP; a null srtUrl leaves that
- *   output unset with the reason).
+ *   rtsp_read (the extra feed's rtspReadUrl: checked, shown without its password), own_rtsp_absent (the profile's
+ *   own landscape and vertical are listed in /status without rtspReadUrl), reask (guest.feeds.changed on the SSE
+ *   stream asks for the addresses again, and the list keeps its rtspReadUrl although the event carries none), plan
+ *   (the first-run scenes), stream (Send stream's targets from the profile's ingest: loopback SRT, never RTMP, never
+ *   the empty serverUrl/streamKey; a null srtUrl leaves that output unset with Relay's srtUrlReason), server (the
+ *   API base in use: this start's port).
  * Usage: supervised-e2e EXPECTED_PROFILE EXPECTED_TOKEN SECONDS
  */
 
@@ -69,6 +72,27 @@ int main(int argc, char **argv)
 	printf("link=%s after_refusal=%s\n", link_name(s.link), saw_error ? "yes" : "no");
 	printf("profile=%s locked=%s snapshot_managed=%s\n", s.profile_id, s.profile_locked ? "yes" : "no",
 	       s.managed ? "yes" : "no");
+	printf("server=%s\n", s.server ? s.server : "");
+
+	/* the SSE stream's guest.feeds.changed (no address in it): the addresses are asked for again, and the list is
+	 * fetched again rather than taken from the event, so the extra feed keeps its rtspReadUrl */
+	for (int i = 0; i < 50 && !s.events_live; i++) {
+		os_sleep_ms(100);
+		ms_snapshot_free(&s);
+		ms_snapshot_get(&s);
+	}
+	const uint64_t seq_at_open = s.addresses_seq; /* the stream's opening already asked once */
+	bool reasked = false;
+	for (int i = 0; i < 60 && !reasked; i++) {
+		os_sleep_ms(100);
+		ms_snapshot_free(&s);
+		ms_snapshot_get(&s);
+		reasked = s.events_live && seq_at_open > 0 && s.addresses_seq > seq_at_open;
+	}
+	os_sleep_ms(1500); /* the list's GET, after the event */
+	char *after_event = ms_feed_rtsp_read_url(want_profile, "guest/q7m2x9k4tb");
+	printf("reask=%s rtsp_after_event=%s\n", reasked ? "yes" : "no", after_event ? "yes" : "no");
+	bfree(after_event);
 
 	/* nothing a person or a page asks changes the managed connection */
 	char *server_before = bstrdup(s.server);
@@ -95,6 +119,15 @@ int main(int argc, char **argv)
 	printf("rtsp_read=%s shown=%s\n", usable ? "yes" : "no", shown);
 	char *no_rtsp = ms_feed_rtsp_read_url(want_profile, "guest/c4n8w1p6zd");
 	printf("rtsp_read_absent=%s\n", no_rtsp ? "no" : "yes");
+	/* the profile's own inputs are in /status, online, without rtspReadUrl: never read, never in a scene */
+	char *own_l = ms_feed_rtsp_read_url(want_profile, "landscape");
+	char *own_v = ms_feed_rtsp_read_url(want_profile, "vertical");
+	obs_data_array_t *status_feeds = s.status ? obs_data_get_array(s.status, "feeds") : NULL;
+	printf("own_rtsp_absent=%s own_listed=%zu\n", !own_l && !own_v ? "yes" : "no",
+	       status_feeds ? obs_data_array_count(status_feeds) : (size_t)0);
+	obs_data_array_release(status_feeds);
+	bfree(own_l);
+	bfree(own_v);
 	bfree(rtsp);
 	bfree(no_rtsp);
 
@@ -137,6 +170,7 @@ int main(int argc, char **argv)
 			fh[m] = obs_data_array_item(fa, i);
 			in[m].feed = obs_data_get_string(fh[m], "feed");
 			in[m].srt_url = obs_data_get_string(fh[m], "srtUrl");
+			in[m].srt_url_reason = obs_data_get_string(fh[m], "srtUrlReason");
 		}
 		struct sv_stream_targets t;
 		sv_stream_targets(in, m, &t);

@@ -89,6 +89,30 @@ static void test_env(void)
 	sv_env_parse(fake_getenv, &env);
 	CHECK(env.supervised && !env.link && env.error[0]);
 
+	/* Relay Pro with no connection to give: URL and token file are empty strings, not unset; the profile is still
+	 * there. Empty counts as not set. */
+	env_clear();
+	env_set(SV_ENV_SUPERVISED, "1");
+	env_set(SV_ENV_RELAY_URL, "");
+	env_set(SV_ENV_TOKEN_FILE, "");
+	env_set(SV_ENV_PROFILE, "default");
+	sv_env_parse(fake_getenv, &env);
+	CHECK(env.supervised && !env.link && strstr(env.error, "not set") && strcmp(env.profile, "default") == 0);
+	env_clear();
+	env_set(SV_ENV_SUPERVISED, "1");
+	env_set(SV_ENV_RELAY_URL, "http://127.0.0.1:41234/api/v1");
+	env_set(SV_ENV_TOKEN_FILE, "");
+	sv_env_parse(fake_getenv, &env);
+	CHECK(!env.link && env.url[0] == '\0');
+
+	/* the port is whatever this start says: nothing is kept from an earlier one */
+	env_clear();
+	env_set(SV_ENV_SUPERVISED, "1");
+	env_set(SV_ENV_RELAY_URL, "http://127.0.0.1:52011/api/v1");
+	env_set(SV_ENV_TOKEN_FILE, "/data/obs-config/relay-internal.token");
+	sv_env_parse(fake_getenv, &env);
+	CHECK(env.link && strcmp(env.url, "http://127.0.0.1:52011/api/v1") == 0);
+
 	/* plain HTTP off this machine would put the token on the network */
 	env_clear();
 	env_set(SV_ENV_SUPERVISED, "1");
@@ -109,7 +133,9 @@ static void test_env(void)
 	CHECK(sv_relay_url_ok("http://127.10.0.3/api/v1"));
 	CHECK(sv_relay_url_ok("http://localhost:1/api/v1"));
 	CHECK(sv_relay_url_ok("http://[::1]:41234/api/v1"));
-	CHECK(sv_relay_url_ok("https://relay.example.com/api/v1"));
+	/* only Relay's internal link: the built-in token answers 403 internal_only anywhere else */
+	CHECK(!sv_relay_url_ok("https://relay.example.com/api/v1"));
+	CHECK(!sv_relay_url_ok("https://127.0.0.1:41234/api/v1"));
 	CHECK(!sv_relay_url_ok("http://relay.example.com/api/v1"));
 	CHECK(!sv_relay_url_ok("http://127.0.0.1.example.com/api/v1"));
 	CHECK(!sv_relay_url_ok("http://user:pass@127.0.0.1/api/v1"));
@@ -179,6 +205,14 @@ static void test_managed(void)
 	CHECK(!sv_refused_when_managed("SendStreamToRelay"));
 	CHECK(!sv_refused_when_managed(NULL));
 	CHECK(strcmp(SV_MANAGED_ERROR, "managed by Relay Pro") == 0);
+	CHECK(strcmp(SV_APP_ID, "ctd-obs-server") == 0); /* the only id the built-in token may register */
+
+	/* events carry no address: these make both GETs go again */
+	CHECK(sv_event_reasks_addresses("guest.feeds.changed"));
+	CHECK(sv_event_reasks_addresses("system.reset"));
+	CHECK(!sv_event_reasks_addresses("guest.feed.status"));
+	CHECK(!sv_event_reasks_addresses("chat.message"));
+	CHECK(!sv_event_reasks_addresses(NULL));
 
 	const char *ids[] = {"show-a", "default", "show-b"};
 	bool found = false;
@@ -199,32 +233,44 @@ static void test_stream(void)
 	/* Relay's shape: the server OBS's own key in the stream id, 20 ms latency */
 	const struct sv_ingest_feed both[] = {
 		{"landscape",
-		 "srt://127.0.0.1:8890?streamid=publish:live/show/landscape:key=K1&latency=20000&passphrase=p4ssphr4se1"},
-		{"vertical", "srt://127.0.0.1:8890?streamid=publish:live/show/vertical:key=K2&latency=20000"},
+		 "srt://127.0.0.1:8890?streamid=publish:live/show/landscape:key=K1&latency=20000&passphrase=p4ssphr4se1",
+		 NULL},
+		{"vertical", "srt://127.0.0.1:8890?streamid=publish:live/show/vertical:key=K2&latency=20000", NULL},
 	};
 	sv_stream_targets(both, 2, &t);
 	CHECK(t.any && t.landscape.url == both[0].srt_url && t.vertical.url == both[1].srt_url);
 	CHECK(!t.landscape.reason && !t.vertical.reason);
 
 	/* one present, one null (an input not marked "fed by CTD OBS (server)"): that one stays unset, with why */
-	const struct sv_ingest_feed landscape_only[] = {{"landscape", both[0].srt_url}, {"vertical", NULL}};
+	const struct sv_ingest_feed landscape_only[] = {{"landscape", both[0].srt_url, NULL}, {"vertical", NULL, NULL}};
 	sv_stream_targets(landscape_only, 2, &t);
 	CHECK(t.any && t.landscape.url && !t.vertical.url && strstr(t.vertical.reason, "fed by CTD OBS (server)"));
-	const struct sv_ingest_feed vertical_only[] = {{"landscape", ""}, {"vertical", both[1].srt_url}};
+	const struct sv_ingest_feed vertical_only[] = {{"landscape", "", ""}, {"vertical", both[1].srt_url, NULL}};
 	sv_stream_targets(vertical_only, 2, &t);
 	CHECK(t.any && !t.landscape.url && t.vertical.url == both[1].srt_url && strstr(t.landscape.reason, "srtUrl"));
 
+	/* as built: a null srtUrl comes with srtUrlReason, Relay's sentence, which is what is shown */
+	static const char live_reason[] = "The profile is live: CTD OBS can feed it once the show has ended.";
+	const struct sv_ingest_feed with_reason[] = {{"landscape", NULL, live_reason},
+						     {"vertical", both[1].srt_url, NULL}};
+	sv_stream_targets(with_reason, 2, &t);
+	CHECK(t.any && !t.landscape.url && t.landscape.reason == live_reason && t.vertical.url && !t.vertical.reason);
+	/* a reason next to an address changes nothing */
+	const struct sv_ingest_feed address_and_reason[] = {{"landscape", both[0].srt_url, live_reason}};
+	sv_stream_targets(address_and_reason, 1, &t);
+	CHECK(t.landscape.url == both[0].srt_url && !t.landscape.reason);
+
 	/* both null (SRT off): nothing to set, never RTMP instead */
-	const struct sv_ingest_feed none[] = {{"landscape", NULL}, {"vertical", NULL}};
+	const struct sv_ingest_feed none[] = {{"landscape", NULL, NULL}, {"vertical", NULL, NULL}};
 	sv_stream_targets(none, 2, &t);
 	CHECK(!t.any && !t.landscape.url && !t.vertical.url && t.landscape.reason && t.vertical.reason);
 
 	/* the public ingest address, a LAN one or RTMP: not loopback SRT */
-	const struct sv_ingest_feed public_host[] = {{"landscape", "srt://relay.example.com:8890?streamid=x"},
-						     {"vertical", "srt://192.0.2.10:8890?streamid=y"}};
+	const struct sv_ingest_feed public_host[] = {{"landscape", "srt://relay.example.com:8890?streamid=x", NULL},
+						     {"vertical", "srt://192.0.2.10:8890?streamid=y", NULL}};
 	sv_stream_targets(public_host, 2, &t);
 	CHECK(!t.any && strstr(t.landscape.reason, "loopback") && strstr(t.vertical.reason, "loopback"));
-	const struct sv_ingest_feed rtmp[] = {{"landscape", "rtmp://127.0.0.1:1935/live"}};
+	const struct sv_ingest_feed rtmp[] = {{"landscape", "rtmp://127.0.0.1:1935/live", NULL}};
 	sv_stream_targets(rtmp, 1, &t);
 	CHECK(!t.any && strstr(t.vertical.reason, "no such feed"));
 	sv_stream_targets(NULL, 0, &t);
@@ -349,12 +395,122 @@ static void test_grid(void)
 	CHECK(r.w == 0);
 }
 
+static void test_outputs(void)
+{
+	CHECK(strcmp(sv_out_state_name(SV_OUT_LIVE), "live") == 0);
+	CHECK(strcmp(sv_out_state_name(SV_OUT_RECONNECTING), "reconnecting") == 0);
+	CHECK(strcmp(sv_out_state_name(SV_OUT_STARTING), "starting") == 0);
+	CHECK(strcmp(sv_out_state_name(SV_OUT_STOPPED), "stopped") == 0);
+	CHECK(strcmp(sv_out_state_name(SV_OUT_UNSET), "unset") == 0);
+	CHECK(strcmp(sv_out_state_name(SV_OUT_ERROR), "error") == 0);
+
+	/* 1 s doubling to 15 s */
+	CHECK(sv_restart_ms(0) == 0 && sv_restart_ms(1) == 1000 && sv_restart_ms(2) == 2000 &&
+	      sv_restart_ms(3) == 4000);
+	CHECK(sv_restart_ms(4) == 8000 && sv_restart_ms(5) == 15000 && sv_restart_ms(40) == 15000);
+
+	struct sv_output o;
+	memset(&o, 0, sizeof(o));
+	CHECK(sv_output_state(&o) == SV_OUT_ERROR); /* nothing set yet */
+	CHECK(sv_output_tick(&o, false, 1000) == SV_ACT_NONE);
+
+	/* Send stream set it: started at once */
+	sv_output_set(&o, true, false);
+	CHECK(sv_output_state(&o) == SV_OUT_STARTING);
+	CHECK(sv_output_tick(&o, false, 1000) == SV_ACT_START);
+	CHECK(sv_output_tick(&o, false, 1500) == SV_ACT_NONE); /* connecting */
+	CHECK(sv_output_tick(&o, true, 1800) == SV_ACT_NONE);
+	CHECK(sv_output_state(&o) == SV_OUT_LIVE);
+	o.reconnecting = true; /* OBS's own retries */
+	CHECK(sv_output_state(&o) == SV_OUT_RECONNECTING);
+	o.reconnecting = false;
+
+	/* steady, then dropped: asked again and started 1 s later */
+	CHECK(sv_output_tick(&o, true, 20000) == SV_ACT_NONE && o.failures == 0);
+	CHECK(sv_output_tick(&o, false, 21000) == SV_ACT_NONE);
+	CHECK(sv_output_state(&o) == SV_OUT_RECONNECTING);
+	CHECK(sv_output_tick(&o, false, 21500) == SV_ACT_NONE);
+	CHECK(sv_output_tick(&o, false, 22000) == SV_ACT_REASK_AND_START);
+	/* it doesn't come up: the next tries never sooner than the connect window (4 s), then 8, 15, 15 s */
+	CHECK(sv_output_tick(&o, false, 22000 + SV_CONNECT_WAIT_MS - 1) == SV_ACT_NONE);
+	CHECK(sv_output_tick(&o, false, 22000 + SV_CONNECT_WAIT_MS) == SV_ACT_REASK_AND_START);
+	unsigned long long t = 22000 + SV_CONNECT_WAIT_MS;
+	unsigned long long waits[] = {4000, 4000, 8000, 15000, 15000};
+	for (size_t i = 0; i < 5; i++) {
+		CHECK(sv_output_tick(&o, false, t + waits[i] - 1) == SV_ACT_NONE);
+		CHECK(sv_output_tick(&o, false, t + waits[i]) == SV_ACT_REASK_AND_START);
+		t += waits[i];
+	}
+	CHECK(sv_output_state(&o) == SV_OUT_RECONNECTING);
+	/* back: live, the backoff from 1 s again once steady */
+	CHECK(sv_output_tick(&o, true, t + 500) == SV_ACT_NONE && sv_output_state(&o) == SV_OUT_LIVE);
+	CHECK(sv_output_tick(&o, true, t + 500 + SV_LIVE_STEADY_MS) == SV_ACT_NONE && o.failures == 0);
+
+	/* a person stops it: never started again, across ticks; a person's start (running while paused) clears it */
+	sv_output_person(&o, false);
+	CHECK(sv_output_tick(&o, true, t + 19000) == SV_ACT_NONE && o.paused); /* still stopping: no start by anyone */
+	CHECK(sv_output_tick(&o, false, t + 20000) == SV_ACT_NONE);
+	CHECK(sv_output_tick(&o, false, t + 90000) == SV_ACT_NONE);
+	CHECK(sv_output_state(&o) == SV_OUT_STOPPED);
+	CHECK(sv_output_tick(&o, true, t + 91000) == SV_ACT_NONE && !o.paused && sv_output_state(&o) == SV_OUT_LIVE);
+	/* or explicitly (SendStreamToRelay with start) */
+	sv_output_person(&o, false);
+	sv_output_tick(&o, false, t + 92000);
+	sv_output_person(&o, true);
+	CHECK(sv_output_tick(&o, false, t + 92100) != SV_ACT_NONE);
+
+	/* Relay gives no srtUrl (unmarked; switched on mid-show): unset, no retry until Send stream says otherwise */
+	sv_output_set(&o, false, false);
+	CHECK(sv_output_state(&o) == SV_OUT_UNSET);
+	CHECK(sv_output_tick(&o, false, t + 200000) == SV_ACT_NONE);
+	CHECK(sv_output_tick(&o, false, t + 900000) == SV_ACT_NONE);
+	sv_output_set(&o, true, false); /* guest.feeds.changed, an ingest change, the next start */
+	CHECK(sv_output_tick(&o, false, t + 900001) == SV_ACT_START);
+	/* setting it failed: error */
+	sv_output_set(&o, false, true);
+	CHECK(sv_output_state(&o) == SV_OUT_ERROR && sv_output_tick(&o, false, t + 999999) == SV_ACT_NONE);
+
+	/* the persisted stop */
+	char path[512];
+	env_clear();
+	CHECK(!sv_state_path(fake_getenv, path, sizeof(path)));
+	env_set(SV_ENV_DATA_DIR, "/data/obs/");
+	CHECK(sv_state_path(fake_getenv, path, sizeof(path)) &&
+	      strcmp(path, "/data/obs/ctd-obs/supervised-state.json") == 0);
+	const char *file = "supervised-state-test.json";
+	bool l = true, v = true;
+	remove(file);
+	CHECK(!sv_state_read(file, &l, &v) && !l && !v); /* missing: neither */
+	CHECK(sv_state_write(file, true, false));
+	CHECK(sv_state_read(file, &l, &v) && l && !v);
+	CHECK(sv_state_write(file, false, true));
+	CHECK(sv_state_read(file, &l, &v) && !l && v);
+	remove(file);
+}
+
+static void test_profile(void)
+{
+	CHECK(sv_profile_is_fresh(true, true, "Simple", 2500, false));
+	CHECK(sv_profile_is_fresh(true, true, NULL, 2500, false));
+	CHECK(!sv_profile_is_fresh(false, true, "Simple", 2500, false)); /* not the first supervised run */
+	CHECK(!sv_profile_is_fresh(true, false, "Simple", 2500, false)); /* a collection someone made */
+	CHECK(!sv_profile_is_fresh(true, true, "Advanced", 2500, false));
+	CHECK(!sv_profile_is_fresh(true, true, "Simple", 6000, false)); /* a bitrate someone chose */
+	CHECK(!sv_profile_is_fresh(true, true, "Simple", 2500, true));  /* already sent to a CTD Relay */
+	CHECK(sv_simple_encoder_is_hardware("nvenc") && sv_simple_encoder_is_hardware("apple_h264"));
+	CHECK(!sv_simple_encoder_is_hardware("x264") && !sv_simple_encoder_is_hardware(NULL));
+	CHECK(SV_LANDSCAPE_WIDTH == 1280 && SV_LANDSCAPE_HEIGHT == 720 && SV_VERTICAL_WIDTH == 720 &&
+	      SV_VERTICAL_HEIGHT == 1280 && SV_FPS == 30 && SV_LANDSCAPE_KBPS == 4500 && SV_VERTICAL_KBPS == 3500);
+}
+
 int main(void)
 {
 	test_env();
 	test_token();
 	test_managed();
 	test_stream();
+	test_outputs();
+	test_profile();
 	test_plan();
 	test_grid();
 	if (failures) {

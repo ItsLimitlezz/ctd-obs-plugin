@@ -23,20 +23,23 @@ dock. Pick the profile and the feed. It plays about 3 seconds behind the sender.
 ## RTSP when Relay offers it
 
 Relay Pro's media lane may offer a feed over RTSP as well: an optional **`rtspReadUrl`** on the feed object of its
-listing (`GET /profiles/{id}/guest-feeds` for extra feeds, `GET /status` `feeds[]` for the profile's own), on the
-internal link only, with the built-in token only. A supervised CTD OBS then reads cameras from MediaMTX over
-loopback RTSP/TCP, about a second sooner than HLS (docs/supervised.md). Field and form agreed with Relay Pro (Lester,
-2026-12-16); a Relay that doesn't send it changes nothing.
+listing (`GET /profiles/{id}/guest-feeds` for extra feeds, `GET /status` `feeds[]` for the feeds this OBS may read),
+on the internal link only, with the built-in token only. A supervised CTD OBS then reads cameras from MediaMTX over
+loopback RTSP/TCP, about a second sooner than HLS (docs/supervised.md). As built in Relay Pro Max (relay-pro, branch
+`max`, docs/relay-pro/MAX-INTEGRATION.md, "For Lucia: the built-in connection as built"); a Relay that doesn't send
+it changes nothing.
 
 | | |
 | --- | --- |
-| Form | `rtsp://ctdobs:<password>@127.0.0.1:8554/<path>`: read only, one password per path, served on loopback only. |
+| Form | `rtsp://ctdobs:<password>@127.0.0.1:<rtsp port>/guest/<slot>` (extra feeds) or `…/live/<feed>` (`…/live/<slug>/<feed>`): read only, one URL-safe password per path, served on loopback only. TCP only. |
+| Absent | The key is **absent** (not `null`) while Relay's RTSP listener is off. There is no `srtReadUrl`. |
+| Own feeds | The profile's own `landscape` and `vertical` are in `GET /status` (shown online) **without** `rtspReadUrl`: they are this OBS's outputs, and Relay refuses reading them. Never in a scene (the feedback check, and the first-run collection uses extra feeds only). |
 | Accepted | `rtsp://` only, host exactly `127.0.0.1` or `[::1]`, optional port, a path; nothing else (`rf_rtsp_check`). Anything else is ignored and the source stays on HLS. Not SRT: srtla_rec makes remote SRT senders look like 127.0.0.1, so SRT "on loopback" proves nothing. |
 | How it plays | Through the same engine (its open_url mode), FFmpeg's RTSP demuxer with `rtsp_transport=tcp` (never UDP) and a 5 s socket timeout. The password travels in the URL's user info, which the engine strips from anything it logs. Pacing, decoders, audio repair, the card and sync groups are the same as for HLS. |
 | When | Each attempt (`rf_use_rtsp`): RTSP for the first 3 attempts in a row; after that HLS and RTSP take turns, so an HLS attempt (with its probe) can still say why a feed doesn't play (offline, no permission). A session that played starts again with RTSP. |
 | Fallback | HLS, exactly as above, whenever there is no acceptable `rtspReadUrl` or it's HLS's turn. |
 | Secrets | The address carries a read password: never logged, shown, saved in the source's settings or put in a scene collection. Read from the client's listing at every attempt. |
-| Events | A `guest.feed.status` event without `rtspReadUrl` keeps the listing's until the next listing (every minute). |
+| Events | Relay's events carry no address. A `guest.feed.status` event keeps the listing's `rtspReadUrl` until the next listing (every minute). In supervised mode `guest.feeds.changed` (and `system.reset`, and a new event stream) asks for the list again instead of taking it from the event, and asks for the outputs' addresses again too. |
 
 The log says which transport a source plays over ("playing over RTSP/TCP (Relay's rtspReadUrl)" / "playing over
 HLS").
