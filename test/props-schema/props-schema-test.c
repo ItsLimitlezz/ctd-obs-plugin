@@ -572,7 +572,8 @@ static void test_sandbox_symlinks(void)
 
 	/* the cleaned path comes back */
 	CHECK(pj_sandboxed(AT("media//sub/./"), out, sizeof(out), roots, 1));
-	CHECK(strcmp(out, AT("media/sub")) == 0);
+	char expect[PJ_PATH_MAX]; /* TMPDIR may end in '/' (macOS): compare with the cleaned spelling */
+	CHECK(pj_path_clean(AT("media/sub"), expect, sizeof(expect)) && strcmp(out, expect) == 0);
 
 	const char *const links[] = {"media/link_out", "media/link_file", "media/link_in", "media/link_root"};
 	for (size_t i = 0; i < sizeof(links) / sizeof(links[0]); i++)
