@@ -86,6 +86,7 @@ struct ctd_engine {
 	struct hw_decode hw;
 	bool hw_given_up;    /* Auto: the graphics card failed, so this worker decodes on the CPU from now on */
 	bool hw_skip_next;   /* Hardware: it failed last connection, so this one decodes on the CPU */
+	bool hw_map_failed;  /* F8: reading pictures in place failed once, so this decoder copies them out instead */
 	char hw_logged[128]; /* the last graphics-card problem logged, so each is logged once */
 
 	/* input, owned by the worker: what it last reported, so it only calls back on a change */
@@ -169,6 +170,8 @@ struct ctd_engine {
 	double audio_delay_pending_ns; /* what the frame being stretched adds, before the next one is stamped */
 	int video_step_wait;           /* frames until the next single-frame step */
 	long limit_logged_ms;
+	bool no_video_track; /* the session plays no video (none in the stream, or no decoder): its delay can't move */
+	bool no_audio_track; /* the same for audio */
 	/* published */
 	volatile long video_delay_ms;
 	volatile long audio_delay_ms;
@@ -825,8 +828,10 @@ static void publish_delay(struct ctd_engine *e)
 	if (limit > 0 && video_goal > (double)limit * 1e6)
 		video_goal = (double)limit * 1e6;
 	const double audio_goal = (double)(eng_load_long(&e->audio_delay_target_ms) + group) * 1e6;
-	const bool video_there = e->audio_only || fabs(e->video_delay_ns - video_goal) <= frame_ns(e) / 2;
-	const bool audio_there = e->no_audio || fabs(e->audio_delay_ns - audio_goal) <= 1000000.0;
+	/* a track the session doesn't play never moves, so it can't hold the other one up */
+	const bool video_there = e->audio_only || e->no_video_track ||
+				 fabs(e->video_delay_ns - video_goal) <= frame_ns(e) / 2;
+	const bool audio_there = e->no_audio || e->no_audio_track || fabs(e->audio_delay_ns - audio_goal) <= 1000000.0;
 	eng_store_bool(&e->delay_settled, video_there && audio_there);
 }
 
@@ -910,8 +915,11 @@ static bool step_video_delay(struct ctd_engine *e, const AVFrame *picture)
 	return false;
 }
 
-/* one decoded picture, stamped on the live clock, out now or into the delay queue */
-static void put_picture(struct ctd_engine *e, const AVFrame *picture, uint64_t timestamp)
+/*
+ * one decoded picture, stamped on the live clock, out now or into the delay queue. mapped: it's read in place in the
+ * decoder's buffer (F8, hw_decode_map), so one that has to wait is copied first and the buffer goes back at once.
+ */
+static void put_picture(struct ctd_engine *e, const AVFrame *picture, uint64_t timestamp, bool mapped)
 {
 	if (!step_video_delay(e, picture)) {
 		publish_delay(e);
@@ -923,6 +931,15 @@ static void put_picture(struct ctd_engine *e, const AVFrame *picture, uint64_t t
 		hand_out_picture(e, picture, timestamp);
 		return;
 	}
+	AVFrame *own = NULL;
+	if (mapped) {
+		own = hw_decode_copy(picture);
+		if (!own) {
+			hand_out_picture(e, picture, timestamp); /* out of memory: no delay for this one */
+			return;
+		}
+		picture = own;
+	}
 	/* the cap is a hard limit: a picture that doesn't fit pushes the oldest out early */
 	const size_t cap = delay_cap_bytes(e);
 	while (e->delay.pictures && e->delay.picture_bytes + delay_picture_size(picture) > cap) {
@@ -932,6 +949,7 @@ static void put_picture(struct ctd_engine *e, const AVFrame *picture, uint64_t t
 	}
 	if (!delay_push_picture(&e->delay, picture, timestamp))
 		hand_out_picture(e, picture, timestamp);
+	av_frame_free(&own); /* the queue holds its own reference */
 	release_delayed(e);
 }
 
@@ -1478,6 +1496,7 @@ static bool run_session(struct ctd_engine *e, const char *url, const char *strea
 	bool connected = false;
 	bool on_gpu = false;
 	bool refusal_logged = false;
+	bool map_logged = false;       /* F8: said once per connection that pictures are read in place */
 	unsigned gpu_errors = 0;       /* graphics-card decode errors in a row */
 	const char *gpu_failed = NULL; /* why the graphics card was given up mid-session */
 
@@ -1586,6 +1605,8 @@ static bool run_session(struct ctd_engine *e, const char *url, const char *strea
 	eng_log(e, CTD_LOG_INFO, "connected: video=%s%s%s audio=%s", vdec ? vdec->codec->name : "none",
 		on_gpu ? " on " : "", on_gpu ? hw_decode_name(&e->hw) : "", adec ? adec->codec->name : "none");
 	eng_store_long(&e->video_device, on_gpu ? (long)e->hw.type : 0);
+	e->no_video_track = !vdec; /* for "settled" (publish_delay) */
+	e->no_audio_track = !adec;
 	note_connected_input(e, vdec, adec);
 	/* the stream's own frame rate, for "low frame rate" (6.2) */
 	if (video_index >= 0) {
@@ -1660,8 +1681,24 @@ static bool run_session(struct ctd_engine *e, const char *url, const char *strea
 				decoded++;
 				gpu_errors = 0;
 				const AVFrame *picture = frame;
+				bool mapped = false;
 				if (on_gpu && hw_decode_on_gpu(&e->hw, frame)) {
-					if (!hw_decode_download(gpu_copy, frame)) {
+					/* F8: on a Mac, read it where VideoToolbox left it; otherwise copy it out */
+					if (HW_DECODE_MAPS && !e->hw_map_failed) {
+						mapped = hw_decode_map(gpu_copy, frame);
+						if (!mapped) {
+							e->hw_map_failed = true;
+							eng_log(e, CTD_LOG_WARNING,
+								"%s pictures can't be read in place: copying them out instead",
+								hw_decode_name(&e->hw));
+						} else if (!map_logged) {
+							eng_log(e, CTD_LOG_INFO,
+								"%s pictures go to OBS without a copy (read in place)",
+								hw_decode_name(&e->hw));
+							map_logged = true;
+						}
+					}
+					if (!mapped && !hw_decode_download(gpu_copy, frame)) {
 						gpu_failed = "copying a picture back from the graphics card failed";
 						av_frame_unref(frame);
 						break;
@@ -1685,7 +1722,7 @@ static bool run_session(struct ctd_engine *e, const char *url, const char *strea
 				note_lateness(&e->late_video_ns, &e->late_video_set, now_ns(e), timestamp); /* A3 */
 				read_sei_timecode(e, frame, pts_ns, timestamp);                             /* S4 */
 				check_picture(e, picture, timestamp);                                       /* S16 */
-				put_picture(e, picture, timestamp); /* now, or after the delay (S1) */
+				put_picture(e, picture, timestamp, mapped); /* now, or after the delay (S1) */
 				av_frame_unref(frame);
 				av_frame_unref(gpu_copy);
 			}
@@ -1805,6 +1842,7 @@ void ctd_engine_run(struct ctd_engine *e)
 	e->hw.format = AV_PIX_FMT_NONE;
 	e->hw_given_up = false;
 	e->hw_skip_next = false;
+	e->hw_map_failed = false;
 	e->hw_logged[0] = '\0';
 
 	while (!stopping(e)) {

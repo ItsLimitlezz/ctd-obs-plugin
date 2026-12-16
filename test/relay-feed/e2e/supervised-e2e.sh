@@ -27,7 +27,7 @@ OBS="$(pkg-config --cflags libobs)"
 E="$ROOT/src/engine"
 gcc -std=gnu11 -O1 -Wall -Wextra -I"$HERE" -I"$ROOT/src" -I"$E" $OBS -o "$WORK/supervised-e2e" \
 	"$HERE/supervised-e2e.c" "$HERE/ms-stubs.c" "$ROOT/src/multistream.c" "$ROOT/src/supervised-core.c" \
-	"$ROOT/src/http-client.c" "$ROOT/src/show/json.c" "$ROOT/src/show/show-fs.c" "$ROOT/src/obs/relay-feed-core.c" \
+	"$ROOT/src/http-client.c" "$ROOT/src/show/json.c" "$ROOT/src/show/show-fs.c" "$ROOT/src/obs/relay-feed-core.c" "$ROOT/src/sync/relay-timing.c" \
 	$(pkg-config --libs libobs libcurl) $FF_LIBS -lpthread -lm
 gcc -std=gnu11 -O1 -Wall -Wextra -I"$E" -I"$ROOT/src/obs" -o "$WORK/hls-play" "$HERE/hls-play.c" "$E/engine.c" \
 	"$E/audio-norm.c" "$E/hw-decode.c" "$E/delay-queue.c" "$E/ltc.c" "$E/sync-group.c" "$E/tc-text.c" \

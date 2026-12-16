@@ -5,12 +5,14 @@
 #   macos-smoke.sh <the build's .pkg, .tar.xz or .zip>
 #   OBS_VERSION      32.2.2 (the version buildspec.json builds against)
 #   MEDIAMTX_VERSION v1.21.3
+#   SMOKE_RENDERER   OpenGL (OBS's default) or Metal (CTD OBS F8: the run checks OBS really drew with it)
 #   SMOKE_ALLOW_RUNNER_CRASH=1  if OBS dies by itself with the known crash of GitHub's arm64 runners (issue #30), report
 #                               it as a warning and stop, instead of failing every check after it
 set -euo pipefail
 
 package="$1"
 obs_version="${OBS_VERSION:-32.2.2}"
+renderer="${SMOKE_RENDERER:-OpenGL}"
 mediamtx_version="${MEDIAMTX_VERSION:-v1.21.3}"
 here="$(cd "$(dirname "$0")" && pwd)"
 out="${here}/out/macos"
@@ -147,6 +149,7 @@ ProfileDir=CTD_Smoke
 SceneCollection=CTD Smoke
 SceneCollectionFile=CTD_Smoke
 EOF
+  printf '[Video]\nRenderer=%s\n' "${renderer}" >> "${config}/${ini}"
 done
 cat > "${config}/basic/profiles/CTD_Smoke/basic.ini" << 'EOF'
 [General]
@@ -192,6 +195,11 @@ obs_pid=$!
 
 if wait_for '\[CTD\] live-source: plugin loaded' 60; then
   pass "plugin loaded: $(grep -h -o '\[CTD\] live-source: plugin loaded.*' "$(log_file)" | head -n 1)"
+  if grep -q "Initializing ${renderer}" "$(log_file)"; then
+    pass "OBS draws with ${renderer}"
+  else
+    fail "OBS was set to ${renderer} but started $(grep -h -o -E 'Initializing (OpenGL|Metal)' "$(log_file)" | head -n 1)"
+  fi
 else
   fail "the plugin didn't load"
   grep -i -E 'ctd-live|\[CTD\]|dlopen|failed to load' "$(log_file)" 2> /dev/null | head -n 20 || true
@@ -200,6 +208,14 @@ if wait_for '\[CTD\] live-source: CTD Test: connected:' 60; then
   line="$(grep -h -o 'connected: video=.*' "$(log_file)" | head -n 1)"
   pass "the source connected: ${line}"
   [[ "${line}" == *videotoolbox* ]] || note "video isn't on VideoToolbox: ${line}"
+  # F8: VideoToolbox's pictures go to OBS read in place, without a copy
+  if [[ "${line}" == *videotoolbox* ]]; then
+    if wait_for 'videotoolbox pictures go to OBS without a copy' 10; then
+      pass "VideoToolbox pictures read in place (no copy)"
+    else
+      fail "VideoToolbox pictures weren't read in place: $(grep -h -o 'videotoolbox pictures.*' "$(log_file)" | head -n 1)"
+    fi
+  fi
 else
   kill -0 "${obs_pid}" 2> /dev/null || runner_crash
   fail "the source didn't connect to the test feed"

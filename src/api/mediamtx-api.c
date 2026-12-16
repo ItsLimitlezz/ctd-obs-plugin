@@ -96,13 +96,17 @@ static enum mtx_api_status http_request(const struct mtx_api_server *server, con
 {
 	struct dstr url = {0};
 	/* an IPv6 literal needs brackets in a URL */
-	dstr_printf(&url, strchr(server->host, ':') ? "http://[%s]:%d%s" : "http://%s:%d%s", server->host, server->port,
-		    path);
+	dstr_printf(&url, strchr(server->host, ':') ? "%s://[%s]:%d%s" : "%s://%s:%d%s", server->tls ? "https" : "http",
+		    server->host, server->port, path);
 
 	AVDictionary *options = NULL;
 	av_dict_set(&options, "method", method, 0);
 	av_dict_set(&options, "seekable", "0", 0);
 	av_dict_set(&options, "rw_timeout", "3000000", 0); /* microseconds */
+	/* like src/http-client.c: check an https certificate (FFmpeg doesn't by default; only the tls protocol reads
+	 * it), and never follow a redirect, which would carry the credentials somewhere else */
+	av_dict_set(&options, "tls_verify", "1", 0);
+	av_dict_set(&options, "max_redirects", "0", 0);
 	char *headers = basic_auth_header(server->user, server->pass, server->token);
 	if (headers)
 		av_dict_set(&options, "headers", headers, 0);

@@ -293,6 +293,45 @@ static void test_relay_timing(void)
 	CHECK(relay_timing_find_for_path(&t, "live/vertical?key=abc") == v);
 	CHECK(relay_timing_find_for_path(&t, "live/cam1") == NULL);
 	CHECK(relay_timing_find_for_path(&t, "") == NULL && relay_timing_find_for_path(NULL, "landscape") == NULL);
+	/* numbers that don't fit an int64 (or aren't finite) count as missing, never an undefined cast */
+	static const char *HUGE_NUMBERS =
+		"{\"feeds\": [{\"id\": \"landscape\", \"streamTimeMs\": 1e300, \"receivedAt\": 5,"
+		" \"arrivalOffsetMs\": -1e19, \"transitMs\": 1e999},"
+		" {\"id\": \"vertical\", \"streamTimeMs\": 9.0e18, \"receivedAt\": -9.0e18, \"arrivalOffsetMs\": 12}]}";
+	static struct relay_timing h;
+	CHECK(relay_timing_parse(HUGE_NUMBERS, strlen(HUGE_NUMBERS), &h) && h.count == 2);
+	CHECK(!h.feeds[0].has_numbers && h.feeds[0].stream_time_ms == 0 && h.feeds[0].received_at == 0);
+	CHECK(h.feeds[0].arrival_offset_ms == 0 && isfinite(h.feeds[0].transit_ms));
+	CHECK(h.feeds[1].has_numbers && h.feeds[1].stream_time_ms == 9000000000000000000ll);
+	CHECK(h.feeds[1].received_at == -9000000000000000000ll && h.feeds[1].arrival_offset_ms == 12);
+
+	/* what a refusal means (docs/timecode-sync.md) */
+	CHECK(relay_timing_refusal(404, "unknown_profile") == RELAY_TIMING_REFUSAL_FAILED);
+	CHECK(relay_timing_refusal(404, "not_found") == RELAY_TIMING_REFUSAL_OLD_RELAY);
+	CHECK(relay_timing_refusal(404, "") == RELAY_TIMING_REFUSAL_OLD_RELAY);
+	CHECK(relay_timing_refusal(404, NULL) == RELAY_TIMING_REFUSAL_OLD_RELAY);
+	CHECK(relay_timing_refusal(403, "missing_scope") == RELAY_TIMING_REFUSAL_NO_SCOPE);
+	CHECK(relay_timing_refusal(403, "forbidden") == RELAY_TIMING_REFUSAL_FAILED);
+	CHECK(relay_timing_refusal(403, NULL) == RELAY_TIMING_REFUSAL_FAILED);
+	CHECK(relay_timing_refusal(200, "") == RELAY_TIMING_REFUSAL_FAILED);
+	CHECK(relay_timing_refusal(0, NULL) == RELAY_TIMING_REFUSAL_FAILED);
+	CHECK(relay_timing_refusal(500, "missing_scope") == RELAY_TIMING_REFUSAL_FAILED);
+
+	/* an approveUrl the dock may open */
+	CHECK(relay_url_is_web("https://relay.example/settings/api?pairing=abc"));
+	CHECK(relay_url_is_web("http://192.0.2.10:8080/approve"));
+	CHECK(relay_url_is_web("HTTPS://relay.example/"));
+	CHECK(!relay_url_is_web("file:///etc/passwd"));
+	CHECK(!relay_url_is_web("javascript:alert(1)"));
+	CHECK(!relay_url_is_web("smb://host/share"));
+	CHECK(!relay_url_is_web("https://"));
+	CHECK(!relay_url_is_web("https:///path"));
+	CHECK(!relay_url_is_web("https://relay.example/a b"));
+	CHECK(!relay_url_is_web("https://relay.example/\n"));
+	CHECK(!relay_url_is_web("/relative/path"));
+	CHECK(!relay_url_is_web(""));
+	CHECK(!relay_url_is_web(NULL));
+
 	/* worth asking Relay about, before any timing has been read */
 	CHECK(relay_path_looks_like_feed("guest/q7m2x9k4tb"));
 	CHECK(relay_path_looks_like_feed("relay/guest/abc"));

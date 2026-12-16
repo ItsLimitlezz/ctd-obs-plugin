@@ -45,7 +45,8 @@ The answer is in `d.responseData.responseData`. To receive the events, identify 
   "apiUrl": "http://192.0.2.10:9997", "isDefault": true, "allowWrites": false}]}
 ```
 
-**`GetStreams`** `{serverId?}` — the server's paths, from its poller (every 2 s).
+**`GetStreams`** `{serverId?}` — the server's paths, from its poller (every 2 s). A poller that wasn't running yet (no
+source uses the profile) starts, and its first look is waited for (up to 4 s).
 
 ```json
 {"serverId": "srv-…", "status": "connected", "version": "v1.21.2", "latencyMs": 12,
@@ -172,7 +173,7 @@ other source with `AddSyncSource`.
 | `AddSyncSource` | `group`, `sourceName` | a local member: any source with a picture or sound that isn't a CTD source |
 | `RemoveSyncSource` | `sourceName` | takes a local member out (its sync offset back, its "CTD sync delay" filter removed) |
 | `NudgeSyncSource` | `sourceName`, `nudgeMs` | a local member's nudge, absolute, −5000 to 5000; applied at once |
-| `GetFeedTiming` | | the last CTD Relay feed timing read: `status` (`idle`, `ok`, `not-connected`, `old-relay`, `no-scope`, `failed`), `profileId`, `enabled`, `feeds[]` (`id`, `name`, `online`, `measuring`, `transitMs`, `jitterMs`, `fps`, `sourceTimecode`) |
+| `GetFeedTiming` | | the last CTD Relay feed timing read: `status` (`idle`, `ok`, `not-connected`, `old-relay` (404 from a Relay before API 1.18), `no-scope` (403 `missing_scope`), `failed` (anything else, also 404 `unknown_profile`)), `profileId`, `enabled`, `feeds[]` (`id`, `name`, `online`, `measuring`, `transitMs`, `jitterMs`, `fps`, `sourceTimecode`) |
 
 Each answers `{"ok": true}` or `{"ok": false, "error": "…"}` (`GetFeedTiming` answers its data).
 

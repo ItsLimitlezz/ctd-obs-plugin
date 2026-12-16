@@ -1,0 +1,59 @@
+name: Hardware Decoding Tests
+on:
+  pull_request:
+    paths:
+      - src/engine/hw-decode.*
+      - test/hw-decode/**
+      - .github/workflows/hw-decode-tests.yaml
+  push:
+    branches: [main]
+    paths:
+      - src/engine/hw-decode.*
+      - test/hw-decode/**
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  decode:
+    name: ctd-hw-decode-tests (${{ matrix.os }}) 🧪
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Apple Silicon only: CTD OBS ships for Apple Silicon on macOS, and Homebrew no longer has ready-built
+          # packages for Intel Macs (its FFmpeg would build from source)
+          - os: macos-26 # VideoToolbox, pictures read in place (F8)
+            expect: --expect-gpu
+          - os: ubuntu-24.04 # no GPU on the runner: software, and hw_decode_map always says no
+            expect: ''
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: FFmpeg 📦
+        shell: bash
+        run: |
+          if [[ "${RUNNER_OS}" == macOS ]]; then
+            brew install --quiet ffmpeg pkgconf
+          else
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq ffmpeg libavformat-dev libavcodec-dev libavutil-dev pkg-config
+          fi
+          ffmpeg -hide_banner -version | head -n 1
+
+      - name: Test clips 🎞️
+        shell: bash
+        run: |
+          mkdir -p clips
+          # 8-bit H.264 (NV12), and 10-bit HEVC at an odd size (P010, padded rows)
+          ffmpeg -hide_banner -loglevel error -y -f lavfi -i testsrc2=size=1920x1080:rate=30 -t 10 \
+            -c:v libx264 -pix_fmt yuv420p -g 60 clips/h264-1080p.mp4
+          ffmpeg -hide_banner -loglevel error -y -f lavfi -i testsrc2=size=1918x1078:rate=30 -t 4 \
+            -c:v libx265 -pix_fmt yuv420p10le -x265-params log-level=error clips/hevc10-odd.mp4
+
+      - name: Build and run the hardware decoding tests 🧪
+        shell: bash
+        run: |
+          cmake -S test/hw-decode -B build-hw-decode -DCMAKE_BUILD_TYPE=Debug
+          cmake --build build-hw-decode
+          build-hw-decode/ctd-hw-decode-tests clips/h264-1080p.mp4 clips/hevc10-odd.mp4 ${{ matrix.expect }}

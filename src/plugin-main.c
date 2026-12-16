@@ -105,6 +105,7 @@ void obs_module_unload(void)
 	failover_stop(); /* after the issues, which ask it what is on program */
 	obs_watch_stop();
 	webhook_stop();        /* after everything that sends events */
+	ws_vendor_shutdown();
 	supervised_shutdown(); /* before the CTD Relay client it reads */
 	ms_shutdown();
 	mtx_pollers_shutdown(); /* the sources are gone by now; anything else still holding one */

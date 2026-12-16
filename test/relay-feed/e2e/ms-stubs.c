@@ -1,11 +1,10 @@
 /*
  * supervised-e2e's stand-ins for what src/multistream.c calls outside the CTD Relay client: OBS's module and proc
  * handler (OBS isn't started), the plugin's settings folder (SV_E2E_DIR), and the parts that don't matter here (the
- * OBS uplink, the asset library mirror, obs-websocket's settings, feed timing).
+ * OBS uplink, the asset library mirror, obs-websocket's settings).
  */
 
 #include "obsws-config.h"
-#include "sync/sync-plan.h"
 
 #include <callback/proc.h>
 #include <util/bmem.h>
@@ -77,13 +76,5 @@ bool obsws_local_address(const char *host, char *out, size_t size)
 	(void)host;
 	if (size)
 		out[0] = '\0';
-	return false;
-}
-
-bool relay_timing_parse(const char *json, size_t len, struct relay_timing *out)
-{
-	(void)json;
-	(void)len;
-	(void)out;
 	return false;
 }

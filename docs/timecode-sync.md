@@ -93,7 +93,8 @@ How the delay is applied (never by re-encoding):
 - Used for the **reason** a member can't be measured: "Relay sees no timecode in this feed either", or "Relay sees
   timecode 18:33:19:21 in this feed: set this source's Timecode to SEI".
 - **Degrades cleanly:** not paired: nothing is asked and the panel says "Connect to CTD Relay to see feed timing";
-  a Relay before 1.18 (404): "This CTD Relay doesn't report feed timing (needs API 1.18)"; `enabled: false`: "Feed
+  a Relay before 1.18 (404, unless its problem code is `unknown_profile`: that profile went away, and shows as a
+  failed read): "This CTD Relay doesn't report feed timing (needs API 1.18)"; `enabled: false`: "Feed
   timing is off on this CTD Relay"; `403 missing_scope`: "This connection may not read CTD Relay's status
   (status:read)" (pair again, or ask for it from the CTD Relay dock). Works the same with
   CTD Relay and Relay Pro (same API).
