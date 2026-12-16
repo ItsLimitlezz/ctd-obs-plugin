@@ -1446,6 +1446,11 @@ static void profile_run(struct ui_job *base)
 		const bool off = proc_handler_call(obs_get_proc_handler(), "ctd_vertical_set_enabled", &sw) &&
 				 calldata_bool(&sw, "success");
 		calldata_free(&sw);
+		if (off) { /* "off" at once: no Send stream or report sees it on in between */
+			pthread_mutex_lock(&sv.mutex);
+			sv_output_set_off(&sv.outs[1], true);
+			pthread_mutex_unlock(&sv.mutex);
+		}
 		vswitch = off ? (software ? ", switched off (software rendering, no GPU: Relay makes the vertical)"
 					  : ", switched off (CTD_OBS_FRESH_VERTICAL_CANVAS)")
 			      : ", left on (the canvas has no ctd_vertical_set_enabled)";
@@ -1661,10 +1666,16 @@ static void frontend_event(enum obs_frontend_event event, void *unused)
 		sv_renderer_name(renderer, name, sizeof(name));
 		obs_leave_graphics();
 		const bool software = sv_renderer_is_software(name);
+		/* the vertical canvas's switch, before any Send stream or report: an off canvas is "off" from the start */
+		const bool vertical_on = vertical_canvas_on();
 		pthread_mutex_lock(&sv.mutex);
 		snprintf(sv.renderer, sizeof(sv.renderer), "%s", name);
 		sv.renderer_software = software;
+		sv_output_set_off(&sv.outs[1], !vertical_on);
 		pthread_mutex_unlock(&sv.mutex);
+		if (!vertical_on)
+			blog(LOG_INFO,
+			     "[CTD] supervised: the vertical canvas is off: the vertical output is left to Relay");
 		if (*name)
 			blog(software ? LOG_WARNING : LOG_INFO, "[CTD] supervised: rendering with %s%s", name,
 			     software ? ": software rendering (no GPU), every frame is drawn by the CPU" : "");
@@ -1788,9 +1799,10 @@ void supervised_ws_state(obs_data_t *request, obs_data_t *response, void *param)
 			    sv.send_result ? sv.send_result : (sv.send_done ? "done" : "pending"));
 	obs_data_set_bool(response, "sendStreamDone", sv.send_done);
 	obs_data_set_bool(response, "waitingForCamera", sv.placeholder_uuid != NULL);
-	/* the vertical canvas's own switch (off: Relay makes the vertical; outputs.vertical.state "off") */
-	obs_data_set_bool(response, "verticalCanvas", !sv.outs[1].off);
-	if (*sv.renderer) { /* /healthz renderer / rendererName (Relay's card: "Software rendering (no GPU)") */
+	if (*sv.renderer) { /* known once CTD OBS has loaded: both in the same answer */
+		/* the vertical canvas's own switch (off: Relay makes the vertical; outputs.vertical.state "off") */
+		obs_data_set_bool(response, "verticalCanvas", !sv.outs[1].off);
+		/* /healthz renderer / rendererName (Relay's card: "Software rendering (no GPU)") */
 		obs_data_set_string(response, "renderer", sv.renderer_software ? "software" : "gpu");
 		obs_data_set_string(response, "rendererName", sv.renderer);
 	}
