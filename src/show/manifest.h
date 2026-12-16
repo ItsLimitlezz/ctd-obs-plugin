@@ -34,6 +34,11 @@ bool show_manifest_validate(const cj *manifest, char *err, size_t err_size);
 /* A bundle-relative path: not empty, not absolute ("/x", "\x", "C:"), no "." or ".." segment, no backslash, no
  * control characters, no empty segment, at most 255 bytes. (design section 8, "Paths") */
 bool show_path_is_safe(const char *path);
+/* Two bundle paths that name the same file on a case-insensitive disk (Windows, macOS): equal ignoring ASCII case. */
+bool show_path_same_nocase(const char *a, const char *b);
+/* manifest.json, checksums.json or collection.json in any letter case: the bundle's own files, never a profile file.
+ * (A bundle's collection is "collection.json" exactly; another case of it is refused.) */
+bool show_path_is_reserved(const char *path);
 
 /* 64 lowercase hex digits. */
 bool show_is_sha256(const char *s);

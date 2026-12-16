@@ -43,6 +43,7 @@ void show_now_iso(char *out, size_t size);
 /* apply.c */
 bool show_core_available(void);                     /* the C1 procs answer */
 void show_apply_start(const char *id, int64_t seq); /* UI thread; guard + worker staging */
+void show_apply_stop(void); /* OBS is closing (OBS_FRONTEND_EVENT_EXIT): a switch being checked stops */
 void show_apply_shutdown(void);
 
 #ifdef __cplusplus
