@@ -368,7 +368,8 @@ An older CTD Overlay shares one URL: it is used as it is, and Public stays graye
 **Feed servers…** (in the CTD Relay dock and the Feeds dock; **Tools ▸ CTD Relay feed servers…** in stock OBS)
 keeps the MediaMTX servers your sources read from, so each address and login is typed
 once and every scene collection shares it. A profile holds a name, the address, the SRT port, the API URL
-(`http://<address>:9997`, blank for none), an API login or token, an SRT read login and an SRT passphrase. **Test**
+(`http://<address>:9997`, or `https://…` behind a TLS proxy, whose certificate must be one this computer trusts;
+blank for none), an API login or token, an SRT read login and an SRT passphrase. **Test**
 asks the API for its streams. A first run starts with "This computer" (`127.0.0.1`).
 
 While a source uses a profile, one poller per profile (not per source) reads its MediaMTX API every 2 seconds: the

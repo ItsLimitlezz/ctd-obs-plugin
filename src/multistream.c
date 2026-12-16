@@ -573,7 +573,9 @@ static void start_pairing(const char *base)
 		set_string(&ms.pairing_id, obs_data_get_string(reply, "pairingId"));
 		set_string(&ms.poll_secret, obs_data_get_string(reply, "pollSecret"));
 		set_string(&ms.pairing_code, obs_data_get_string(reply, "code"));
-		set_string(&ms.approve_url, obs_data_get_string(reply, "approveUrl"));
+		/* opened in a browser by the dock: a web page only (anything else is left out) */
+		const char *approve = obs_data_get_string(reply, "approveUrl");
+		set_string(&ms.approve_url, relay_url_is_web(approve) ? approve : NULL);
 		const int interval = (int)obs_data_get_int(reply, "interval");
 		ms.pairing_interval_s = interval > 0 && interval < 60 ? interval : 3;
 		const long long expires = obs_data_get_int(reply, "expiresIn");
@@ -1063,7 +1065,8 @@ static void start_upgrade(const char *base, const char *token, const char *want,
 		upgrade_approved(scopes); /* it already had them */
 	} else if (status == HTTP_OK && reply && *obs_data_get_string(reply, "upgradeId")) {
 		set_string(&ms.upgrade_id, obs_data_get_string(reply, "upgradeId"));
-		set_string(&ms.upgrade_approve_url, obs_data_get_string(reply, "approveUrl"));
+		const char *approve = obs_data_get_string(reply, "approveUrl");
+		set_string(&ms.upgrade_approve_url, relay_url_is_web(approve) ? approve : NULL); /* a web page only */
 		set_string(&ms.upgrade_adding, adding ? adding : want);
 		const int interval = (int)obs_data_get_int(reply, "interval");
 		ms.upgrade_interval_s = interval > 0 && interval < 60 ? interval : 3;
@@ -1165,16 +1168,28 @@ static void fetch_timing(const char *base, const char *token, const char *profil
 	struct http_call c = {.method = "GET", .url = url.array, .bearer = token, .interrupt = interrupt_cb};
 	char *text = NULL;
 	const enum http_status status = http_call_text(&c, &text);
-	dstr_free(&url);
 	struct relay_timing *t = bzalloc(sizeof(*t));
 	enum ms_timing_status result = MS_TIMING_FAILED;
-	if (status == HTTP_OK)
+	if (status == HTTP_OK) {
 		result = text && relay_timing_parse(text, strlen(text), t) ? MS_TIMING_OK : MS_TIMING_FAILED;
-	else if (status == HTTP_NOT_FOUND)
-		/* the route itself (a Relay before 1.18), not a profile that went away */
-		result = text && strstr(text, "unknown_profile") ? MS_TIMING_FAILED : MS_TIMING_OLD_RELAY;
-	else if (status == HTTP_FORBIDDEN)
-		result = text && strstr(text, "missing_scope") ? MS_TIMING_NO_SCOPE : MS_TIMING_FAILED;
+	} else if (status == HTTP_NOT_FOUND || status == HTTP_FORBIDDEN) {
+		/* FFmpeg throws an error's body away: ask again for the problem document, whose code tells a Relay before
+		 * 1.18 (no such route) from a profile that went away, and a missing scope from another refusal */
+		struct http_probe probe;
+		http_probe_get(url.array, token, interrupt_cb, NULL, &probe);
+		switch (relay_timing_refusal(probe.http_code, probe.code)) {
+		case RELAY_TIMING_REFUSAL_OLD_RELAY:
+			result = MS_TIMING_OLD_RELAY;
+			break;
+		case RELAY_TIMING_REFUSAL_NO_SCOPE:
+			result = MS_TIMING_NO_SCOPE;
+			break;
+		default:
+			result = MS_TIMING_FAILED;
+			break;
+		}
+	}
+	dstr_free(&url);
 	bfree(text);
 	pthread_mutex_lock(&ms.mutex);
 	const bool current = same(ms.token, token);

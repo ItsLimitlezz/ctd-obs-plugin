@@ -146,8 +146,22 @@ struct relay_timing {
 	struct relay_feed_timing feeds[RELAY_TIMING_MAX_FEEDS];
 };
 
-/* GET /api/v1/profiles/{id}/timing's answer. False when it isn't one. */
+/* GET /api/v1/profiles/{id}/timing's answer. False when it isn't one. Numbers that aren't finite or don't fit an
+ * int64 count as missing. */
 bool relay_timing_parse(const char *json, size_t len, struct relay_timing *out);
+
+/* What a refused GET /api/v1/profiles/{id}/timing means (docs/timecode-sync.md), from the answer's HTTP status and its
+ * problem document's "code" (may be NULL or empty). */
+enum relay_timing_refusal {
+	RELAY_TIMING_REFUSAL_FAILED,    /* anything else; 404 unknown_profile: the profile itself went away */
+	RELAY_TIMING_REFUSAL_OLD_RELAY, /* any other 404: the route itself, a CTD Relay before API 1.18 */
+	RELAY_TIMING_REFUSAL_NO_SCOPE,  /* 403 missing_scope: the connection may not read status (status:read) */
+};
+enum relay_timing_refusal relay_timing_refusal(long http_code, const char *problem_code);
+
+/* An address from CTD Relay (a pairing's or a scope upgrade's approveUrl) that may be opened in a browser: http:// or
+ * https:// with a host, no spaces or control characters. */
+bool relay_url_is_web(const char *url);
 const struct relay_feed_timing *relay_timing_find(const struct relay_timing *t, const char *id);
 /* The feed a CTD Live source plays, by its MediaMTX path: "guest/<slot>" (anywhere in the path) for an extra feed, a
  * last path segment of "landscape" or "vertical" for the profile's own feeds. NULL when none matches. */

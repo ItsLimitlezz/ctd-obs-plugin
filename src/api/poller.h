@@ -52,8 +52,11 @@ struct mtx_poller;
 struct mtx_poller *mtx_poller_acquire(const char *server_id);
 void mtx_poller_release(struct mtx_poller *poller);
 
-/* A copy of the latest poll; free it with mtx_poll_snapshot_free. */
+/* A copy of the latest poll; free it with mtx_poll_snapshot_free. updated_ns is 0 before the first poll. */
 void mtx_poller_snapshot(struct mtx_poller *poller, struct mtx_poll_snapshot *out);
+/* The same, but a poller that hasn't finished its first poll yet (one just acquired) is waited for, up to timeout_ms.
+ * Blocks: not on OBS's UI or graphics threads. */
+void mtx_poller_snapshot_wait(struct mtx_poller *poller, struct mtx_poll_snapshot *out, int timeout_ms);
 void mtx_poll_snapshot_free(struct mtx_poll_snapshot *snapshot);
 /* Polls again now instead of at the next tick. */
 void mtx_poller_refresh(struct mtx_poller *poller);

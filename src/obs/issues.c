@@ -149,6 +149,8 @@ static obs_data_t *issue_data(const struct condition *c)
 	obs_data_set_string(data, "rule", c->rule);
 	obs_data_set_string(data, "severity", issue_severity_name(c->severity));
 	obs_data_set_string(data, "source", c->source);
+	/* as in GetIssues; it also sends the event to that profile's webhook only (I4) */
+	obs_data_set_string(data, "serverId", c->server_id ? c->server_id : "");
 	obs_data_set_string(data, "path", c->path);
 	obs_data_set_string(data, "title", c->title);
 	obs_data_set_string(data, "cause", c->cause);
@@ -1061,21 +1063,37 @@ bool issues_kick(const char *server_id, const char *path, char *message, size_t 
 	/* H8: only on a profile that allows changing the server; the publisher from its poller */
 	char api_host[256];
 	int api_port = 0;
-	if (!s.allow_writes || !ctd_server_api_address(&s, api_host, sizeof(api_host), &api_port)) {
+	bool api_tls = false;
+	if (!s.allow_writes || !ctd_server_api_address(&s, api_host, sizeof(api_host), &api_port, &api_tls)) {
 		snprintf(message, message_size, "%s", obs_module_text("Issue.Apply.NoKick"));
 	} else {
+		const struct mtx_api_server api = {api_host, api_port, s.api_user,  s.api_pass,
+						   NULL,     NULL,     s.api_token, api_tls};
 		struct mtx_poller *poller = mtx_poller_acquire(s.id);
 		struct mtx_poll_snapshot snap;
 		mtx_poller_snapshot(poller, &snap);
 		char type[32] = "", id[64] = "";
-		for (size_t i = 0; i < snap.count; i++) {
-			if (strcmp(snap.items[i].name, path) == 0) {
-				snprintf(type, sizeof(type), "%s", snap.items[i].publisher);
-				snprintf(id, sizeof(id), "%s", snap.items[i].publisher_id);
+		if (snap.updated_ns) {
+			for (size_t i = 0; i < snap.count; i++) {
+				if (strcmp(snap.items[i].name, path) == 0) {
+					snprintf(type, sizeof(type), "%s", snap.items[i].publisher);
+					snprintf(id, sizeof(id), "%s", snap.items[i].publisher_id);
+				}
 			}
+		} else {
+			/* a poller nothing else was using has only just started: ask the server itself */
+			struct mtx_path_list paths = {0};
+			if (mtx_api_list_paths(&api, &paths) == MTX_API_OK) {
+				for (size_t i = 0; i < paths.count; i++) {
+					if (strcmp(paths.items[i].name, path) == 0) {
+						snprintf(type, sizeof(type), "%s", paths.items[i].publisher);
+						snprintf(id, sizeof(id), "%s", paths.items[i].publisher_id);
+					}
+				}
+			}
+			mtx_path_list_free(&paths);
 		}
 		mtx_poll_snapshot_free(&snap);
-		const struct mtx_api_server api = {api_host, api_port, s.api_user, s.api_pass, NULL, NULL, s.api_token};
 		const enum mtx_api_status status = *id ? mtx_api_kick(&api, type, id) : MTX_API_NOT_FOUND;
 		mtx_poller_refresh(poller);
 		mtx_poller_release(poller);

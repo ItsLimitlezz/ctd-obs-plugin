@@ -52,8 +52,10 @@ void servers_remove(const char *id);
 /* adds a server under its own id unless one has it (profile import); true if added */
 bool servers_import(const struct ctd_server *server);
 
-/* The API's host and port from api_url ("http://host:9997"). False if it is blank or can't be read. */
-bool ctd_server_api_address(const struct ctd_server *server, char *host, size_t size, int *port);
+/* The API's host, port and scheme from api_url ("http://host:9997", "https://host"; no scheme is http). *tls (may be
+ * NULL) is set for https. False if it is blank, can't be read, or has another scheme: the API's credentials only ever
+ * go where the URL says, and only over http or https. */
+bool ctd_server_api_address(const struct ctd_server *server, char *host, size_t size, int *port, bool *tls);
 
 typedef void (*servers_changed_fn)(void *param, const char *id);
 void servers_watch(servers_changed_fn fn, void *param);
