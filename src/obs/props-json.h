@@ -156,6 +156,10 @@ bool pj_path_within(const char *path, const char *root);
 #define PJ_MAX_ROOTS 8
 size_t pj_parse_roots(const char *list, char roots[][PJ_PATH_MAX], size_t max_roots);
 
+/* in is inside one of roots (cleaned, existing folders), also once every symlink resolves; out (out_size bytes) gets
+ * the cleaned path. A path that doesn't exist yet (a file to save) is judged by its folder, which must exist. */
+bool pj_sandboxed(const char *in, char *out, size_t out_size, char roots[][PJ_PATH_MAX], size_t n);
+
 /* A file dialog filter: Qt style ("Media (*.mp4 *.ts);;All Files (*.*)") or bare patterns ("*.png *.jpg"). Matches
  * name case-insensitively against its "*.ext" patterns; an empty or NULL filter, "*" or "*.*" matches everything. */
 bool pj_filter_match(const char *filter, const char *name);

@@ -1,11 +1,19 @@
 /* ctd-props-schema-tests: the Properties schema serialiser, path sandbox and filter matching (src/obs/props-json.c).
  * No libobs: the properties below are fakes read through struct pj_reader, the same way ws-props.c reads libobs's.
  * Every JSON text is also checked for well-formedness. Run with ctest (test/props-schema/CMakeLists.txt). */
+#if !defined(_WIN32) && !defined(_XOPEN_SOURCE)
+#define _XOPEN_SOURCE 700 /* mkdtemp, symlink */
+#endif
 #include "props-json.h"
 
 #include <math.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+#ifndef _WIN32
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
 
 static int failures;
 
@@ -502,6 +510,81 @@ static void test_filter_match(void)
 	CHECK(pj_filter_match("LUT (*.cube *.png)", "film.cube"));
 }
 
+#ifndef _WIN32
+/* The real sandbox, on a real folder tree with symlinks: only POSIX (Windows' _fullpath doesn't follow links) */
+static void touch(const char *path)
+{
+	FILE *f = fopen(path, "w");
+	CHECK(f != NULL);
+	if (f)
+		fclose(f);
+}
+
+static void test_sandbox_symlinks(void)
+{
+	const char *tmp = getenv("TMPDIR");
+	char base[256], p[PJ_PATH_MAX], out[PJ_PATH_MAX];
+	snprintf(base, sizeof(base), "%s/ctd-sandbox-XXXXXX", tmp && *tmp ? tmp : "/tmp");
+	if (!mkdtemp(base)) {
+		CHECK(!"mkdtemp");
+		return;
+	}
+#define AT(rel) (snprintf(p, sizeof(p), "%s/%s", base, rel), p)
+	CHECK(mkdir(AT("media"), 0700) == 0);
+	CHECK(mkdir(AT("media/sub"), 0700) == 0);
+	CHECK(mkdir(AT("outside"), 0700) == 0);
+	CHECK(mkdir(AT("media2"), 0700) == 0);
+	touch(AT("media/clip.mp4"));
+	touch(AT("outside/secret.txt"));
+	touch(AT("media2/x.mp4"));
+	CHECK(symlink("../outside", AT("media/link_out")) == 0);
+	CHECK(symlink("../outside/secret.txt", AT("media/link_file")) == 0);
+	CHECK(symlink("sub", AT("media/link_in")) == 0);
+	CHECK(symlink("/", AT("media/link_root")) == 0);
+
+	char roots[1][PJ_PATH_MAX];
+	CHECK(pj_parse_roots(AT("media"), roots, 1) == 1);
+
+	CHECK(pj_sandboxed(AT("media"), out, sizeof(out), roots, 1));
+	CHECK(pj_sandboxed(AT("media/clip.mp4"), out, sizeof(out), roots, 1));
+	CHECK(pj_sandboxed(AT("media//sub/./"), out, sizeof(out), roots, 1));
+	CHECK(pj_sandboxed(AT("media/link_in"), out, sizeof(out), roots, 1));           /* a link that stays inside */
+	CHECK(pj_sandboxed(AT("media/new-recording.mkv"), out, sizeof(out), roots, 1)); /* to be saved */
+	CHECK(pj_sandboxed(AT("media/sub/new.mkv"), out, sizeof(out), roots, 1));
+
+	CHECK(!pj_sandboxed(AT("media/link_out"), out, sizeof(out), roots, 1));
+	CHECK(!pj_sandboxed(AT("media/link_out/secret.txt"), out, sizeof(out), roots, 1));
+	CHECK(!pj_sandboxed(AT("media/link_out/new.mkv"), out, sizeof(out), roots, 1));
+	CHECK(!pj_sandboxed(AT("media/link_file"), out, sizeof(out), roots, 1));
+	CHECK(!pj_sandboxed(AT("media/link_root"), out, sizeof(out), roots, 1));
+	CHECK(!pj_sandboxed(AT("media/link_root/etc"), out, sizeof(out), roots, 1));
+	CHECK(!pj_sandboxed(AT("media/../outside/secret.txt"), out, sizeof(out), roots, 1));
+	CHECK(!pj_sandboxed(AT("media/sub/../../outside"), out, sizeof(out), roots, 1));
+	CHECK(!pj_sandboxed(AT("media2/x.mp4"), out, sizeof(out), roots, 1)); /* a sibling sharing the prefix */
+	CHECK(!pj_sandboxed(AT("outside/secret.txt"), out, sizeof(out), roots, 1));
+	CHECK(!pj_sandboxed(AT("media/nodir/new.mkv"), out, sizeof(out), roots, 1)); /* its folder isn't there */
+	CHECK(!pj_sandboxed("media/clip.mp4", out, sizeof(out), roots, 1));          /* relative */
+	CHECK(!pj_sandboxed("/etc/passwd", out, sizeof(out), roots, 1));
+	CHECK(!pj_sandboxed(AT("media/clip.mp4"), out, sizeof(out), roots, 0)); /* no roots, nothing allowed */
+
+	/* the cleaned path comes back */
+	CHECK(pj_sandboxed(AT("media//sub/./"), out, sizeof(out), roots, 1));
+	CHECK(strcmp(out, AT("media/sub")) == 0);
+
+	const char *const links[] = {"media/link_out", "media/link_file", "media/link_in", "media/link_root"};
+	for (size_t i = 0; i < sizeof(links) / sizeof(links[0]); i++)
+		unlink(AT(links[i]));
+	const char *const files[] = {"media/clip.mp4", "outside/secret.txt", "media2/x.mp4"};
+	for (size_t i = 0; i < sizeof(files) / sizeof(files[0]); i++)
+		unlink(AT(files[i]));
+	const char *const dirs[] = {"media/sub", "media", "outside", "media2"};
+	for (size_t i = 0; i < sizeof(dirs) / sizeof(dirs[0]); i++)
+		rmdir(AT(dirs[i]));
+	rmdir(base);
+#undef AT
+}
+#endif
+
 int main(void)
 {
 	test_every_type();
@@ -514,6 +597,9 @@ int main(void)
 	test_path_within();
 	test_parse_roots();
 	test_filter_match();
+#ifndef _WIN32
+	test_sandbox_symlinks();
+#endif
 	if (failures) {
 		printf("%d failure(s)\n", failures);
 		return 1;

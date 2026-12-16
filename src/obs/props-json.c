@@ -1,5 +1,9 @@
 /* Properties schema as JSON, path sandbox and filter matching: see props-json.h. Pure C, no libobs. */
 
+#if !defined(_WIN32) && !defined(_XOPEN_SOURCE)
+#define _XOPEN_SOURCE 700 /* realpath */
+#endif
+
 #include "props-json.h"
 
 #include <ctype.h>
@@ -434,6 +438,58 @@ bool pj_path_within(const char *path, const char *root)
 	if (strncmp(path, root, n) != 0)
 		return false;
 	return path[n] == '\0' || path[n] == '/';
+}
+
+/* path with every symlink resolved (malloc'd), or NULL when it doesn't exist */
+static char *resolve(const char *path)
+{
+#ifdef _WIN32
+	return _fullpath(NULL, path, 0);
+#else
+	return realpath(path, NULL);
+#endif
+}
+
+static bool real_within_roots(const char *real, char roots[][PJ_PATH_MAX], size_t n)
+{
+	char cleaned[PJ_PATH_MAX];
+	if (!pj_path_clean(real, cleaned, sizeof(cleaned)))
+		return false;
+	for (size_t i = 0; i < n; i++) {
+		char *root_real = resolve(roots[i]);
+		char root_clean[PJ_PATH_MAX];
+		const bool inside = root_real && pj_path_clean(root_real, root_clean, sizeof(root_clean)) &&
+				    pj_path_within(cleaned, root_clean);
+		free(root_real);
+		if (inside)
+			return true;
+	}
+	return false;
+}
+
+bool pj_sandboxed(const char *in, char *out, size_t out_size, char roots[][PJ_PATH_MAX], size_t n)
+{
+	if (!pj_path_clean(in, out, out_size))
+		return false;
+	bool lexical = false;
+	for (size_t i = 0; i < n && !lexical; i++)
+		lexical = pj_path_within(out, roots[i]);
+	if (!lexical)
+		return false;
+	char *real = resolve(out);
+	if (!real) {
+		/* not there yet (a file to save): its folder must be */
+		char parent[PJ_PATH_MAX];
+		snprintf(parent, sizeof(parent), "%s", out);
+		char *slash = strrchr(parent, '/');
+		if (!slash || slash == parent)
+			return false;
+		*slash = '\0';
+		real = resolve(parent);
+	}
+	const bool inside = real && real_within_roots(real, roots, n);
+	free(real);
+	return inside;
 }
 
 size_t pj_parse_roots(const char *list, char roots[][PJ_PATH_MAX], size_t max_roots)

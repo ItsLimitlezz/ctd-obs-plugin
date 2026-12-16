@@ -20,10 +20,8 @@
 #include <sys/types.h>
 
 #ifdef _WIN32
-#define CTD_REALPATH(path, out) _fullpath(out, path, PJ_PATH_MAX)
 #define CTD_IS_DIR(mode) (((mode) & _S_IFMT) == _S_IFDIR)
 #else
-#define CTD_REALPATH(path, out) realpath(path, out)
 #define CTD_IS_DIR(mode) S_ISDIR(mode)
 #endif
 
@@ -567,41 +565,9 @@ static size_t allowed_roots(char roots[][PJ_PATH_MAX])
 	return count;
 }
 
-static bool real_within_roots(const char *real, char roots[][PJ_PATH_MAX], size_t n)
-{
-	char cleaned[PJ_PATH_MAX];
-	if (!pj_path_clean(real, cleaned, sizeof(cleaned)))
-		return false;
-	for (size_t i = 0; i < n; i++) {
-		char root_real[PJ_PATH_MAX + 1], root_clean[PJ_PATH_MAX];
-		if (CTD_REALPATH(roots[i], root_real) && pj_path_clean(root_real, root_clean, sizeof(root_clean)) &&
-		    pj_path_within(cleaned, root_clean))
-			return true;
-	}
-	return false;
-}
-
-/* in is inside an allowed root, also once symlinks resolve; out gets the cleaned path. A path that doesn't exist yet
- * (a recording to save) is judged by its folder. */
 static bool sandboxed(const char *in, char *out, char roots[][PJ_PATH_MAX], size_t n)
 {
-	if (!pj_path_clean(in, out, PJ_PATH_MAX))
-		return false;
-	bool lexical = false;
-	for (size_t i = 0; i < n && !lexical; i++)
-		lexical = pj_path_within(out, roots[i]);
-	if (!lexical)
-		return false;
-	char real[PJ_PATH_MAX + 1];
-	if (CTD_REALPATH(out, real))
-		return real_within_roots(real, roots, n);
-	char parent[PJ_PATH_MAX];
-	snprintf(parent, sizeof(parent), "%s", out);
-	char *slash = strrchr(parent, '/');
-	if (!slash || slash == parent)
-		return false;
-	*slash = '\0';
-	return CTD_REALPATH(parent, real) && real_within_roots(real, roots, n);
+	return pj_sandboxed(in, out, PJ_PATH_MAX, roots, n);
 }
 
 static void write_roots(obs_data_t *response, char roots[][PJ_PATH_MAX], size_t n)
