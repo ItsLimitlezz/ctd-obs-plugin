@@ -221,8 +221,24 @@ with a landscape one, and obs-websocket's `sourceName` and `KeepScenesLive`'s `s
 canvas (a vertical name either isn't found or finds the landscape scene of that name). A UUID is unique across both,
 and stays the same when a scene is renamed.
 
-Switching vertical scenes from an app isn't part of this. (Aitum Vertical has its own obs-websocket vendor,
-`aitum-vertical-canvas`, whose `switch_scene` already does it; whether CTD apps offer it is Juan's decision.)
+Apps don't switch vertical scenes: the vertical canvas is linked to the landscape one (Juan, 2026-12-16). Aitum
+Vertical's own vendor (`aitum-vertical-canvas`) answers its `switch_scene` with an error in CTD OBS.
+
+### CTD Relay connection (CTD OBS Web, F7)
+
+The same steps as the CTD Relay dock, for CTD OBS Web on a headless CTD OBS Server (ctd-obs `docs/ctd/headless.md`).
+No token ever leaves the plugin.
+
+| Request | Fields | What |
+|---|---|---|
+| `GetRelayStatus` | | `link` (`disconnected`, `pairing`, `connected`, `error`), `message` (the dock's line), `server` (as typed), `pairingPending`, `pairingCode`, `approveUrl` (while pairing; only an `http(s)` link), `profileId`, `profileLocked`, `eventsLive`, `profiles[]` (`id`, `name`, `status`, `live`, `destinations`) |
+| `SetRelayServer` | `server` | CTD Relay's address (`host:port`, a URL, or a full `…/api/v1` URL); changing it disconnects |
+| `StartRelayPairing` | | asks CTD Relay for a pairing code; approve it in CTD Relay (`approveUrl`). Needs an address first |
+| `DisconnectRelay` | | forgets the token |
+| `SetRelayProfile` | `profileId` | this OBS's profile (connected, one of `profiles`, and not a pairing limited to one profile) |
+
+Each changing request answers `{"ok": true}` or `{"ok": false, "error": "…"}`. Ask `GetRelayStatus` again (every 2 s
+or so) to follow a pairing.
 
 ### Keeping multiview scenes live
 
