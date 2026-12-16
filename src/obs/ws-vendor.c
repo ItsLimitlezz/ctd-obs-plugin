@@ -14,6 +14,7 @@
 #include "sync-groups.h"
 #include "obs-watch.h"
 #include "webhook.h"
+#include "ws-parity.h"
 #include "ws-profiles.h"
 #include "ws-props.h"
 #include "ws-relay.h"
@@ -56,6 +57,16 @@ static proc_handler_t *websocket_ph(void)
 	return ph;
 }
 
+/* The names registered, for GetCapabilities (string literals; written once, in obs_module_post_load) */
+#define MAX_REQUESTS 160
+static const char *registered[MAX_REQUESTS];
+static size_t registered_count;
+
+const char *ws_vendor_request_name(size_t idx)
+{
+	return idx < registered_count ? registered[idx] : NULL;
+}
+
 static bool register_request(const char *type, ws_request_fn fn)
 {
 	/* obs-websocket copies the callback struct, so a stack one will do */
@@ -67,6 +78,8 @@ static bool register_request(const char *type, ws_request_fn fn)
 	proc_handler_call(ws_ph, "vendor_request_register", &cd);
 	const bool ok = calldata_bool(&cd, "success");
 	calldata_free(&cd);
+	if (ok && registered_count < MAX_REQUESTS)
+		registered[registered_count++] = type;
 	return ok;
 }
 
@@ -796,9 +809,10 @@ void ws_vendor_register(void)
 			register_request("KeepScenesLive", keep_scenes_live) &&
 			register_request("ReleaseScenesLive", release_scenes_live) &&
 			register_request("GetKeepScenesLive", get_keep_scenes_live) &&
-			ws_relay_register(register_request) &&  /* F7: CTD Relay pairing from CTD OBS Web */
-			ws_props_register(register_request) &&  /* CTD OBS Web: Properties dialogs, file pickers */
-			ws_profiles_register(register_request); /* CTD OBS Web: Profile and Scene Collection menus */
+			ws_relay_register(register_request) &&    /* F7: CTD Relay pairing from CTD OBS Web */
+			ws_props_register(register_request) &&    /* CTD OBS Web: Properties dialogs, file pickers */
+			ws_profiles_register(register_request) && /* CTD OBS Web: Profile and Scene Collection menus */
+			ws_parity_register(register_request);     /* CTD OBS Web: the rest obs-websocket 5 lacks */
 	blog(ok ? LOG_INFO : LOG_WARNING, "[CTD] live-source: obs-websocket vendor \"ctd\" %s",
 	     ok ? "registered" : "partly registered");
 	os_atomic_set_bool(&ws_live, true); /* publishes ws_ph and ws_vendor to the emitting threads */
@@ -806,6 +820,7 @@ void ws_vendor_register(void)
 
 void ws_vendor_shutdown(void)
 {
+	ws_props_shutdown();
 	obs_frontend_remove_event_callback(frontend_event, NULL);
 	ws_vendor_close();
 }
