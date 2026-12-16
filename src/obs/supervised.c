@@ -55,6 +55,8 @@ static struct {
 	char *collection;      /* "built", "skipped: …" or NULL (pending) */
 	bool first_run;        /* no supervised.json at start: the first supervised run in this data folder */
 	char *profile_setup;   /* the fresh profile's output sizes: "set: …", "kept: …" (NULL: not looked at yet) */
+	char renderer[SV_RENDERER_NAME_MAX + 1]; /* what OBS draws with (GL_RENDERER), "" until loaded */
+	bool renderer_software;                  /* a software renderer: a server without a GPU */
 	/* what was last written to stderr per output (Relay's log), and how many lines this minute */
 	char reported[2][224];
 	uint64_t report_minute_ns;
@@ -1588,6 +1590,20 @@ static void frontend_event(enum obs_frontend_event event, void *unused)
 {
 	(void)unused;
 	if (event == OBS_FRONTEND_EVENT_FINISHED_LOADING) {
+		/* what OBS draws with, once: a software renderer means a server without a GPU (/healthz, Relay's card) */
+		obs_enter_graphics();
+		const char *renderer = gs_get_renderer();
+		char name[SV_RENDERER_NAME_MAX + 1];
+		sv_renderer_name(renderer, name, sizeof(name));
+		obs_leave_graphics();
+		const bool software = sv_renderer_is_software(name);
+		pthread_mutex_lock(&sv.mutex);
+		snprintf(sv.renderer, sizeof(sv.renderer), "%s", name);
+		sv.renderer_software = software;
+		pthread_mutex_unlock(&sv.mutex);
+		if (*name)
+			blog(software ? LOG_WARNING : LOG_INFO, "[CTD] supervised: rendering with %s%s", name,
+			     software ? ": software rendering (no GPU), every frame is drawn by the CPU" : "");
 		os_atomic_set_bool(&sv.loaded, true);
 		os_event_signal(sv.wake);
 	} else if (event == OBS_FRONTEND_EVENT_EXIT) {
@@ -1708,6 +1724,10 @@ void supervised_ws_state(obs_data_t *request, obs_data_t *response, void *param)
 			    sv.send_result ? sv.send_result : (sv.send_done ? "done" : "pending"));
 	obs_data_set_bool(response, "sendStreamDone", sv.send_done);
 	obs_data_set_bool(response, "waitingForCamera", sv.placeholder_uuid != NULL);
+	if (*sv.renderer) { /* /healthz renderer / rendererName (Relay's card: "Software rendering (no GPU)") */
+		obs_data_set_string(response, "renderer", sv.renderer_software ? "software" : "gpu");
+		obs_data_set_string(response, "rendererName", sv.renderer);
+	}
 	obs_data_t *outputs = obs_data_create();
 	for (int i = 0; i < 2; i++) {
 		obs_data_t *o = obs_data_create();

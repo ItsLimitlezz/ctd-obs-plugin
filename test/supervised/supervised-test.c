@@ -514,6 +514,25 @@ static void test_profile(void)
 	CHECK(!sv_profile_is_fresh(true, true, "Simple", true, true));   /* already sent to a CTD Relay */
 	CHECK(sv_simple_encoder_is_hardware("nvenc") && sv_simple_encoder_is_hardware("apple_h264"));
 	CHECK(!sv_simple_encoder_is_hardware("x264") && !sv_simple_encoder_is_hardware(NULL));
+
+	/* software rendering (a server without a GPU) */
+	CHECK(sv_renderer_is_software("llvmpipe (LLVM 19.1.7, 256 bits)"));
+	CHECK(sv_renderer_is_software("Mesa softpipe") && sv_renderer_is_software("Software Rasterizer"));
+	CHECK(sv_renderer_is_software("Microsoft Basic Render Driver"));
+	CHECK(!sv_renderer_is_software("NVIDIA GeForce RTX 4070/PCIe/SSE2"));
+	CHECK(!sv_renderer_is_software("AMD Radeon Graphics (radeonsi, renoir, LLVM 17.0.6, DRM 3.54)"));
+	CHECK(!sv_renderer_is_software("Mesa Intel(R) UHD Graphics 630 (CFL GT2)"));
+	CHECK(!sv_renderer_is_software(NULL) && !sv_renderer_is_software(""));
+	char rn[256];
+	sv_renderer_name("llvmpipe\n(LLVM)", rn, sizeof(rn));
+	CHECK(strcmp(rn, "llvmpipe (LLVM)") == 0);
+	char longname[300];
+	memset(longname, 'a', sizeof(longname) - 1);
+	longname[sizeof(longname) - 1] = '\0';
+	sv_renderer_name(longname, rn, sizeof(rn));
+	CHECK(strlen(rn) == SV_RENDERER_NAME_MAX);
+	sv_renderer_name(NULL, rn, sizeof(rn));
+	CHECK(rn[0] == '\0');
 	CHECK(SV_LANDSCAPE_WIDTH == 1280 && SV_LANDSCAPE_HEIGHT == 720 && SV_VERTICAL_WIDTH == 720 &&
 	      SV_VERTICAL_HEIGHT == 1280 && SV_FPS == 30 && SV_LANDSCAPE_KBPS == 4500 && SV_VERTICAL_KBPS == 3500);
 }

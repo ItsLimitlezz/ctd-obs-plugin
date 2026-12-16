@@ -249,6 +249,14 @@ bool sv_profile_is_fresh(bool first_supervised_run, bool collection_fresh, const
 /* An H.264 hardware encoder in OBS's Simple output mode (kept when the profile already uses one); else x264. */
 bool sv_simple_encoder_is_hardware(const char *encoder);
 
+/* The renderer OBS draws with (gs_get_renderer: OpenGL's GL_RENDERER) is a software one: Mesa's llvmpipe or
+ * softpipe, lavapipe, swrast, OpenSWR, Microsoft's Basic Render Driver. A server without a GPU: /healthz says
+ * renderer "software" and Relay Pro's card "Software rendering (no GPU)". NULL or empty: false (unknown). */
+bool sv_renderer_is_software(const char *renderer);
+/* The renderer's name as shown (rendererName): printable ASCII only, at most SV_RENDERER_NAME_MAX characters. */
+#define SV_RENDERER_NAME_MAX 120
+void sv_renderer_name(const char *renderer, char *out, size_t size);
+
 /* ---- the default scene collection (first run) ---- */
 
 #define SV_MAX_CAMERAS 8

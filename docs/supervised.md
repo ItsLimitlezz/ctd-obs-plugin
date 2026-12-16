@@ -301,6 +301,13 @@ unless an admin turned it on). A desktop CTD OBS (no `CTD_OBS_SUPERVISED=1`) is 
   | `paused_by_user` | `true` exactly when `state` is `stopped` |
   | `sending` | `true` exactly when `state` is `live` |
 
+- **`GetSupervisedState`** `renderer` / `rendererName` (once CTD OBS has loaded): what OBS draws with. `renderer` is
+  `"software"` when OpenGL's renderer is a software one (Mesa llvmpipe / softpipe, lavapipe, swrast, OpenSWR,
+  Microsoft Basic Render Driver: a server without a GPU), else `"gpu"`; `rendererName` is the renderer's name, printable
+  ASCII, at most 120 characters. CTD OBS Web's `/healthz` passes both on, and Relay Pro's card shows "Software rendering
+  (no GPU)". The log says it once at start: `[CTD] supervised: rendering with llvmpipe (…): software rendering (no GPU),
+  every frame is drawn by the CPU`.
+
   CTD OBS Web's server reads these for `/healthz`: the names are fixed.
 - **Empty or minimal collection.** The outputs don't wait for the first-run scenes: with no extra feed yet (one
   "Camera 1" waiting for a camera) or an empty canvas, they start all the same and send what the canvas shows.

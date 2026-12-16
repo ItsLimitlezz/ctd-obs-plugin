@@ -496,6 +496,43 @@ bool sv_profile_is_fresh(bool first_supervised_run, bool collection_fresh, const
 	return first_supervised_run && collection_fresh && simple && bitrate_is_default && !has_relay_server;
 }
 
+static bool contains_nocase(const char *text, const char *word)
+{
+	const size_t n = strlen(word);
+	for (const char *p = text; *p; p++) {
+		size_t i = 0;
+		while (i < n && p[i] && tolower((unsigned char)p[i]) == tolower((unsigned char)word[i]))
+			i++;
+		if (i == n)
+			return true;
+	}
+	return false;
+}
+
+bool sv_renderer_is_software(const char *renderer)
+{
+	static const char *const software[] = {
+		"llvmpipe", "softpipe", "lavapipe", "swrast", "swr", "software rasterizer", "basic render driver"};
+	if (!renderer || !*renderer)
+		return false;
+	for (size_t i = 0; i < sizeof(software) / sizeof(software[0]); i++)
+		if (contains_nocase(renderer, software[i]))
+			return true;
+	return false;
+}
+
+void sv_renderer_name(const char *renderer, char *out, size_t size)
+{
+	if (!size)
+		return;
+	size_t n = 0;
+	for (const char *p = renderer ? renderer : ""; *p && n + 1 < size && n < SV_RENDERER_NAME_MAX; p++) {
+		const unsigned char c = (unsigned char)*p;
+		out[n++] = c >= 0x20 && c < 0x7f ? (char)c : ' ';
+	}
+	out[n] = '\0';
+}
+
 bool sv_simple_encoder_is_hardware(const char *encoder)
 {
 	static const char *const hardware[] = {"nvenc",      "qsv",      "amd",      "apple_h264",
