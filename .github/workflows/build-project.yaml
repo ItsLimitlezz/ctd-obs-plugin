@@ -220,6 +220,7 @@ jobs:
       - name: Run OBS with the plugin 🧪
         env:
           SMOKE_ALLOW_RUNNER_CRASH: '1'
+          SMOKE_RENDERER: Metal # CTD OBS F8: Apple Silicon draws with Metal here, OpenGL on the Intel runner
         run: bash test/macos-smoke.sh "$(find "${{ runner.temp }}/plugin" -type f | head -n 1)"
 
       - name: Keep the screenshots and logs 📄

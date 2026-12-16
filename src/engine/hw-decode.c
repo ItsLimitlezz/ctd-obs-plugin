@@ -113,6 +113,36 @@ bool hw_decode_download(AVFrame *dst, const AVFrame *src)
 	return av_hwframe_transfer_data(dst, src, 0) == 0 && av_frame_copy_props(dst, src) == 0;
 }
 
+bool hw_decode_map(AVFrame *dst, const AVFrame *src)
+{
+	av_frame_unref(dst);
+#ifdef __APPLE__
+	if (!src->hw_frames_ctx)
+		return false;
+	dst->format = AV_PIX_FMT_NONE; /* the frames' own format (NV12, P010) */
+	/* exactly AV_HWFRAME_MAP_READ: VideoToolbox then locks the buffer read-only; it also copies the properties */
+	if (av_hwframe_map(dst, src, AV_HWFRAME_MAP_READ) == 0)
+		return true;
+	av_frame_unref(dst);
+#else
+	(void)src;
+#endif
+	return false;
+}
+
+AVFrame *hw_decode_copy(const AVFrame *src)
+{
+	AVFrame *own = av_frame_alloc();
+	if (!own)
+		return NULL;
+	own->format = src->format;
+	own->width = src->width;
+	own->height = src->height;
+	if (av_frame_get_buffer(own, 0) < 0 || av_frame_copy(own, src) < 0 || av_frame_copy_props(own, src) < 0)
+		av_frame_free(&own);
+	return own;
+}
+
 const char *hw_decode_name(const struct hw_decode *hw)
 {
 	const char *name = hw->device ? av_hwdevice_get_type_name(hw->type) : NULL;
