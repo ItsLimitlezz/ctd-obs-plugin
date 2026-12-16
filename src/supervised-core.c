@@ -477,11 +477,11 @@ bool sv_state_path(sv_getenv_fn get, char *out, size_t size)
 
 /* ------------------------------------------------- fresh profile --- */
 
-bool sv_profile_is_fresh(bool first_supervised_run, bool collection_fresh, const char *output_mode, long long kbps,
-			 bool has_relay_server)
+bool sv_profile_is_fresh(bool first_supervised_run, bool collection_fresh, const char *output_mode,
+			 bool bitrate_is_default, bool has_relay_server)
 {
 	const bool simple = !output_mode || !*output_mode || strcmp(output_mode, "Simple") == 0;
-	return first_supervised_run && collection_fresh && simple && kbps == SV_OBS_DEFAULT_KBPS && !has_relay_server;
+	return first_supervised_run && collection_fresh && simple && bitrate_is_default && !has_relay_server;
 }
 
 bool sv_simple_encoder_is_hardware(const char *encoder)

@@ -1289,8 +1289,18 @@ static void profile_run(struct ui_job *base)
 	const char *server = config_get_string(profile, "CTD", "RelayStreamServer");
 	const char *mode = config_get_string(profile, "Output", "Mode");
 	const long long kbps = (long long)config_get_int(profile, "SimpleOutput", "VBitrate");
-	const bool fresh = sv_profile_is_fresh(sv.first_run, collection_fresh, mode, kbps, server && *server);
+	/* OBS's own default, not a number written here: OBS 33 sets 6000 kb/s, older OBS 2500 */
+	const bool kbps_default = !config_has_user_value(profile, "SimpleOutput", "VBitrate") ||
+				  kbps == (long long)config_get_default_int(profile, "SimpleOutput", "VBitrate");
+	const bool fresh = sv_profile_is_fresh(sv.first_run, collection_fresh, mode, kbps_default, server && *server);
 	if (!fresh) {
+		struct sv_fresh_video seen;
+		sv_fresh_video_get(env_get, &seen);
+		if (seen.from_env) /* so a run that set CTD_OBS_FRESH_* can tell they reached CTD OBS */
+			blog(LOG_INFO,
+			     "[CTD] supervised: CTD_OBS_FRESH_* seen but not applied (%dx%d, %dx%d, %d fps, %s)",
+			     seen.landscape_width, seen.landscape_height, seen.vertical_width, seen.vertical_height,
+			     seen.fps, seen.x264_preset);
 		/* say which part made it count as an existing profile, so a wrong call can be traced */
 		if (!sv.first_run)
 			snprintf(job->result, sizeof(job->result),
@@ -1304,8 +1314,8 @@ static void profile_run(struct ui_job *base)
 		else
 			snprintf(
 				job->result, sizeof(job->result),
-				"kept: an existing profile is never changed (output mode %s, video bitrate %lld kb/s%s)",
-				mode && *mode ? mode : "Simple", kbps,
+				"kept: an existing profile is never changed (output mode %s, video bitrate %lld kb/s%s%s)",
+				mode && *mode ? mode : "Simple", kbps, kbps_default ? "" : " chosen",
 				server && *server ? ", a CTD Relay server saved" : "");
 		dstr_free(&inputs.names);
 		return;

@@ -490,13 +490,13 @@ static void test_outputs(void)
 
 static void test_profile(void)
 {
-	CHECK(sv_profile_is_fresh(true, true, "Simple", 2500, false));
-	CHECK(sv_profile_is_fresh(true, true, NULL, 2500, false));
-	CHECK(!sv_profile_is_fresh(false, true, "Simple", 2500, false)); /* not the first supervised run */
-	CHECK(!sv_profile_is_fresh(true, false, "Simple", 2500, false)); /* a collection someone made */
-	CHECK(!sv_profile_is_fresh(true, true, "Advanced", 2500, false));
-	CHECK(!sv_profile_is_fresh(true, true, "Simple", 6000, false)); /* a bitrate someone chose */
-	CHECK(!sv_profile_is_fresh(true, true, "Simple", 2500, true));  /* already sent to a CTD Relay */
+	CHECK(sv_profile_is_fresh(true, true, "Simple", true, false));
+	CHECK(sv_profile_is_fresh(true, true, NULL, true, false));
+	CHECK(!sv_profile_is_fresh(false, true, "Simple", true, false)); /* not the first supervised run */
+	CHECK(!sv_profile_is_fresh(true, false, "Simple", true, false)); /* a collection someone made */
+	CHECK(!sv_profile_is_fresh(true, true, "Advanced", true, false));
+	CHECK(!sv_profile_is_fresh(true, true, "Simple", false, false)); /* a bitrate someone chose */
+	CHECK(!sv_profile_is_fresh(true, true, "Simple", true, true));   /* already sent to a CTD Relay */
 	CHECK(sv_simple_encoder_is_hardware("nvenc") && sv_simple_encoder_is_hardware("apple_h264"));
 	CHECK(!sv_simple_encoder_is_hardware("x264") && !sv_simple_encoder_is_hardware(NULL));
 	CHECK(SV_LANDSCAPE_WIDTH == 1280 && SV_LANDSCAPE_HEIGHT == 720 && SV_VERTICAL_WIDTH == 720 &&
