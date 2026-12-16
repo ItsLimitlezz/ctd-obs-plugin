@@ -1339,7 +1339,10 @@ private:
 		server_->setReadOnly(s.link != MS_DISCONNECTED);
 		QString text = QString::fromUtf8(s.message);
 		approveUrl_ = QString::fromUtf8(s.approve_url);
-		bool approvable = s.link == MS_PAIRING && !approveUrl_.isEmpty();
+		const QUrl pairingUrl(approveUrl_);
+		/* the address comes from the server: open a web page only */
+		bool approvable = s.link == MS_PAIRING && pairingUrl.isValid() &&
+				  (pairingUrl.scheme() == "http" || pairingUrl.scheme() == "https");
 		/* sending OBS events, or sharing OBS's WebSocket, needs obs:write, which the token may lack */
 		const bool needWrite = s.link == MS_CONNECTED &&
 				       (s.events_state == MS_EVENTS_NEED_SCOPE ||

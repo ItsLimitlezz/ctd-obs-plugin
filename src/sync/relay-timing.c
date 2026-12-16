@@ -1,12 +1,13 @@
 /*
- * CTD Relay feed timing (Relay API §19): parsing GET /profiles/{id}/timing and matching a member to a feed. Declared in
- * sync-plan.h; kept apart from sync-plan.c because it needs the JSON reader (src/show/json.c), which the
- * ctd-live-probe build doesn't carry.
+ * CTD Relay feed timing (Relay API §19): parsing GET /profiles/{id}/timing and matching a member to a feed, plus the
+ * checks on what CTD Relay answers (a refusal, an address to open). Declared in sync-plan.h; kept apart from
+ * sync-plan.c because it needs the JSON reader (src/show/json.c), which the ctd-live-probe build doesn't carry.
  */
 
 #include "sync-plan.h"
 #include "../show/json.h"
 
+#include <math.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -17,13 +18,26 @@ static void copy_str(char *dst, size_t size, const char *src)
 	snprintf(dst, size, "%s", src ? src : "");
 }
 
-/* a JSON number, or null (false) */
+/* a finite JSON number, or null (false) */
 static bool number(const cj *obj, const char *key, double *out)
 {
 	const cj *v = cj_get(obj, key);
 	if (!cj_is_number(v))
 		return false;
-	*out = cj_num(v, 0);
+	const double n = cj_num(v, 0);
+	if (!isfinite(n))
+		return false;
+	*out = n;
+	return true;
+}
+
+/* the same, as a whole number of milliseconds; false when it doesn't fit an int64 (casting it would be undefined) */
+static bool number_i64(const cj *obj, const char *key, int64_t *out)
+{
+	double n = 0;
+	if (!number(obj, key, &n) || n < -9.2e18 || n > 9.2e18)
+		return false;
+	*out = (int64_t)n;
 	return true;
 }
 
@@ -53,16 +67,17 @@ bool relay_timing_parse(const char *json, size_t len, struct relay_timing *out)
 		copy_str(t->name, sizeof(t->name), cj_get_str(f, "name"));
 		t->online = cj_get_bool(f, "online", false);
 		t->measuring = cj_get_bool(f, "measuring", false);
-		double stream = 0, received = 0, transit = 0, arrival = 0;
-		t->has_numbers = number(f, "streamTimeMs", &stream) && number(f, "receivedAt", &received);
+		int64_t stream = 0, received = 0, arrival = 0;
+		double transit = 0;
+		t->has_numbers = number_i64(f, "streamTimeMs", &stream) && number_i64(f, "receivedAt", &received);
 		if (t->has_numbers) {
-			t->stream_time_ms = (int64_t)stream;
-			t->received_at = (int64_t)received;
+			t->stream_time_ms = stream;
+			t->received_at = received;
 		}
 		if (number(f, "transitMs", &transit))
 			t->transit_ms = transit;
-		if (number(f, "arrivalOffsetMs", &arrival))
-			t->arrival_offset_ms = (int64_t)arrival;
+		if (number_i64(f, "arrivalOffsetMs", &arrival))
+			t->arrival_offset_ms = arrival;
 		number(f, "jitterMs", &t->jitter_ms);
 		number(f, "fps", &t->fps);
 		const char *tc = cj_get_str(f, "sourceTimecode");
@@ -112,4 +127,46 @@ const struct relay_feed_timing *relay_timing_find_for_path(const struct relay_ti
 	if (strcmp(segment, "landscape") == 0 || strcmp(segment, "vertical") == 0)
 		return relay_timing_find(t, segment);
 	return NULL;
+}
+
+/* ------------------------------------------------------------------------------- what CTD Relay answers --- */
+
+enum relay_timing_refusal relay_timing_refusal(long http_code, const char *problem_code)
+{
+	const char *code = problem_code ? problem_code : "";
+	if (http_code == 404)
+		return strcmp(code, "unknown_profile") == 0 ? RELAY_TIMING_REFUSAL_FAILED
+							    : RELAY_TIMING_REFUSAL_OLD_RELAY;
+	if (http_code == 403 && strcmp(code, "missing_scope") == 0)
+		return RELAY_TIMING_REFUSAL_NO_SCOPE;
+	return RELAY_TIMING_REFUSAL_FAILED;
+}
+
+static bool has_prefix_nocase(const char *text, const char *prefix)
+{
+	for (; *prefix; text++, prefix++) {
+		const char c = *text >= 'A' && *text <= 'Z' ? (char)(*text - 'A' + 'a') : *text;
+		if (c != *prefix)
+			return false;
+	}
+	return true;
+}
+
+bool relay_url_is_web(const char *url)
+{
+	if (!url)
+		return false;
+	size_t skip = 0;
+	if (has_prefix_nocase(url, "https://"))
+		skip = 8;
+	else if (has_prefix_nocase(url, "http://"))
+		skip = 7;
+	else
+		return false;
+	if (!url[skip] || url[skip] == '/' || url[skip] == '?' || url[skip] == '#')
+		return false; /* no host */
+	for (const unsigned char *c = (const unsigned char *)url; *c; c++)
+		if (*c <= 0x20 || *c == 0x7f)
+			return false;
+	return true;
 }

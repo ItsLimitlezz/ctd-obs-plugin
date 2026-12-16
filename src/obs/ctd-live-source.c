@@ -99,6 +99,7 @@ struct ctd_source {
 	char *read_pass;
 	char *passphrase;
 	char *api_host; /* the profile's API may live elsewhere than its SRT */
+	bool api_tls;   /* the profile's API is https */
 	char *api_token;
 	struct mtx_poller *poller; /* H15: the profile's shared poller, kept running while this source uses it */
 	char *path;
@@ -138,10 +139,17 @@ struct ctd_source {
 	volatile long sync_state;    /* enum sync_state, or -1 in no group */
 	volatile long sync_offset_x10;
 	volatile bool sync_reference;
-	/* H17: starting and stopping the worker happens from the UI thread (settings) and the graphics thread
-	 * (activate/deactivate); paused says the engine was stopped because the source isn't in any active scene */
+	/* H17: paused says the engine was stopped because the source isn't in any active scene. Settings changes (on
+	 * OBS's graphics thread for a video source: obs_source_video_tick applies them) and activate/deactivate (always
+	 * the graphics thread) only ask; the worker is stopped, joined and started on the source's control thread, so
+	 * the graphics thread never waits for an engine's thread to end. worker_mutex is held while it does. */
 	pthread_mutex_t worker_mutex;
-	volatile bool paused; /* changed under worker_mutex; read without it (os_atomic_load_bool) */
+	volatile bool paused;         /* set and cleared atomically by whoever asks; the control thread acts on it */
+	volatile bool restart_wanted; /* the stream changed: a new engine */
+	pthread_t control_thread;
+	bool control_running;
+	os_event_t *control_wake; /* auto-reset */
+	volatile bool control_quit;
 
 	/* the engine and the thread running it; the pointer is guarded by engine_mutex for readers on other threads */
 	pthread_mutex_t engine_mutex;
@@ -586,6 +594,64 @@ static void start_worker(struct ctd_source *ctx)
 	}
 }
 
+/* Under worker_mutex: what was asked for (a restart, paused or not) made so. May wait for an engine's thread to end, so
+ * never on the graphics thread. */
+static void apply_worker_wishes(struct ctd_source *ctx)
+{
+	const bool restart = os_atomic_set_bool(&ctx->restart_wanted, false);
+	const bool paused = os_atomic_load_bool(&ctx->paused);
+	if (restart || paused)
+		stop_worker(ctx); /* paused: deactivate told the engine to stop already; this joins its thread */
+	if (!paused)
+		start_worker(ctx); /* nothing when one is running */
+}
+
+static void *control_thread(void *opaque)
+{
+	struct ctd_source *ctx = opaque;
+	os_set_thread_name("ctd-live-control");
+	for (;;) {
+		os_event_wait(ctx->control_wake);
+		if (os_atomic_load_bool(&ctx->control_quit))
+			return NULL;
+		pthread_mutex_lock(&ctx->worker_mutex);
+		apply_worker_wishes(ctx);
+		pthread_mutex_unlock(&ctx->worker_mutex);
+	}
+}
+
+/* Any thread, never waits: the control thread applies restart_wanted and paused. Without one (it couldn't be
+ * started), they are applied here, as before there was one. */
+static void wake_worker_control(struct ctd_source *ctx)
+{
+	if (ctx->control_running) {
+		os_event_signal(ctx->control_wake);
+		return;
+	}
+	pthread_mutex_lock(&ctx->worker_mutex);
+	apply_worker_wishes(ctx);
+	pthread_mutex_unlock(&ctx->worker_mutex);
+}
+
+static void start_control_thread(struct ctd_source *ctx)
+{
+	ctx->control_running = os_event_init(&ctx->control_wake, OS_EVENT_TYPE_AUTO) == 0 &&
+			       pthread_create(&ctx->control_thread, NULL, control_thread, ctx) == 0;
+}
+
+static void stop_control_thread(struct ctd_source *ctx)
+{
+	if (ctx->control_running) {
+		os_atomic_set_bool(&ctx->control_quit, true);
+		os_event_signal(ctx->control_wake);
+		pthread_join(ctx->control_thread, NULL);
+		ctx->control_running = false;
+	}
+	if (ctx->control_wake)
+		os_event_destroy(ctx->control_wake);
+	ctx->control_wake = NULL;
+}
+
 /* ------------------------------------------------------- MediaMTX API --- */
 
 struct api_interrupt {
@@ -702,6 +768,7 @@ static void *api_thread(void *opaque)
 		pthread_mutex_lock(&ctx->settings_mutex);
 		char *host = bstrdup(ctx->api_host && *ctx->api_host ? ctx->api_host : "127.0.0.1");
 		const int port = ctx->api_port;
+		const bool tls = ctx->api_tls;
 		char *user = bstrdup(ctx->api_user ? ctx->api_user : "");
 		char *pass = bstrdup(ctx->api_pass ? ctx->api_pass : "");
 		char *token = bstrdup(ctx->api_token ? ctx->api_token : "");
@@ -713,7 +780,7 @@ static void *api_thread(void *opaque)
 		bfree(server_id);
 
 		struct api_interrupt ai = {ctx, os_gettime_ns() + API_TIMEOUT_NS};
-		const struct mtx_api_server server = {host, port, user, pass, api_interrupt_cb, &ai, token};
+		const struct mtx_api_server server = {host, port, user, pass, api_interrupt_cb, &ai, token, tls};
 
 		if (op != PATH_OP_NONE) {
 			char *message = run_path_op(ctx, &server, op, op_path, op_slate);
@@ -1415,11 +1482,13 @@ static bool apply_settings(struct ctd_source *ctx, obs_data_t *settings, bool *a
 	const char *srt_host = host, *api_host = host, *api_token = "";
 	const char *read_user = "", *read_pass = "", *passphrase = "";
 	int srt_port = port, api_port_used = api_port;
+	bool api_tls = false; /* the source's own API fields are http */
 	char profile_api_host[256] = "";
 	if (use_profile) {
 		srt_host = profile.host;
 		srt_port = profile.srt_port;
-		if (!ctd_server_api_address(&profile, profile_api_host, sizeof(profile_api_host), &api_port_used))
+		if (!ctd_server_api_address(&profile, profile_api_host, sizeof(profile_api_host), &api_port_used,
+					    &api_tls))
 			api_port_used = 0; /* the profile has no API */
 		api_host = profile_api_host;
 		api_user = profile.api_user;
@@ -1442,8 +1511,8 @@ static bool apply_settings(struct ctd_source *ctx, obs_data_t *settings, bool *a
 		ctx->drift_cap_ms != drift_cap_ms || ctx->reconnect_s != reconnect_s || ctx->stall_s != stall_s ||
 		ctx->decoder != decoder || ctx->video_only != video_only;
 	*api_changed = string_changed(ctx->api_host, api_host) || ctx->api_port != api_port_used ||
-		       string_changed(ctx->api_user, api_user) || string_changed(ctx->api_pass, api_pass) ||
-		       string_changed(ctx->api_token, api_token);
+		       ctx->api_tls != api_tls || string_changed(ctx->api_user, api_user) ||
+		       string_changed(ctx->api_pass, api_pass) || string_changed(ctx->api_token, api_token);
 
 	struct mtx_poller *old_poller = NULL;
 	if (string_changed(ctx->server_id, use_profile ? profile.id : "")) {
@@ -1468,6 +1537,7 @@ static bool apply_settings(struct ctd_source *ctx, obs_data_t *settings, bool *a
 	ctx->decoder = decoder;
 	ctx->video_only = video_only;
 	ctx->api_port = api_port_used;
+	ctx->api_tls = api_tls;
 	pthread_mutex_unlock(&ctx->settings_mutex);
 	ctd_server_free(&profile);
 	mtx_poller_release(old_poller); /* outside the lock: the last one out stops its thread */
@@ -1482,37 +1552,32 @@ static void ctd_update(void *data, obs_data_t *settings)
 	bool api_changed;
 	/* only a change to the stream itself reconnects; the API settings never touch playback */
 	const bool restart = apply_settings(ctx, settings, &api_changed);
-	pthread_mutex_lock(&ctx->worker_mutex);
 	/* H17 turned off while disconnected: connect again */
-	const bool resume = os_atomic_load_bool(&ctx->paused) && !os_atomic_load_bool(&ctx->disconnect_inactive);
-	if (resume)
-		os_atomic_set_bool(&ctx->paused, false);
+	const bool resume = !os_atomic_load_bool(&ctx->disconnect_inactive) && os_atomic_load_bool(&ctx->paused) &&
+			    os_atomic_set_bool(&ctx->paused, false);
+	/* for a video source this is OBS's graphics thread (a deferred update): the control thread restarts it. On a
+	 * resume too: the paused engine was told to stop, even if its thread isn't joined yet. */
 	if (restart || resume) {
-		stop_worker(ctx);
-		start_worker(ctx);
+		os_atomic_set_bool(&ctx->restart_wanted, true);
+		wake_worker_control(ctx);
 	}
-	pthread_mutex_unlock(&ctx->worker_mutex);
 	if (api_changed)
 		request_api_refresh(ctx, true);
 }
 
 /* H17, opt-in: not in any active scene, the source lets its connection go. The engine is only told to stop here (this
- * is OBS's graphics thread, which mustn't wait); its thread ends by itself and is joined at the next start. */
+ * is OBS's graphics thread, which mustn't wait); its thread ends by itself and is joined on the control thread. */
 static void ctd_deactivate(void *data)
 {
 	struct ctd_source *ctx = data;
 	if (!os_atomic_load_bool(&ctx->disconnect_inactive))
 		return;
-	pthread_mutex_lock(&ctx->worker_mutex);
-	const bool now_paused = !os_atomic_load_bool(&ctx->paused);
-	if (now_paused) {
-		os_atomic_set_bool(&ctx->paused, true);
-		WITH_ENGINE(ctx, ctd_engine_stop(ctx->engine));
-	}
-	pthread_mutex_unlock(&ctx->worker_mutex);
+	const bool now_paused = !os_atomic_set_bool(&ctx->paused, true);
 	if (!now_paused)
 		return;
-	/* told after the lock, which other threads wait on */
+	WITH_ENGINE(ctx, ctd_engine_stop(ctx->engine));
+	wake_worker_control(ctx); /* joins it, and stops one a restart was starting meanwhile */
+	/* told without worker_mutex, which the control thread holds while it restarts */
 	ctd_log(ctx, LOG_INFO, "not in any active scene: disconnected (\"Disconnect when not in an active scene\")");
 	obs_data_t *ws = obs_data_create();
 	char *name = source_name(ctx);
@@ -1527,18 +1592,13 @@ static void ctd_deactivate(void *data)
 static void ctd_activate(void *data)
 {
 	struct ctd_source *ctx = data;
-	/* the graphics thread: nothing to do (the usual case, "Disconnect when not in an active scene" off) never waits
-	 * on the lock a settings change holds while it restarts the engine */
-	if (!os_atomic_load_bool(&ctx->paused))
+	/* the graphics thread: never waits on the lock the control thread holds while it restarts the engine; the
+	 * control thread joins the thread that already ended and starts a new one */
+	if (!os_atomic_load_bool(&ctx->paused) || !os_atomic_set_bool(&ctx->paused, false))
 		return;
-	pthread_mutex_lock(&ctx->worker_mutex);
-	if (os_atomic_load_bool(&ctx->paused)) {
-		os_atomic_set_bool(&ctx->paused, false);
-		stop_worker(ctx); /* joins the thread that already ended */
-		start_worker(ctx);
-		ctd_log(ctx, LOG_INFO, "in an active scene again: connecting");
-	}
-	pthread_mutex_unlock(&ctx->worker_mutex);
+	os_atomic_set_bool(&ctx->restart_wanted, true); /* the engine was told to stop, even if not joined yet */
+	wake_worker_control(ctx);
+	ctd_log(ctx, LOG_INFO, "in an active scene again: connecting");
 }
 
 /* H4: a server profile was saved or removed. Applying the settings again picks up its new address or credentials and
@@ -1694,7 +1754,7 @@ static void proc_get_feed(void *data, calldata_t *cd)
 	obs_data_set_string(feed, "path", ctx->path ? ctx->path : "");
 	pthread_mutex_unlock(&ctx->settings_mutex);
 	/* read without worker_mutex: this runs inside obs_enum_sources (OBS's global sources lock), and worker_mutex is
-	 * held while an engine restarts (a join) */
+	 * held while an engine restarts (a join, on the control thread) */
 	const bool paused = os_atomic_load_bool(&ctx->paused);
 	/* H17: a stopped engine still holds its last state */
 	obs_data_set_string(feed, "state",
@@ -1798,6 +1858,7 @@ static void *create_source(obs_data_t *settings, obs_source_t *source, bool audi
 	/* H17: a new source isn't in an active scene yet; with the option on, activation connects it */
 	os_atomic_set_bool(&ctx->paused, os_atomic_load_bool(&ctx->disconnect_inactive));
 	start_worker(ctx);
+	start_control_thread(ctx); /* after the first start: from here on only it starts and stops the worker */
 	servers_watch(server_changed, ctx);
 	proc_handler_add(obs_source_get_proc_handler(source), "void get_feed(out string json)", proc_get_feed, ctx);
 	proc_handler_add(obs_source_get_proc_handler(source), "void get_picture_grid(in ptr grid, out bool ok)",
@@ -1842,6 +1903,7 @@ static void ctd_destroy(void *data)
 	struct ctd_source *ctx = data;
 	servers_unwatch(server_changed, ctx); /* waits for a profile change being applied to this source */
 	signal_handler_disconnect(obs_source_get_signal_handler(ctx->source), "rename", source_renamed, ctx);
+	stop_control_thread(ctx); /* waits for a restart it is doing; then nothing else starts the worker */
 	stop_worker(ctx);
 	loss_video_destroy(ctx->card_video); /* after the worker, the only one that starts it */
 	stop_api_thread(ctx);
