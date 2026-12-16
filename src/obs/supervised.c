@@ -1283,17 +1283,32 @@ static void profile_run(struct ui_job *base)
 	struct count_inputs inputs = {0};
 	obs_enum_sources(count_input, &inputs);
 	const size_t first_items = scenes.sources.num ? scene_items(scenes.sources.array[0]) : 0;
-	const bool collection_fresh = sv_collection_is_fresh(scenes.sources.num, first_items, inputs.count);
+	const size_t scene_count = scenes.sources.num;
+	const bool collection_fresh = sv_collection_is_fresh(scene_count, first_items, inputs.count);
 	obs_frontend_source_list_free(&scenes);
-	dstr_free(&inputs.names);
 	const char *server = config_get_string(profile, "CTD", "RelayStreamServer");
-	const bool fresh =
-		sv_profile_is_fresh(sv.first_run, collection_fresh, config_get_string(profile, "Output", "Mode"),
-				    (long long)config_get_int(profile, "SimpleOutput", "VBitrate"), server && *server);
+	const char *mode = config_get_string(profile, "Output", "Mode");
+	const long long kbps = (long long)config_get_int(profile, "SimpleOutput", "VBitrate");
+	const bool fresh = sv_profile_is_fresh(sv.first_run, collection_fresh, mode, kbps, server && *server);
 	if (!fresh) {
-		snprintf(job->result, sizeof(job->result), "kept: an existing profile is never changed");
+		/* say which part made it count as an existing profile, so a wrong call can be traced */
+		if (!sv.first_run)
+			snprintf(job->result, sizeof(job->result),
+				 "kept: an existing profile is never changed (not the first supervised run here)");
+		else if (!collection_fresh)
+			snprintf(job->result, sizeof(job->result),
+				 "kept: an existing profile is never changed (the scene collection has %zu scene(s), "
+				 "%zu item(s) in the first, %zu other input(s)%s%s)",
+				 scene_count, first_items, inputs.count, inputs.count ? ": " : "",
+				 inputs.names.array ? inputs.names.array : "");
+		else
+			snprintf(job->result, sizeof(job->result),
+				 "kept: an existing profile is never changed (output mode %s, video bitrate %lld kb/s%s)",
+				 mode && *mode ? mode : "Simple", kbps, server && *server ? ", a CTD Relay server saved" : "");
+		dstr_free(&inputs.names);
 		return;
 	}
+	dstr_free(&inputs.names);
 	if (obs_frontend_streaming_active() || vertical_streaming()) {
 		snprintf(job->result, sizeof(job->result), "kept: an output was already running");
 		return;
