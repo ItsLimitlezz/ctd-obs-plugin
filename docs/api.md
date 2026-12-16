@@ -274,6 +274,152 @@ disconnect).
    "scenes": [{"sceneName": "Camera 2", "sceneUuid": "77aa…"}]}]}
 ```
 
+### Properties schema (CTD OBS Web)
+
+obs-websocket 5 hands out an object's settings, but not the Properties UI that describes them. Without that, a web page
+can't build OBS's Properties windows. These requests give CTD OBS Web what OBS's own Properties windows use, for
+inputs, filters, transitions, outputs, encoders and stream services. They run on obs-websocket's thread, as its own
+`PressInputPropertiesButton` does.
+
+**Selector.** Every request below names its object with `target` and one of these:
+
+| `target` | an existing object | a new one (schema and defaults only) |
+|---|---|---|
+| `input` | `sourceName` | `kind` |
+| `filter` | `sourceName` + `filterName` | `kind` |
+| `transition` | `name` (one of the frontend's transitions) | `kind` |
+| `output` | `name` | `kind` |
+| `encoder` | `name`, or `outputName` (its video encoder; with `audioTrack` 0–5, that audio encoder) | `kind` |
+| `service` | `name`; leave it out (and `kind`) for the current stream service | `kind` |
+
+**`GetPropertiesSchema`** `{selector…, settings?}`. This builds the properties, applies the settings to them (modified
+callbacks set visibility, enabled state and list items, as in OBS's window), then describes them. For a new object
+(`kind`), `settings` is laid over the defaults first, so an Add Source dialog stays dynamic too.
+
+```json
+{"ok": true, "target": "input", "kind": "ffmpeg_source", "name": "Clip", "deferUpdate": false,
+ "properties": [
+   {"name": "is_local_file", "type": "bool", "description": "Local File", "longDescription": "", "visible": true, "enabled": true},
+   {"name": "local_file", "type": "path", "description": "Local File", "longDescription": "", "visible": true, "enabled": true,
+    "pathType": "file", "filter": "Media Files (*.mp4 *.ts *.mov);;All Files (*.*)", "defaultPath": ""},
+   {"name": "buffering_mb", "type": "int", "description": "Network Buffering", "longDescription": "", "visible": false, "enabled": true,
+    "min": 0, "max": 16, "step": 1, "suffix": " MB", "numberType": "slider"},
+   {"name": "color_range", "type": "list", "description": "YUV Color Range", "longDescription": "", "visible": true, "enabled": true,
+    "listType": "combo", "format": "int", "items": [{"name": "Auto", "value": 0, "enabled": true}, {"name": "Partial", "value": 1, "enabled": true}]}
+ ],
+ "settings": {"is_local_file": true, "local_file": "/media/clip.mp4", "buffering_mb": 2, "color_range": 0},
+ "defaults": {"is_local_file": true, "buffering_mb": 2, "color_range": 0},
+ "maskedKeys": [],
+ "roots": [{"name": "config", "path": "/config"}, {"name": "media", "path": "/media"}]}
+```
+
+- `settings` is what the form shows: the defaults with the object's own values over them. `defaults` is what OBS's
+  "Defaults" button restores.
+- `deferUpdate` true: send changes on OK/Apply, not on every keystroke (OBS does the same).
+- `roots`: the folders a path picker may open (see `ListDirectory`).
+- **Secrets**: password text properties, and settings called `key`, `stream_key`, `password`, `passwd`, `passphrase`,
+  `bearer_token`, `token` or `secret`, read as `"••••••••"` (8 × U+2022), or `""` when they are empty. They are listed
+  in `maskedKeys` as `[{"name": "key"}]` (obs-websocket carries only objects inside arrays). Send the mask back unchanged
+  and it means "leave as it is", so posting a whole form is safe. Only a stream key can be read, through
+  `RevealStreamKey`.
+
+**Property.** Every property has `name, type, description, longDescription` (the tooltip; may be `""`), `visible` and
+`enabled`. Then, by `type`:
+
+| `type` | more fields | value in `settings` |
+|---|---|---|
+| `bool` | | bool |
+| `int` | `min, max, step, suffix, numberType`: `"scroller"` or `"slider"` | integer |
+| `float` | the same as `int` (numbers may be fractional) | number |
+| `text` | `textType`: `"default"`, `"password"`, `"multiline"` or `"info"`; `monospace`; for info, also `infoType` (`"normal"`, `"warning"`, `"error"`) and `wordWrap` | string. An info's text is its `description` |
+| `path` | `pathType`: `"file"`, `"save"` or `"directory"`; `filter` (Qt style, `"Name (*.a *.b);;…"`); `defaultPath` | string |
+| `list` | `listType`: `"combo"`, `"editable"` (combo you can type in) or `"radio"`; `format`: `"int"`, `"float"`, `"string"` or `"bool"`; `items: [{name, value, enabled}]` | the item's `value` |
+| `color`, `color_alpha` | | integer `0xAABBGGRR` (OBS's order; `color` ignores alpha) |
+| `button` | `buttonType`: `"default"` or `"url"`; `url` | none: see `PressPropertiesButton` |
+| `font` | | `{face, style, size, flags}` (flags: 1 bold, 2 italic, 4 underline, 8 strikeout) |
+| `editable_list` | `listType`: `"strings"`, `"files"` or `"files_and_urls"`; `filter`; `defaultPath` | `[{value, selected, hidden}]` |
+| `frame_rate` | `options: [{name, description}]`, `ranges: [{min: {num, den}, max: {num, den}}]` | OBS's frame rate object |
+| `group` | `groupType`: `"normal"` or `"checkable"`; `properties: [...]` (nested, same shape) | for a checkable group, a bool under the group's `name` |
+| `invalid` | | skip it |
+
+**`SetPropertiesSettings`** `{selector… (not kind), settings}`. This lays `settings` over the object's own
+(`obs_source_update`, `obs_output_update`, `obs_encoder_update` or `obs_service_update`; the stream service is saved
+too). It answers with the same fields as `GetPropertiesSchema`, read again after the update. Re-render the form from
+the answer every time, because a change can show, hide or refill other properties. A `path` property's new value must
+be inside the server's folders, when it has any (below):
+
+```json
+{"ok": false, "error": "local_file is outside the server's folders"}
+```
+
+**`PressPropertiesButton`** `{selector… (not kind), property}`. This clicks a button property (a "Refresh devices"
+button, say). The answer has the same fields as `GetPropertiesSchema` read afresh, plus `refresh` (the button asked for
+the form to be rebuilt). For a `url` button, nothing is clicked: the answer is `{"ok": true, "url": "…"}`, and the page
+opens it, as OBS opens it in a browser.
+
+**`GetKinds`** `{target, includeDeprecated?}`. These are the kinds that can be created, with OBS's display names. It
+leaves out disabled source kinds and internal encoders, and deprecated ones unless asked for. Sources also have
+`video` and `audio`; encoders have `codec` and `type` (`"video"` or `"audio"`).
+
+```json
+{"ok": true, "kinds": [{"kind": "obs_x264", "displayName": "x264", "deprecated": false, "codec": "h264", "type": "video"}]}
+```
+
+**`ListDirectory`** `{path?, filter?, dirsOnly?}`. This lists a folder for the page's file picker. Hidden files are
+left out, folders come first, at most 2000 entries (`truncated` says when there were more). `filter` takes a path
+property's filter (`"Media (*.mp4 *.ts);;All Files (*.*)"`) or bare patterns (`"*.png *.jpg"`); folders always show.
+With no `path`, `entries` are the roots.
+
+```json
+{"ok": true, "path": "/media/clips", "parent": "/media",
+ "roots": [{"name": "config", "path": "/config"}, {"name": "recordings", "path": "/recordings"}, {"name": "media", "path": "/media"}],
+ "entries": [{"name": "intros", "path": "/media/clips/intros", "dir": true, "size": 0, "mtime": 1765862400},
+             {"name": "a.mp4", "path": "/media/clips/a.mp4", "dir": false, "size": 1048576, "mtime": 1765862400}],
+ "truncated": false}
+```
+
+`parent` is missing at a root. **The sandbox**: the roots are `CTD_ALLOWED_DIRS` (colon or semicolon separated) or
+`/config:/recordings:/media`, and only those that exist count. A path must be absolute. Any `..` part is refused, and
+so is a path that leaves the roots once symlinks resolve; entries that are symlinks out of the roots are not listed.
+A path that doesn't exist yet (a file to save) is judged by its folder. Refused:
+`{"ok": false, "error": "that folder is outside the server's folders"}`.
+
+**`RevealStreamKey`** `{name?}`. This reads a stream service's key: `name`, or the current stream service. It is the
+only way to read one (a WHIP service's bearer token counts). Each reveal is logged, without the key.
+
+```json
+{"ok": true, "key": "live_…"}
+```
+
+### Profiles and scene collections (CTD OBS Web)
+
+obs-websocket 5 lists, creates, switches and removes profiles, and lists, creates and switches scene collections. These
+fill in the rest of OBS's Profile and Scene Collection menus. They run on OBS's UI thread. A request that has to switch
+profile or collection, even for a moment, is refused while OBS is streaming, recording, or running the replay buffer or
+virtual camera: `{"ok": false, "error": "stop streaming, recording, the replay buffer and the virtual camera first"}`.
+Names must be 1–255 bytes with no control characters. A new name that is taken is refused.
+
+| Request | Fields | Notes |
+|---|---|---|
+| `RenameProfile` | `profileName, newProfileName` | As OBS does it: copied under the new name, then the old one is removed. Whichever profile was current stays current |
+| `DuplicateProfile` | `profileName?` (default: the current one), `newProfileName`, `switchTo?` | The current profile stays current unless `switchTo` |
+| `DeleteProfile` | `profileName` | Not the current profile |
+| `ExportProfile` | `profileName, includeStreamKey?` | `{"files": {"basic.ini": "…", "service.json": "…", "streamEncoder.json": "…", "recordEncoder.json": "…"}}` (the files that exist). The stream key reads as the mask unless `includeStreamKey` (logged) |
+| `ImportProfile` | `profileName, files` | `files` as `ExportProfile` gives them; `basic.ini` is required, and nothing else is written. A masked key is left empty |
+| `RenameSceneCollection` | `sceneCollectionName, newSceneCollectionName` | Needs CTD OBS's frontend hook (below) |
+| `DuplicateSceneCollection` | `sceneCollectionName, newSceneCollectionName` | The current collection stays current |
+| `DeleteSceneCollection` | `sceneCollectionName` | Not the current one. Needs CTD OBS's frontend hook (below) |
+| `ExportSceneCollection` | `sceneCollectionName` | `{"json": "…"}`: the collection file, as OBS's Export writes it |
+| `ImportSceneCollection` | `sceneCollectionName, json` | `json` as `ExportSceneCollection` gives it (up to 64 MB). The current collection stays current |
+
+They answer `{"ok": true, "profileName": "…"}` or `{"ok": true, "sceneCollectionName": "…"}`. obs-websocket's own
+`CurrentProfileChanged`, `ProfileListChanged` and the scene collection events follow, as when OBS's menus are used.
+
+OBS's frontend API can't rename or remove a scene collection. CTD OBS provides it on libobs's global proc handler:
+`ctd_scene_collection_rename(in string name, in string new_name, out bool success, out string error)` and
+`ctd_scene_collection_remove(in string name, out bool success, out string error)`. On a CTD OBS without them, these
+two answer `{"ok": false, "error": "this CTD OBS can't do that yet (it needs CTD OBS's scene collection hooks)"}`.
+
 ## Events
 
 | Event | When | Data |

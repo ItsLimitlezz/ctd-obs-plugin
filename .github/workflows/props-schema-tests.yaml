@@ -1,0 +1,32 @@
+name: Properties Schema Tests
+on:
+  pull_request:
+    paths:
+      - src/obs/props-json.*
+      - test/props-schema/**
+      - .github/workflows/props-schema-tests.yaml
+  push:
+    branches: [main]
+    paths:
+      - src/obs/props-json.*
+      - test/props-schema/**
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  unit:
+    name: ctd-props-schema-tests (${{ matrix.os }}) 🧪
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-2022, macos-15]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build and run the serialiser and sandbox tests 🧪
+        shell: bash
+        run: |
+          cmake -S test/props-schema -B build-props-schema-tests -DCMAKE_BUILD_TYPE=Debug
+          cmake --build build-props-schema-tests --config Debug
+          ctest --test-dir build-props-schema-tests -C Debug --output-on-failure

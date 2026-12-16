@@ -61,6 +61,9 @@ if(CMAKE_PROJECT_NAME STREQUAL "obs-studio")
       src/sync/sync-plan.c
       src/obs/webhook.c
       src/obs/ws-vendor.c
+      src/obs/ws-props.c
+      src/obs/ws-profiles.c
+      src/obs/props-json.c
       src/obsws-config.c
       src/overlay-address.c
       src/overlay-scenes.c
@@ -223,6 +226,9 @@ target_sources(${CMAKE_PROJECT_NAME} PRIVATE src/obsws-config.c)
 # Keep scenes live for CTD apps' multiviews (bug B1). keep-live-core.c is pure C with its own tests:
 #   cmake --build --preset <preset> --target ctd-keep-live-tests && ctest --test-dir <build dir> -C RelWithDebInfo
 target_sources(${CMAKE_PROJECT_NAME} PRIVATE src/obs/keep-live.c src/obs/keep-live-core.c)
+# CTD OBS Web parity (Properties dialogs, file pickers, profiles, scene collections). props-json.c is pure C with its
+# own tests: cmake --build --preset <preset> --target ctd-props-schema-tests && ctest --test-dir <build dir>
+target_sources(${CMAKE_PROJECT_NAME} PRIVATE src/obs/ws-props.c src/obs/ws-profiles.c src/obs/props-json.c)
 # Auto-failover on dead feeds (CTD OBS F2). failover-core.c is pure C with its own tests:
 #   cmake --build --preset <preset> --target ctd-failover-tests && ctest --test-dir <build dir> -C RelWithDebInfo
 target_sources(${CMAKE_PROJECT_NAME} PRIVATE src/obs/failover.c src/obs/failover-core.c src/ui/failover-dialog.cpp)
@@ -335,6 +341,7 @@ endif()
 enable_testing()
 add_subdirectory(test/show)
 add_subdirectory(test/keep-live)
+add_subdirectory(test/props-schema)
 add_subdirectory(test/failover)
 add_subdirectory(test/relay-feed)
 add_subdirectory(test/nextcloud)
