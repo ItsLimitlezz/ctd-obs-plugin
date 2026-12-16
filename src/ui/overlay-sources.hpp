@@ -35,6 +35,9 @@ constexpr const char *kApp = "ctd_overlay_app";
 constexpr const char *kScene = "ctd_overlay_scene";
 /* the overlay resource's id ("<overlay id>:<canvas>[:<profile>]"), so the CTD Overlays dock can tell it apart */
 constexpr const char *kResource = "ctd_overlay_resource";
+/* private setting: "shut down when not visible" was set by CTD OBS once (at creation, or the one-time migration of an
+ * older source); from then on the user's choice in the source's properties stands */
+constexpr const char *kShutdownSet = "ctd_overlay_shutdown_set";
 
 /* landscape or vertical: meta.canvas, else the shape */
 QString canvas(obs_data_t *overlay);
@@ -91,8 +94,9 @@ obs_source_t *canvasCurrentScene(obs_canvas_t *canvas);
 bool setSourceSettings(obs_source_t *source, obs_data_t *overlay, const QString &scene,
 		       Address address = Address::Local);
 
-/* Turns on "shut down when not visible" for every overlay browser source of ours that lacks it (collections made
- * before it was set). UI thread. Returns how many were changed. */
+/* One-time migration: turns on "shut down when not visible" for every overlay browser source of ours made before CTD
+ * OBS set it, and marks each source (kShutdownSet) so it is never changed again: a user who unticks it keeps that.
+ * UI thread. Returns how many were changed. */
 int shutdownHiddenOverlays();
 
 /* A browser source showing the overlay (or one of its scenes), at the overlay's size, top-left in `scene`. Named

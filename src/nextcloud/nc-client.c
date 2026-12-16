@@ -408,10 +408,20 @@ enum nc_result nc_login_poll(const char *server, const struct nc_login *login, s
 	} else if (res == NC_OK) {
 		cj *j = r.answer ? cj_parse(r.answer, r.answer_len, NULL, 0) : NULL;
 		const char *srv = cj_get_str(j, "server");
-		if (!copy_field(out->login, sizeof(out->login), cj_get_str(j, "loginName")) ||
-		    !copy_field(out->app_password, sizeof(out->app_password), cj_get_str(j, "appPassword")) ||
-		    (srv && !nc_same_origin(server, srv)))
+		const bool got = copy_field(out->login, sizeof(out->login), cj_get_str(j, "loginName")) &&
+				 copy_field(out->app_password, sizeof(out->app_password), cj_get_str(j, "appPassword"));
+		if (!got || (srv && !nc_same_origin(server, srv))) {
 			res = NC_BAD_ANSWER;
+			if (got) {
+				/* the typed server handed out an app password nobody will use: revoke it there */
+				struct nc_conn rc = {.server = server,
+						     .login = out->login,
+						     .password = out->app_password,
+						     .interrupt = interrupt,
+						     .opaque = opaque};
+				nc_revoke(&rc);
+			}
+		}
 		cj_free(j);
 	}
 	memset(body, 0, sizeof(body));
@@ -718,7 +728,7 @@ enum nc_result nc_upload_file(struct nc_conn *c, const struct nc_upload *up)
 			.auth = true,
 			.long_wait = true,
 			.conn = c,
-			.interrupt = c->interrupt,
+			.interrupt = c->assembly_interrupt, /* not a pause: see struct nc_conn */
 			.iopaque = c->opaque};
 	r.headers = header(NULL, "Destination", dest);
 	r.headers = header_i64(r.headers, "OC-Total-Length", up->size);

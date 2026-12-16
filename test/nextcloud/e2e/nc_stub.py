@@ -8,7 +8,8 @@ OC-Total-Length must match). Files live in memory.
 
 Test controls (no auth): GET /test/state (JSON), POST /test/fail-chunk?n=<k> (the k-th chunk PUT from now is cut off
 halfway), POST /test/corrupt?path=<files path> (flips one byte of a stored file), POST /test/evil-login (the next
-login flow points its poll endpoint at another host).
+login flow points its poll endpoint at another host), POST /test/evil-poll-server (the next granted poll names another
+server), POST /test/slow-move?s=<seconds> (the next assembly is done at once, but answered only after that long).
 
 Usage: nc_stub.py <port>
 """
@@ -20,6 +21,7 @@ import re
 import secrets
 import sys
 import threading
+import time
 import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -38,6 +40,8 @@ state = {
     "chunk_puts": {},  # "id/name" -> count
     "fail_chunk_in": 0,
     "evil_login": False,
+    "evil_poll_server": False,
+    "slow_move_s": 0,
     "mtimes": {},
     "etags": {},  # files path -> etag
 }
@@ -157,6 +161,12 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/test/evil-login":
                 state["evil_login"] = True
                 return self.send(200)
+            if path == "/test/evil-poll-server":
+                state["evil_poll_server"] = True
+                return self.send(200)
+            if path == "/test/slow-move":
+                state["slow_move_s"] = float(q["s"][0])
+                return self.send(200)
         return self.send(404)
 
     # ---- login flow v2 -----------------------------------------------------------------------------------------
@@ -193,7 +203,10 @@ class Handler(BaseHTTPRequestHandler):
             del state["flows"][token]
             pw = secrets.token_urlsafe(48)
             state["passwords"].add(pw)
-        return self.send(200, json.dumps({"server": self.origin(), "loginName": LOGIN, "appPassword": pw}),
+            evil = state["evil_poll_server"]
+            state["evil_poll_server"] = False
+        srv = "http://evil.invalid" if evil else self.origin()
+        return self.send(200, json.dumps({"server": srv, "loginName": LOGIN, "appPassword": pw}),
                          "application/json")
 
     # ---- WebDAV ------------------------------------------------------------------------------------------------
@@ -335,11 +348,20 @@ class Handler(BaseHTTPRequestHandler):
                 state["mtimes"][target] = self.headers.get("X-OC-Mtime")
                 etag = state["etags"][target] = secrets.token_hex(8)
                 del state["uploads"][upload_id]
-                return self.send(204 if existed else 201, headers={"ETag": '"%s"' % etag, "OC-ETag": '"%s"' % etag})
-            if cmd == "DELETE" and not name:
+                slow = state["slow_move_s"]
+                state["slow_move_s"] = 0
+                moved = (204 if existed else 201, etag)
+            elif cmd == "DELETE" and not name:
                 del state["uploads"][upload_id]
                 return self.send(204)
-        return self.send(405)
+            else:
+                return self.send(405)
+        if slow:
+            time.sleep(slow)  # a big file: the server assembles it for a while before it answers
+        try:
+            return self.send(moved[0], headers={"ETag": '"%s"' % moved[1], "OC-ETag": '"%s"' % moved[1]})
+        except OSError:
+            return  # the client hung up meanwhile; the file is assembled all the same
 
 
 def main():

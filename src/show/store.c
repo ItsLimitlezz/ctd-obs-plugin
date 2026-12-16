@@ -44,6 +44,12 @@ static bool profile_file(const char *id, const char *name, char *out, size_t siz
 	return profile_dir(id, dir, sizeof(dir)) && sfs_join(out, size, dir, name);
 }
 
+bool show_store_kept_dir(const char *id, char *out, size_t size)
+{
+	char dir[PATH_MAX_LEN];
+	return profile_dir(id, dir, sizeof(dir)) && sfs_join(out, size, dir, "kept");
+}
+
 bool show_store_revision_dir(const char *id, int64_t seq, char *out, size_t size)
 {
 	char dir[PATH_MAX_LEN], name[32];
@@ -541,8 +547,10 @@ bool show_store_save(const char *id, struct show_bundle *b, enum show_save_origi
 	text = NULL;
 	for (size_t i = 0; i < b->file_count; i++) {
 		const struct show_file *f = &b->files[i];
-		if (!show_path_is_safe(f->path) || strcmp(f->path, SHOW_FILE_MANIFEST) == 0 ||
-		    strcmp(f->path, SHOW_FILE_CHECKSUMS) == 0 || strcmp(f->path, SHOW_FILE_COLLECTION) == 0) {
+		bool clash = false; /* the same file on a case-insensitive disk */
+		for (size_t k = 0; k < i && !clash; k++)
+			clash = show_path_same_nocase(f->path, b->files[k].path);
+		if (!show_path_is_safe(f->path) || show_path_is_reserved(f->path) || clash) {
 			set_err(err, err_size, "bad bundle file %s", f->path);
 			goto cleanup_tmp;
 		}
@@ -671,6 +679,11 @@ bool show_store_load(const char *id, int64_t seq, struct show_bundle *b, char *e
 	const cj *files = cj_get(sums, "files");
 	for (size_t i = 0; i < cj_size(files); i++) {
 		const char *rel = cj_key_at(files, i);
+		const bool reserved = strcmp(rel, SHOW_FILE_COLLECTION) != 0 && show_path_is_reserved(rel);
+		if (reserved || (strcmp(rel, SHOW_FILE_COLLECTION) != 0 && show_bundle_file_nocase(b, rel))) {
+			set_err(err, err_size, "revision %lld is damaged (%s may not be in it)", (long long)seq, rel);
+			goto done;
+		}
 		if (!show_path_is_safe(rel) || !sfs_join(path, sizeof(path), dir, rel) ||
 		    !sfs_read(path, &data, &size)) {
 			set_err(err, err_size, "revision %lld is damaged (%s missing)", (long long)seq, rel);

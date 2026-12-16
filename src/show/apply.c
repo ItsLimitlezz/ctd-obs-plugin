@@ -11,7 +11,9 @@
  *     file exists, a stream service is set. Checked right after the proc returns and, if OBS is still loading,
  *     again every 250 ms for up to 10 s.
  *  4. Failure at 2 or 3: the backup goes back, the previous collection + profile are loaded through the same proc,
- *     and the error is shown and logged. Success: the backup is deleted and the applied hooks run. */
+ *     and the error is shown and logged. Success: the backup (the target's files as OBS last saved them, with any
+ *     changes made in OBS since the last Update) is kept in <store>/show-profiles/<id>/kept/, replacing the copy from
+ *     the switch before, and the applied hooks run. */
 #if defined(__linux__) && !defined(_GNU_SOURCE)
 #define _GNU_SOURCE /* gethostname, gmtime_r, recursive mutexes in util/threading.h under -std=c17 */
 #endif
@@ -37,6 +39,13 @@
 #define PATH_LEN 2048
 #define VERIFY_TRIES 40
 #define VERIFY_STEP_MS 250
+
+/* Set once OBS is closing (OBS_FRONTEND_EVENT_EXIT) or the module unloads: a verify still waiting stops there. */
+static volatile long apply_stopping;
+/* the thread waiting VERIFY_STEP_MS before the next verify (UI thread only); joined before the next one starts and at
+ * unload */
+static pthread_t verify_thread;
+static bool verify_thread_started;
 
 /* ---------------------------------------------------------------- guard --- */
 
@@ -449,12 +458,37 @@ static bool verify(struct apply_job *job, char *why, size_t size)
 	return true;
 }
 
+/* The target's files from before the switch (what OBS last saved for this show profile, changes since the last Update
+ * included) go to <store>/show-profiles/<id>/kept/ instead of being deleted. One copy per show profile: the newest. */
+static bool keep_backup(struct apply_job *job, char *kept, size_t size)
+{
+	if (!job->had_collection && !job->had_profile)
+		return false;
+	char collection[PATH_LEN], profile[PATH_LEN];
+	if (!show_store_kept_dir(job->id, kept, size) ||
+	    !sfs_join(collection, sizeof(collection), kept, "collection.json") ||
+	    !sfs_join(profile, sizeof(profile), kept, "profile"))
+		return false;
+	sfs_remove_tree(kept);
+	if (!sfs_mkdirs(kept))
+		return false;
+	bool ok = true;
+	if (job->had_collection)
+		ok = sfs_rename(job->backup_collection, collection) && ok;
+	if (job->had_profile)
+		ok = sfs_rename(job->backup_profile, profile) && ok;
+	if (!ok)
+		blog(LOG_WARNING, SHOW_LOG_PREFIX "couldn't keep %s's earlier OBS files in %s", job->id, kept);
+	return ok;
+}
+
 static void succeed(struct apply_job *job)
 {
-	char now[32];
+	char now[32], kept[PATH_LEN] = "";
 	show_now_iso(now, sizeof(now));
+	const bool was_kept = keep_backup(job, kept, sizeof(kept));
 	if (job->had_collection)
-		sfs_remove(job->backup_collection);
+		sfs_remove(job->backup_collection); /* not kept: the next switch's backup would replace it anyway */
 	if (job->had_profile)
 		sfs_remove_tree(job->backup_profile);
 	sfs_remove_tree(job->staging);
@@ -469,7 +503,10 @@ static void succeed(struct apply_job *job)
 	show_set_active(job->id);
 	show_set_reentry(job->id, job->needs_reentry);
 	blog(LOG_INFO, SHOW_LOG_PREFIX "switched to %s (local revision %lld)", job->id, (long long)job->seq);
-	show_set_message(false, obs_module_text("Show.Msg.Switched"), job->name);
+	if (was_kept)
+		show_set_message(false, obs_module_text("Show.Msg.SwitchedKept"), job->name, kept);
+	else
+		show_set_message(false, obs_module_text("Show.Msg.Switched"), job->name);
 	show_set_warnings(job->warnings);
 	job->warnings = NULL;
 
@@ -492,6 +529,10 @@ static void *verify_later(void *param)
 {
 	os_set_thread_name("ctd-show-verify");
 	os_sleep_ms(VERIFY_STEP_MS);
+	if (os_atomic_load_long(&apply_stopping)) {
+		job_free(param); /* OBS is closing: nothing more runs */
+		return NULL;
+	}
 	obs_queue_task(OBS_TASK_UI, verify_ui, param, false);
 	return NULL;
 }
@@ -500,16 +541,22 @@ static void verify_ui(void *param)
 {
 	struct apply_job *job = param;
 	char why[400];
+	if (os_atomic_load_long(&apply_stopping)) {
+		blog(LOG_INFO, SHOW_LOG_PREFIX "OBS is closing: stopped checking the switch to %s", job->id);
+		job_free(job);
+		return;
+	}
 	if (verify(job, why, sizeof(why))) {
 		succeed(job);
 		return;
 	}
 	if (++job->verify_tries < VERIFY_TRIES) {
-		pthread_t thread;
-		if (pthread_create(&thread, NULL, verify_later, job) == 0) {
-			pthread_detach(thread);
+		/* the previous waiting thread queued this call and is ending: reap it */
+		if (verify_thread_started)
+			pthread_join(verify_thread, NULL);
+		verify_thread_started = pthread_create(&verify_thread, NULL, verify_later, job) == 0;
+		if (verify_thread_started)
 			return;
-		}
 	}
 	rollback(job, why, true);
 }
@@ -638,4 +685,15 @@ void show_apply_start(const char *id, int64_t seq)
 	}
 }
 
-void show_apply_shutdown(void) {}
+void show_apply_stop(void)
+{
+	os_atomic_set_long(&apply_stopping, 1);
+}
+
+void show_apply_shutdown(void)
+{
+	show_apply_stop();
+	if (verify_thread_started) /* at most VERIFY_STEP_MS: it queues nothing once stopping is set */
+		pthread_join(verify_thread, NULL);
+	verify_thread_started = false;
+}

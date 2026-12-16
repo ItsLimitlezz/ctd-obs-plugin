@@ -34,9 +34,21 @@ const struct show_file *show_bundle_file(const struct show_bundle *b, const char
 	return NULL;
 }
 
+const struct show_file *show_bundle_file_nocase(const struct show_bundle *b, const char *path)
+{
+	for (size_t i = 0; b && i < b->file_count; i++)
+		if (show_path_same_nocase(b->files[i].path, path))
+			return &b->files[i];
+	return NULL;
+}
+
 bool show_bundle_set_file(struct show_bundle *b, const char *path, const void *data, size_t size)
 {
-	if (!show_path_is_safe(path))
+	if (!show_path_is_safe(path) || show_path_is_reserved(path))
+		return false;
+	/* another file whose path differs only in letter case: the same file on Windows and macOS */
+	const struct show_file *clash = show_bundle_file_nocase(b, path);
+	if (clash && strcmp(clash->path, path) != 0)
 		return false;
 	char *copy = malloc(size + 1);
 	if (!copy)

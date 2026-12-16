@@ -583,6 +583,9 @@ void ShowProfilesSection::askConflict()
 	const QString name = QString::fromUtf8(sync.conflict_name);
 	const QString by = QString::fromUtf8(sync.conflict_by);
 	const qint64 head = sync.conflict_head;
+	/* the conflict this dialog is about: the answer applies to it only, not to one that replaces it meanwhile */
+	const QByteArray conflictId(sync.conflict_id);
+	const uint64_t conflictSeq = sync.conflict_seq;
 	show_sync_state_free(&sync);
 
 	conflictOpen_ = true;
@@ -603,13 +606,13 @@ void ShowProfilesSection::askConflict()
 	const QAbstractButton *clicked = box.clickedButton();
 	bool ok = true;
 	if (clicked == mine)
-		ok = show_sync_resolve(SHOW_CONFLICT_KEEP_MINE);
+		ok = show_sync_resolve(SHOW_CONFLICT_KEEP_MINE, conflictId.constData(), conflictSeq);
 	else if (clicked == theirs)
-		ok = show_sync_resolve(SHOW_CONFLICT_TAKE_THEIRS);
+		ok = show_sync_resolve(SHOW_CONFLICT_TAKE_THEIRS, conflictId.constData(), conflictSeq);
 	else if (clicked == asNew)
-		ok = show_sync_resolve(SHOW_CONFLICT_SAVE_AS_NEW);
+		ok = show_sync_resolve(SHOW_CONFLICT_SAVE_AS_NEW, conflictId.constData(), conflictSeq);
 	else
-		show_sync_dismiss_conflict();
+		show_sync_dismiss_conflict(conflictId.constData(), conflictSeq);
 	if (!ok)
 		refresh();
 }

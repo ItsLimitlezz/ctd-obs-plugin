@@ -4,7 +4,9 @@
  * Signs in with Login Flow v2, creates the day's folders, uploads a small file in one PUT and a big one in chunks
  * (cut off halfway through a chunk, then resumed without sending the chunks the server has), checks both twice (size,
  * then the SHA-256 of the file read back), shows that a corrupted file fails check 2, that a file changed after it was
- * hashed is refused, that a login flow pointing elsewhere is refused, and that signing out revokes the app password.
+ * hashed is refused, that a login flow pointing elsewhere is refused (and an app password it handed out revoked),
+ * that a stream starting doesn't cut off the final assembly, that an assembly cut off while the server finished it
+ * leaves a file that is ours by its bytes, and that signing out revokes the app password.
  */
 
 #include "nc-client.h"
@@ -19,6 +21,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <sys/time.h>
 #include <time.h>
 #include <utime.h>
 
@@ -97,6 +100,37 @@ static void progress(void *opaque, int64_t done, int64_t total)
 
 static char last_etag[80]; /* the ETag of the file the last upload created */
 
+/* "a stream started" a second after the last chunk went up: plain interrupts fire from then on */
+static double armed_at;
+
+static double now_s(void)
+{
+	struct timeval tv;
+	gettimeofday(&tv, NULL);
+	return (double)tv.tv_sec + tv.tv_usec / 1e6;
+}
+
+static void arm_when_sent(void *opaque, int64_t done, int64_t total)
+{
+	(void)opaque;
+	if (done >= total && armed_at == 0)
+		armed_at = now_s();
+}
+
+static int live_cb(void *opaque)
+{
+	(void)opaque;
+	return armed_at > 0 && now_s() - armed_at > 1.0;
+}
+
+static int passwords_in_state(const char *server)
+{
+	cj *j = stub_state(server);
+	const int n = (int)cj_get_int(j, "passwords", -1);
+	cj_free(j);
+	return n;
+}
+
 static enum nc_result upload(struct nc_conn *c, const char *path, const char *target, const char *id,
 			     const char sha[65], int64_t size, int64_t mtime)
 {
@@ -167,6 +201,19 @@ int main(int argc, char **argv)
 	free(plain("POST", ctl));
 	struct nc_login evil;
 	CHECK(nc_login_start(server, &evil, NULL, NULL) == NC_BAD_ANSWER);
+	/* a granted poll naming another server is refused, and the app password it carried is revoked */
+	{
+		const int before = passwords_in_state(server);
+		struct nc_login l2;
+		struct nc_credentials c2;
+		CHECK(nc_login_start(server, &l2, NULL, NULL) == NC_OK);
+		free(plain("GET", l2.login_url));
+		snprintf(ctl, sizeof(ctl), "%s/test/evil-poll-server", server);
+		free(plain("POST", ctl));
+		CHECK(nc_login_poll(server, &l2, &c2, NULL, NULL) == NC_BAD_ANSWER);
+		CHECK(c2.app_password[0] == '\0');
+		CHECK(before >= 1 && passwords_in_state(server) == before);
+	}
 
 	/* ---- folders ---- */
 	char target_small[512], target_big[512];
@@ -263,6 +310,63 @@ int main(int argc, char **argv)
 	CHECK(upload(&c, small, target_small, "00000000000000000000000000000002", sha_small, size_small, mtime_small) ==
 	      NC_CHANGED);
 	CHECK(!nc_may_delete(true, size_small, mtime_small, now_size, now_mtime));
+
+	/* ---- a stream starting while the server assembles the chunks doesn't cut the assembly off ---- */
+	{
+		char target_live[512], target_cut[512], dir_etag[80];
+		CHECK(nc_target_path("CTD OBS", "Sunday Service", "2026-12-02", NC_KIND_RECORDING, "live take.mp4",
+				     target_live, sizeof(target_live)));
+		CHECK(nc_target_path("CTD OBS", "Sunday Service", "2026-12-02", NC_KIND_RECORDING, "cut take.mp4",
+				     target_cut, sizeof(target_cut)));
+		struct nc_conn lc = c;
+		lc.interrupt = live_cb;
+		lc.assembly_interrupt = NULL;
+		struct nc_upload up = {.local_path = big,
+				       .size = size_big,
+				       .mtime = mtime_big,
+				       .target = target_live,
+				       .upload_id = "11111111111111111111111111111111",
+				       .chunk_size = nc_chunk_size(size_big),
+				       .progress = arm_when_sent};
+		snprintf(ctl, sizeof(ctl), "%s/test/slow-move?s=3", server);
+		free(plain("POST", ctl));
+		armed_at = 0;
+		const double t0 = now_s();
+		CHECK(nc_upload_file(&lc, &up) == NC_OK);
+		CHECK(armed_at > 0 && now_s() - armed_at > 1.5); /* the interrupt fired during the assembly */
+		CHECK(now_s() - t0 >= 3.0);
+		char live_etag[80];
+		snprintf(live_etag, sizeof(live_etag), "%s", lc.etag);
+		CHECK(live_etag[0] != '\0');
+		armed_at = 0; /* the stream ended */
+		CHECK(nc_stat(&lc, target_live, &sz, NULL, dir_etag) == NC_OK && strcmp(dir_etag, live_etag) == 0);
+
+		/* quitting does cut it off; the server finishes it all the same and CTD OBS has no ETag for it */
+		lc.assembly_interrupt = live_cb;
+		up.target = target_cut;
+		up.upload_id = "22222222222222222222222222222222";
+		free(plain("POST", ctl));
+		armed_at = 0;
+		CHECK(nc_upload_file(&lc, &up) == NC_ABORTED);
+		lc.interrupt = NULL;
+		lc.assembly_interrupt = NULL;
+		int64_t remote = -1;
+		char found_etag[80];
+		CHECK(nc_stat(&lc, target_cut, &remote, NULL, found_etag) == NC_OK && remote == size_big);
+		/* the next try reads it back: the same bytes, so it is ours (checked), not sent again as "name (2)" */
+		CHECK(nc_found_at_target("", up.chunk_size, size_big, found_etag, remote) == NC_FOUND_CHECK);
+		char back_sha[65];
+		int64_t back = -1;
+		CHECK(nc_read_back(&lc, target_cut, back_sha, &back, NULL, NULL) == NC_OK);
+		CHECK(nc_verify(size_big, sha_big, back, back_sha) == NC_VERIFY_OK);
+		/* other bytes of the same size are someone else's file: left alone */
+		esc = curl_easy_escape(NULL, target_cut, 0);
+		snprintf(ctl, sizeof(ctl), "%s/test/corrupt?path=%s", server, esc);
+		curl_free(esc);
+		free(plain("POST", ctl));
+		CHECK(nc_read_back(&lc, target_cut, back_sha, &back, NULL, NULL) == NC_OK);
+		CHECK(nc_verify(size_big, sha_big, back, back_sha) == NC_VERIFY_HASH);
+	}
 
 	/* ---- abandoning an upload ---- */
 	CHECK(nc_upload_abandon(&c, "fedcba9876543210fedcba9876543210") == NC_OK); /* none there: fine */

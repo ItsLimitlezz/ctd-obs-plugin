@@ -36,6 +36,7 @@
 #define LOGIN_FLOW_MS (20 * 60 * 1000)
 #define MISSING_GIVE_UP_MS (2 * 60 * 1000) /* a file that doesn't appear (remux, a moved folder) */
 #define MAX_CHECK_FAILURES 2               /* the two checks failed this often: give up, keep the local copy */
+#define HASH_TRIES 4                       /* reading the file failed this often in a row: give up */
 #define REVOKE_RETRY_MS 60000
 #define MAX_WAIT_MS 600000 /* nc_retry_ms's longest wait */
 
@@ -71,6 +72,7 @@ static struct {
 	 * stays in the keychain until then) */
 	char revoke_server[512], revoke_login[256], revoke_password[256];
 	int64_t revoke_next;
+	uint64_t revoke_gen; /* changes with each sign-out: a revoke in flight finishes only its own */
 
 	/* the queue */
 	struct nc_queued *items;
@@ -126,9 +128,23 @@ static void notify(void)
 		cb(opaque);
 }
 
+/* the keychain entry of the signed-in account's app password */
 static void account_key(char *out, size_t size, const char *login, const char *server)
 {
 	snprintf(out, size, "%s@%s", login, server);
+}
+
+/* the keychain entry of a signed-out app password still to be revoked: never account_key, so signing in again to the
+ * same account before the revoke went through can't make the revoke take (or delete) the new password */
+static void revoke_key(char *out, size_t size, const char *login, const char *server)
+{
+	snprintf(out, size, "revoke:%s@%s", login, server);
+}
+
+/* is this the account signed in now (its password is the one under account_key)? */
+static bool is_current_account_locked(const char *login, const char *server)
+{
+	return nc.login[0] && strcmp(nc.login, login) == 0 && strcmp(nc.server, server) == 0;
 }
 
 /* ---- settings and journal ------------------------------------------------------------------------------------ */
@@ -297,6 +313,18 @@ static int interrupt_cb(void *opaque)
 			return 1;
 	}
 	return paused_now();
+}
+
+/* the chunked upload's final assembly: quitting or signing out, never a stream starting. The server finishes an
+ * assembly the client hung up on, and the new file's ETag would be lost (see do_upload). */
+static int assembly_cb(void *opaque)
+{
+	if (nc.stop)
+		return 1;
+	pthread_mutex_lock(&nc.lock);
+	const bool other = opaque && nc.cred_gen != *(const uint64_t *)opaque;
+	pthread_mutex_unlock(&nc.lock);
+	return other;
 }
 
 /* for signing in and out: only quitting stops it (a sign-in during a stream is fine, it's tiny) */
@@ -517,9 +545,17 @@ static void discard_credentials(const char *server, const struct nc_credentials 
 	const enum nc_result r = nc_revoke(&c);
 	blog(LOG_INFO, "[CTD] nextcloud: an unfinished sign-in's app password was revoked: %s", nc_result_name(r));
 	if (stored) {
-		char key[800];
+		char key[800], keep[256] = "";
 		account_key(key, sizeof(key), cred->login, server);
-		nc_secret_delete(key);
+		pthread_mutex_lock(&nc.lock);
+		if (is_current_account_locked(cred->login, server))
+			copy(keep, sizeof(keep), nc.password); /* signed in to it now: it held that password */
+		pthread_mutex_unlock(&nc.lock);
+		if (keep[0])
+			nc_secret_set(key, keep);
+		else
+			nc_secret_delete(key);
+		memset(keep, 0, sizeof(keep));
 	}
 }
 
@@ -654,12 +690,23 @@ static void revoke_step(int64_t *wait)
 	copy(server, sizeof(server), nc.revoke_server);
 	copy(login, sizeof(login), nc.revoke_login);
 	copy(password, sizeof(password), nc.revoke_password);
+	const uint64_t gen = nc.revoke_gen;
 	pthread_mutex_unlock(&nc.lock);
 
-	char key[800];
-	account_key(key, sizeof(key), login, server);
-	if (!password[0])
-		nc_secret_get(key, password, sizeof(password)); /* after a restart */
+	char key[800], legacy[800] = "";
+	revoke_key(key, sizeof(key), login, server);
+	if (!password[0] && !nc_secret_get(key, password, sizeof(password))) { /* after a restart */
+		/* a sign-out from an older version left it under the account's own entry: only usable while that account
+		 * isn't signed in again (then the entry holds the new password) */
+		pthread_mutex_lock(&nc.lock);
+		const bool current = is_current_account_locked(login, server);
+		pthread_mutex_unlock(&nc.lock);
+		if (!current) {
+			account_key(legacy, sizeof(legacy), login, server);
+			if (!nc_secret_get(legacy, password, sizeof(password)))
+				legacy[0] = '\0';
+		}
+	}
 	enum nc_result r = NC_OK;
 	if (password[0]) {
 		struct nc_conn c = {.server = server, .login = login, .password = password, .interrupt = stop_cb};
@@ -675,13 +722,19 @@ static void revoke_step(int64_t *wait)
 		pthread_mutex_unlock(&nc.lock);
 		return;
 	}
-	nc_secret_delete(key);
 	pthread_mutex_lock(&nc.lock);
-	if (strcmp(nc.revoke_login, login) == 0 && strcmp(nc.revoke_server, server) == 0) {
+	/* signed out again meanwhile: the entry holds that newer password now, still to be revoked */
+	const bool mine = nc.revoke_gen == gen;
+	const bool current = is_current_account_locked(login, server);
+	if (mine) {
 		nc.revoke_login[0] = nc.revoke_server[0] = '\0';
 		memset(nc.revoke_password, 0, sizeof(nc.revoke_password));
 	}
 	pthread_mutex_unlock(&nc.lock);
+	if (mine)
+		nc_secret_delete(key);
+	if (legacy[0] && !current) /* same worker thread as login_step: a sign-in can't have stored it meanwhile */
+		nc_secret_delete(legacy);
 	persist(true, false);
 }
 
@@ -1038,6 +1091,8 @@ static void do_hash_and_claim(struct nc_conn *c, struct work *w)
 		if (!sha256_file(w->path, sha, &hashed, interrupt_cb, &w->gen)) {
 			if (nc.stop || paused_now() || account_changed(w))
 				finish(w, NC_ST_QUEUED, "", false, 0);
+			else if (w->failures + 1 < HASH_TRIES) /* a disk or share that hiccuped: try again later */
+				finish(w, NC_ST_QUEUED, obs_module_text("Nextcloud.Item.Unreadable"), true, 0);
 			else
 				finish(w, NC_ST_FAILED, obs_module_text("Nextcloud.Item.Unreadable"), false, 0);
 			return;
@@ -1095,18 +1150,56 @@ static void do_hash_and_claim(struct nc_conn *c, struct work *w)
 	finish(w, NC_ST_UPLOADING, "", false, 0);
 }
 
+/* A file of our size is at the target and we have no ETag for it: the chunked upload's assembly was cut off (a quit,
+ * a sign-out, a timeout) while the server finished it. Read it back: our bytes, it is ours and checked (both checks
+ * passed here); anything else is someone else's file, left alone (no DELETE), and ours goes under another name. */
+static void adopt_or_reclaim(struct nc_conn *c, struct work *w, const char *etag)
+{
+	const char *name = nc_base_name(w->path);
+	set_active(name, 3, 0);
+	notify();
+	struct progress_ctx p = {.name = name, .step = 3, .last = -1};
+	char remote_sha[65] = "";
+	int64_t read = -1;
+	const enum nc_result r = nc_read_back(c, w->target, remote_sha, &read, on_progress, &p);
+	if (r == NC_NOT_FOUND) {
+		finish(w, NC_ST_UPLOADING, "", false, 0); /* gone meanwhile: upload it there */
+		return;
+	}
+	if (r != NC_OK) {
+		step_failed(w, r, c->retry_after_s);
+		return;
+	}
+	if (nc_verify(w->size, w->sha256, read, remote_sha) != NC_VERIFY_OK) {
+		reclaim(c, w);
+		return;
+	}
+	blog(LOG_INFO, "[CTD] nextcloud: \"%s\" was already assembled on Nextcloud; read back and checked", name);
+	nc_upload_abandon(c, w->id); /* normally gone with the assembly */
+	copy(w->etag, sizeof(w->etag), etag);
+	finish(w, NC_ST_VERIFIED, "", false, 0); /* KEPT when the offer is off (decided in finish) */
+}
+
 static void do_upload(struct nc_conn *c, struct work *w)
 {
 	const char *name = nc_base_name(w->path);
-	/* something at the target already: ours only with our ETag (a crash right after the server assembled it) */
+	/* something at the target already: ours with our ETag (a crash right after the server assembled it), or, with
+	 * no ETag recorded, when the bytes read back are ours (an assembly cut off while the server finished it) */
 	int64_t remote = -1;
-	char etag[80];
+	char etag[80] = "";
 	enum nc_result r = nc_stat(c, w->target, &remote, NULL, etag);
 	if (r == NC_OK) {
-		if (w->etag[0] && strcmp(etag, w->etag) == 0 && remote == w->size)
+		switch (nc_found_at_target(w->etag, w->chunk_size, w->size, etag, remote)) {
+		case NC_FOUND_OURS:
 			finish(w, NC_ST_VERIFYING, "", false, 0);
-		else
-			reclaim(c, w); /* someone else's file took the name: never replaced */
+			return;
+		case NC_FOUND_CHECK:
+			adopt_or_reclaim(c, w, etag);
+			return;
+		case NC_FOUND_TAKEN:
+			break;
+		}
+		reclaim(c, w); /* someone else's file took the name: never replaced */
 		return;
 	}
 	if (r != NC_NOT_FOUND) {
@@ -1151,10 +1244,11 @@ static void do_upload(struct nc_conn *c, struct work *w)
 		return;
 	case NC_TOO_LARGE:
 		nc_upload_abandon(c, w->id);
-		if (w->chunk_size <= NC_CHUNK_MIN) {
+		if (nc_chunk_smaller(w->size, w->chunk_size) <= 0) {
 			finish(w, NC_ST_FAILED, obs_module_text("Nextcloud.Error.TooLarge"), false, 0);
 		} else {
-			w->chunk_size = w->chunk_size / 2 < NC_CHUNK_MIN ? NC_CHUNK_MIN : w->chunk_size / 2;
+			/* never under 5 MB, never more than Nextcloud's 10000 chunks */
+			w->chunk_size = nc_chunk_smaller(w->size, w->chunk_size);
 			blog(LOG_INFO, "[CTD] nextcloud: the server refused the chunk size; trying %lld bytes",
 			     (long long)w->chunk_size);
 			finish(w, NC_ST_UPLOADING, "", false, 0);
@@ -1280,6 +1374,7 @@ static void *worker(void *param)
 					    .password = password,
 					    .user = user,
 					    .interrupt = interrupt_cb,
+					    .assembly_interrupt = assembly_cb,
 					    .opaque = &w.gen};
 			switch (w.state) {
 			case NC_ST_QUEUED:
@@ -1398,17 +1493,22 @@ void nextcloud_cancel_sign_in(void)
 
 void nextcloud_sign_out(void)
 {
-	char drop_key[800] = "";
+	char drop_key[800] = "", from_key[800] = "", to_key[800] = "", password[256] = "";
 	pthread_mutex_lock(&nc.lock);
 	if (nc.login[0]) {
 		/* an earlier sign-out still waiting to be revoked: forget that password here at least */
 		if (nc.revoke_login[0] &&
 		    (strcmp(nc.revoke_login, nc.login) != 0 || strcmp(nc.revoke_server, nc.server) != 0))
-			account_key(drop_key, sizeof(drop_key), nc.revoke_login, nc.revoke_server);
+			revoke_key(drop_key, sizeof(drop_key), nc.revoke_login, nc.revoke_server);
+		/* the password moves to its own entry until it is revoked: the account's entry is free for a new sign-in */
+		account_key(from_key, sizeof(from_key), nc.login, nc.server);
+		revoke_key(to_key, sizeof(to_key), nc.login, nc.server);
+		copy(password, sizeof(password), nc.password);
 		copy(nc.revoke_server, sizeof(nc.revoke_server), nc.server);
 		copy(nc.revoke_login, sizeof(nc.revoke_login), nc.login);
 		copy(nc.revoke_password, sizeof(nc.revoke_password), nc.password);
 		nc.revoke_next = 0;
+		nc.revoke_gen++;
 	}
 	memset(nc.password, 0, sizeof(nc.password));
 	nc.login[0] = nc.user[0] = nc.display[0] = '\0';
@@ -1420,6 +1520,13 @@ void nextcloud_sign_out(void)
 	pthread_mutex_unlock(&nc.lock);
 	if (drop_key[0])
 		nc_secret_delete(drop_key);
+	if (from_key[0]) {
+		if (password[0] && !nc_secret_set(to_key, password))
+			blog(LOG_WARNING, "[CTD] nextcloud: the keychain refused the password to revoke; if CTD OBS "
+					  "quits before it is revoked, revoke it in Nextcloud");
+		nc_secret_delete(from_key);
+	}
+	memset(password, 0, sizeof(password));
 	persist(true, false); /* the pending revoke survives a quit */
 	os_event_signal(nc.wake);
 	notify();

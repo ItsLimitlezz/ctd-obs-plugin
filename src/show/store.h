@@ -67,6 +67,9 @@ bool show_store_set_relay_revision(const char *id, int64_t seq, int64_t revision
 /* M3: the same, and links the profile to a Relay profile (manifest + meta relayProfileId) on its first save-up, so the
  * next local save (export copies relayProfileId from the head) stays linked. relay_profile_id NULL/"": unchanged. */
 bool show_store_set_relay_link(const char *id, int64_t seq, int64_t revision, const char *relay_profile_id);
+/* <root>/show-profiles/<id>/kept: the show profile's OBS files as they were before the latest switch to it (changes
+ * made in OBS and never saved with Update), kept by the switch instead of deleted. Deleted with the profile. */
+bool show_store_kept_dir(const char *id, char *out, size_t size);
 /* The folder of a revision (for M3's tar of the bundle). */
 bool show_store_revision_dir(const char *id, int64_t seq, char *out, size_t size);
 /* sha256 over the bundle's checksums.json: equal for two saves with identical content (meta.lastSavedHash). */
