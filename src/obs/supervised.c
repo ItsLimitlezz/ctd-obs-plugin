@@ -1363,6 +1363,10 @@ static void profile_run(struct ui_job *base)
 	struct sv_fresh_video fv;
 	sv_fresh_video_get(env_get, &fv);
 	config_set_string(profile, "Output", "Mode", "Simple");
+	/* the canvas drawn at the size sent: no 1920x1080 canvas scaled down every frame (on a server without a GPU,
+	 * compositing is most of the CPU) */
+	config_set_uint(profile, "Video", "BaseCX", (uint64_t)fv.landscape_width);
+	config_set_uint(profile, "Video", "BaseCY", (uint64_t)fv.landscape_height);
 	config_set_uint(profile, "Video", "OutputCX", (uint64_t)fv.landscape_width);
 	config_set_uint(profile, "Video", "OutputCY", (uint64_t)fv.landscape_height);
 	if (fv.fps == 30) {

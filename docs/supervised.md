@@ -179,7 +179,7 @@ supervised run, and **only when the OBS profile was just created by it**, before
 
 | | Landscape (OBS's profile) | Vertical (the vertical canvas) |
 | --- | --- | --- |
-| Size | output 1280×720 (the base stays the screen's size) | canvas 720×1280 |
+| Size | base and output 1280×720 (drawn at the size sent: no downscale every frame) | canvas 720×1280 |
 | Frame rate | 30 fps | 30 fps |
 | Video bitrate | 4500 kb/s | 3500 kb/s |
 | Encoder | x264 `veryfast` (Simple output), unless the profile already uses a hardware H.264 encoder | the canvas's |
@@ -191,7 +191,7 @@ defaults would (a profile just created), never to an existing profile:
 
 | Variable | Value | Default |
 | --- | --- | --- |
-| `CTD_OBS_FRESH_LANDSCAPE` | landscape output size `WxH`, 64–8192 | `1280x720` |
+| `CTD_OBS_FRESH_LANDSCAPE` | landscape base and output size `WxH`, 64–8192 | `1280x720` |
 | `CTD_OBS_FRESH_VERTICAL` | vertical canvas size `WxH`, 64–8192 | `720x1280` |
 | `CTD_OBS_FRESH_FPS` | whole frames per second, 10–60 (both canvases: the vertical canvas runs at OBS's rate) | `30` |
 | `CTD_OBS_FRESH_LANDSCAPE_KBPS` | 500–50000 | `4500` |
