@@ -287,42 +287,38 @@ static int probe_interrupt(void *opaque)
 	return os_atomic_load_bool(&ctx->quitting) || !os_atomic_load_bool(&ctx->showing);
 }
 
-enum { TRANSPORT_NONE, TRANSPORT_HLS, TRANSPORT_SRT };
+enum { TRANSPORT_NONE, TRANSPORT_HLS, TRANSPORT_RTSP };
 
-/* engine thread: says in the log when the source moves between SRT and HLS (never the address) */
+/* engine thread: says in the log when the source moves between RTSP and HLS (never the address) */
 static void note_transport(struct rf_source *ctx, long transport)
 {
 	if (os_atomic_set_long(&ctx->transport, transport) != transport)
 		rf_log(ctx, LOG_INFO, "playing over %s",
-		       transport == TRANSPORT_SRT ? "SRT (Relay's srtReadUrl)" : "HLS");
+		       transport == TRANSPORT_RTSP ? "RTSP/TCP (Relay's rtspReadUrl)" : "HLS");
 }
 
-/* engine thread: this attempt goes over SRT when Relay's listing gives the feed an srtReadUrl and it's SRT's turn
- * (rf_use_srt). url gets the address without secrets, headers the SRT options (the engine's open_url contract). */
-static bool try_srt(struct rf_source *ctx, const char *profile, const struct rf_feed *feed, unsigned failures,
-		    char *url, size_t url_size, char *headers, size_t headers_size)
+/* engine thread: this attempt goes over RTSP when Relay's listing gives the feed an rtspReadUrl on loopback and it's
+ * RTSP's turn (rf_use_rtsp). url gets the address, password included (the engine logs it without); no headers. */
+static bool try_rtsp(struct rf_source *ctx, const char *profile, const struct rf_feed *feed, unsigned failures,
+		     char *url, size_t url_size, char *headers, size_t headers_size)
 {
 	char setting[32];
 	rf_feed_setting(feed, setting, sizeof(setting));
-	char *srt = ms_feed_srt_read_url(profile, setting);
-	char srt_url[1024], options[2048];
+	char *rtsp = ms_feed_rtsp_read_url(profile, setting);
 	bool ok = false;
-	if (srt && rf_use_srt(true, failures) &&
-	    rf_srt_split(srt, srt_url, sizeof(srt_url), options, sizeof(options))) {
+	if (rtsp && rf_use_rtsp(true, failures) && rf_rtsp_check(rtsp, NULL, 0)) {
 		/* only now: on any failure url keeps the HLS address */
-		const int a = snprintf(url, url_size, "%s", srt_url);
-		const int b = snprintf(headers, headers_size, "%s", options);
-		ok = a > 0 && (size_t)a < url_size && b > 0 && (size_t)b < headers_size;
-		if (!ok)
+		const int n = snprintf(url, url_size, "%s", rtsp);
+		ok = n > 0 && (size_t)n < url_size;
+		if (headers_size)
 			headers[0] = '\0';
 	}
-	memset(options, 0, sizeof(options));
-	if (srt) {
-		memset(srt, 0, strlen(srt)); /* it holds the read credentials */
-		bfree(srt);
+	if (rtsp) {
+		memset(rtsp, 0, strlen(rtsp)); /* it holds the read password */
+		bfree(rtsp);
 	}
 	if (ok)
-		note_transport(ctx, TRANSPORT_SRT);
+		note_transport(ctx, TRANSPORT_RTSP);
 	return ok;
 }
 
@@ -349,8 +345,8 @@ static bool engine_open_url(void *opaque, unsigned failures, char *url, size_t u
 	} else if (!rf_live_url(base, profile, &feed, url, url_size)) {
 		set_state(ctx, RF_STATE_UNKNOWN_FEED, NULL);
 		*wait_ms = rf_wait_ms(RF_STATE_UNKNOWN_FEED, failures, 0);
-	} else if (try_srt(ctx, profile, &feed, failures, url, url_size, headers, headers_size)) {
-		/* Relay offered this feed over SRT (srtReadUrl): about a second sooner than HLS, which stays the fallback */
+	} else if (try_rtsp(ctx, profile, &feed, failures, url, url_size, headers, headers_size)) {
+		/* Relay offered this feed over RTSP (rtspReadUrl): about a second sooner than HLS, which stays the fallback */
 		go = true;
 		if (get_state(ctx) != RF_STATE_LIVE && get_state(ctx) != RF_STATE_RECONNECTING)
 			set_state(ctx, RF_STATE_CONNECTING, NULL);

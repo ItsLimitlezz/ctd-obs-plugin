@@ -27,11 +27,16 @@ void supervised_init(void);
 void supervised_shutdown(void);
 
 /* Send stream from Relay's ingest (srtUrl on loopback, never RTMP). Blocks on the network and on OBS's UI thread:
- * never call it on the UI thread. Fills response with ok, error, landscape ("srt://host:port", nothing secret),
- * vertical (set or not), note. */
+ * never call it on the UI thread. Fills response with ok, error, landscape and vertical ({set, server
+ * ("srt://host:port", nothing secret), reason}), note. Relay giving an output no loopback srtUrl (null: the input
+ * isn't marked "fed by CTD OBS (server)", or SRT is off) leaves that output unset with the reason: not an error. */
 bool supervised_send_stream(obs_data_t *response);
 /* The same on a thread of its own, for the dock (the UI thread); the outcome goes to the log and GetSupervisedState. */
 void supervised_send_stream_async(void);
+
+/* For the dock: one line per output the last Send stream decided about ("Landscape output: to Relay over loopback
+ * SRT" / "Vertical output: not set (why)"), or NULL. bfree it. */
+char *supervised_outputs_line(void);
 
 /* obs-websocket vendor requests (registered by ws-relay.c) */
 void supervised_ws_send_stream(obs_data_t *request, obs_data_t *response, void *param);

@@ -167,11 +167,11 @@ long ms_access_generation(void);
 /* Supervised mode: the connection is Relay Pro's (docs/supervised.md). Fixed for OBS's whole run. */
 bool ms_managed(void);
 
-/* The feed's srtReadUrl in Relay's listing, when Relay offers one (docs/relay-feed.md): feed is "landscape",
- * "vertical" or "guest/<slot>". Extra feeds come from GET /profiles/{id}/guest-feeds (every profile), the main feeds
- * from GET /status (the chosen profile only). NULL when there is none (bfree it otherwise). It holds read credentials:
- * never log it. */
-char *ms_feed_srt_read_url(const char *profile_id, const char *feed);
+/* The feed's rtspReadUrl in Relay's listing, when Relay Pro's media lane offers one (docs/relay-feed.md): feed is
+ * "landscape", "vertical" or "guest/<slot>". Extra feeds come from GET /profiles/{id}/guest-feeds (every profile), the
+ * main feeds from GET /status (the chosen profile only). Only rtsp:// to 127.0.0.1 or [::1]. NULL when there is none
+ * (bfree it otherwise). It holds a read password: never log it. */
+char *ms_feed_rtsp_read_url(const char *profile_id, const char *feed);
 
 /* API v1.18 (§9.3.1): asks CTD Relay to add scopes (comma-separated, e.g. "feeds:watch") to the token this OBS holds,
  * with reason shown to whoever approves (may be NULL). No new code, no new token: once approved, the same token works

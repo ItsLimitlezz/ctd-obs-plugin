@@ -27,7 +27,8 @@ Rules (agreed with Relay, API v1.18 / v1.22):
 
 In supervised mode the dock's Send stream, the vendor request `SendStreamToRelay` and the first run all go through
 `src/obs/supervised.c`: no dialog, no codec switch (a non-H.264/AAC encoder is reported), and a missing or
-non-loopback `srtUrl` is an error rather than an RTMP fallback.
+non-loopback `srtUrl` leaves that output unset (with the reason, in `GetSupervisedState` and the dock) rather than
+falling back to RTMP; the other output is still set.
 
 The OBS computer never opens or forwards a port for any of this: OBS dials out to Relay (SRT caller), as the uplink
 does for obs-websocket (`docs/obs-uplink.md`).

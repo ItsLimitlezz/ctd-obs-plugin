@@ -246,8 +246,8 @@ or so) to follow a pairing.
 
 | Request | Fields | What |
 |---|---|---|
-| `SendStreamToRelay` | | OBS's main stream and the vertical canvas's "CTD Relay" output to the profile's own inputs over loopback SRT (Relay's `srtUrl`, never RTMP). Answers `ok`, `landscape` (`srt://host:port` only), `vertical` (set or not), `note`, or `error`. Refused while streaming; never starts a stream. |
-| `GetSupervisedState` | | `supervised`; when supervised, `collection` (the first-run scene collection: `pending`, `built: …`, `skipped: …`), `sendStream`, `sendStreamDone`, `waitingForCamera` |
+| `SendStreamToRelay` | | OBS's main stream and the vertical canvas's "CTD Relay" output to the profile's own inputs over loopback SRT (Relay's `srtUrl`, never RTMP). Answers `ok`, `landscape` and `vertical` (`{set, server, reason}`: `server` is `srt://host:port` only; an output whose `srtUrl` Relay gives as null stays unset, with the reason), `note`, or `error` (Relay or OBS didn't answer). Refused while streaming; never starts a stream. |
+| `GetSupervisedState` | | `supervised`; when supervised, `collection` (the first-run scene collection: `pending`, `built: …`, `skipped: …`), `sendStream`, `sendStreamDone`, `outputs` (`landscape`, `vertical`: `{set, reason}`), `waitingForCamera` |
 
 ### Keeping multiview scenes live
 

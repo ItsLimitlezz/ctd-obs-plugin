@@ -7,7 +7,7 @@ proxy, the internal link) is Lester's; the launcher and CTD OBS Web are in ctd-o
 
 Code: `src/supervised-core.c` (the rules, pure C, tested in `test/supervised`), `src/multistream.c` (the managed
 CTD Relay link), `src/obs/supervised.c` (first run, Send stream), `src/obs/ws-relay.c` (vendor requests),
-`src/obs/relay-feed-source.c` (SRT read path). End-to-end: `test/relay-feed/e2e/supervised-e2e.sh`.
+`src/obs/relay-feed-source.c` (RTSP read path). End-to-end: `test/relay-feed/e2e/supervised-e2e.sh`.
 
 ## 1. The environment
 
@@ -66,8 +66,8 @@ From the routes the plugin calls (Relay Pro `relay/server/src/api/*`):
 
 | Scope | Routes | Needed for |
 | --- | --- | --- |
-| `status:read` | `GET /profiles`, `GET /status`, `GET /profiles/{id}/guest-feeds`, `GET /clock`, `GET /profiles/{id}/timing` | **required**: the profile, its extra feeds (the first-run scenes, the SRT read path), the shared clock, feed timing |
-| `feeds:watch` | `GET /profiles/{id}/feeds/{feed}/live.m3u8`, `GET /profiles/{id}/guest-feeds/{slot}/live.m3u8` (and their segments) | **required**: the CTD Relay Feed source over HLS (the fallback, and the only path while no `srtReadUrl` is offered) |
+| `status:read` | `GET /profiles`, `GET /status`, `GET /profiles/{id}/guest-feeds`, `GET /clock`, `GET /profiles/{id}/timing` | **required**: the profile, its extra feeds (the first-run scenes, the RTSP read path), the shared clock, feed timing |
+| `feeds:watch` | `GET /profiles/{id}/feeds/{feed}/live.m3u8`, `GET /profiles/{id}/guest-feeds/{slot}/live.m3u8` (and their segments) | **required**: the CTD Relay Feed source over HLS (the fallback, and the only path while no `rtspReadUrl` is offered) |
 | `ingest:read` | `GET /profiles/{id}/ingest` | **required**: Send stream (section 6) |
 | `apps:write` | `PUT /apps/{appId}`, `POST /messages` | recommended: registration on the hub (heartbeat), overlay requests to CTD Overlay |
 | `apps:read` | `GET /apps`, `GET /profiles/{id}/overlays`, `GET /profiles/{id}/overlay-summary` | recommended: CTD Overlay's overlays in the dock |
@@ -86,27 +86,28 @@ The token may be limited to the one profile or cover all; either works with sect
 | Route | Fields |
 | --- | --- |
 | `GET /profiles` | `items[].id`, `name`, `status`, `live`, `destinations` |
-| `GET /profiles/{id}/guest-feeds` | `guestFeeds[].slot` (`[a-z0-9]{1,15}`), `name`, `online`, … and the optional **`srtReadUrl`** |
-| `GET /status?profile=` | `feeds[].feed` (`landscape`, `vertical`), and the optional **`srtReadUrl`** (used only if a person plays the profile's own feed somewhere) |
-| `GET /profiles/{id}/ingest` | `feeds[].feed`, **`feeds[].srtUrl`** (section 6); `streamKey`, `serverUrl` are not used in supervised mode |
-| `guest.feed.status` events | the feed object, as in the listing; one without `srtReadUrl` keeps the listing's until the next listing (every minute) |
+| `GET /profiles/{id}/guest-feeds` | `guestFeeds[].slot` (`[a-z0-9]{1,15}`), `name`, `online`, … and the optional **`rtspReadUrl`** |
+| `GET /status?profile=` | `feeds[].feed` (`landscape`, `vertical`), and the optional **`rtspReadUrl`** (used only if a person plays the profile's own feed somewhere) |
+| `GET /profiles/{id}/ingest` | `feeds[].feed`, **`feeds[].srtUrl`** (section 6, may be `null`); `streamKey`, `serverUrl` are not used in supervised mode |
+| `guest.feed.status` events | the feed object, as in the listing; one without `rtspReadUrl` keeps the listing's until the next listing (every minute) |
 
-### `srtReadUrl` (optional, new; field name agreed with Lester)
+### `rtspReadUrl` (optional; agreed with Lester, 2026-12-16)
 
-On a feed object (extra feed or main feed): an SRT address this CTD OBS can **read** the feed from, with everything
-needed in it, as Relay Pro's MediaMTX takes it:
+On a feed object (extra feed or main feed), from Relay Pro's media lane, on the internal link with the built-in token
+only: an RTSP address this CTD OBS can **read** the feed from:
 
 ```
-srt://127.0.0.1:8890?streamid=read:<path>:<user>:<pass>[&passphrase=<passphrase>][&latency=<µs>]
+rtsp://ctdobs:<password>@127.0.0.1:8554/<path>
 ```
 
-- Offer it on the internal link (loopback host). Omit it (or `null`) when SRT reads aren't possible; the source then
-  plays HLS exactly as before.
-- `streamid` is required; `passphrase` when Relay's SRT encryption is on. Both are percent-decoded and handed to
-  FFmpeg's SRT protocol as options, never put in a URL that is logged. Other query parameters (`latency`, `pbkeylen`,
-  `transtype`) stay in the URL as given.
-- The plugin treats it as a secret (read credentials): never logged, shown or saved.
-- Details of how the source uses it: docs/relay-feed.md, "SRT when Relay offers it".
+- TCP only, read only, one password per path, MediaMTX's RTSP bound to 127.0.0.1. Omit it (or `null`) when it
+  isn't available; the source then plays HLS exactly as before.
+- The plugin accepts only the `rtsp` scheme and the hosts `127.0.0.1` and `[::1]`; anything else is ignored (HLS).
+  It reads with `rtsp_transport=tcp`.
+- Why RTSP and not SRT: srtla_rec makes remote SRT senders look like 127.0.0.1, so an SRT address on "loopback"
+  proves nothing about who is reading.
+- The plugin treats it as a secret: the user info is stripped from anything logged; never shown or saved.
+- Details of how the source uses it: docs/relay-feed.md, "RTSP when Relay offers it".
 
 ## 5. First run: the default scene collection
 
@@ -134,8 +135,24 @@ How the vertical scenes are made: through libobs's canvas API (`obs_canvas_scene
 found as the non-main canvas taller than wide), on OBS's UI thread after the canvas has loaded its scenes, reusing
 its empty default scene for Camera 1. The vertical canvas has no proc for adding scenes (only for its output, the
 encoder and switching), and its scenes live in the scene collection, not in a config file that could be written before
-start, so this is the robust way. One consequence: scenes added after its start show in its own Scenes list only
-from the next start (switching, the link, `GetProgramScenes` and screenshots work at once).
+start.
+
+**They are on air at once, no restart** (checked in ctd-vertical-canvas `CanvasDock::SwitchScene` and
+`MainSceneChanged`): the canvas finds a scene by name in the canvas itself (`obs_canvas_get_scene_by_name`) and puts
+it on its output channel, which is what its program and its "CTD Relay" stream render. So:
+
+- right after the build the plugin puts the canvas on its Camera 1 (`aitum_vertical_switch_scene`, the canvas's own
+  proc, which calls `SwitchScene`);
+- from then on every landscape switch moves the vertical through the link to the matching new scene;
+- `GetProgramScenes`, screenshots and CTD OBS Web's vertical preview list and show the new scenes at once (they read
+  the canvas, not its dock).
+
+What waits for the canvas's next load of a collection: its own Scenes list widget, its `aitum-vertical-canvas`
+vendor `get_scenes` answer and its per-scene hotkeys (it fills those in `LoadScenes`). Reloading the collection
+from the plugin isn't possible: OBS ignores selecting the active collection again (`ChangeSceneCollection` returns
+early for the same name), and switching to another collection and back would create one. The plugin therefore also
+calls `ctd_vertical_reload_scenes` when the canvas offers it (proposed for ctd-vertical-canvas: run `LoadScenes`);
+until then it logs that the list catches up at the next start. All of this happens only in the one first-run build.
 
 `GetSupervisedState` (vendor `ctd`) says what happened: `collection` ("pending", "built: …", "skipped: …").
 
@@ -147,23 +164,37 @@ inputs; OBS never streams to platforms.
 - In supervised mode Send stream reads `GET /profiles/{id}/ingest` and uses each feed's **`srtUrl` exactly as
   given**, with an empty stream key. **Never RTMP**, even though Relay is on loopback (a desktop on the LAN uses
   RTMP: docs/send-stream-srt.md).
-- **The `srtUrl`s must be SRT on loopback** (`srt://127.0.0.1:<port>?streamid=publish:…`): Relay Pro must answer the
-  internal link's ingest with its loopback SRT listener, not the public ingest host. A missing `srtUrl` or a
-  non-loopback one is refused with a reason, and nothing is changed.
+- Relay Pro's shape: `srt://127.0.0.1:<port>?streamid=publish:<path>:key=<key>&latency=20000[&passphrase=…]`, the
+  server OBS's own key. Only SRT on loopback is used.
+- **Each output on its own.** `srtUrl` is `null` when that input isn't marked "fed by CTD OBS (server)" in Relay
+  Pro, or while SRT is off. That output is then left as it is (unset), with the reason; the other one is still set.
+  The same for a feed the profile doesn't have, or an `srtUrl` that isn't SRT on loopback. This is an outcome, not an
+  error: nothing is retried.
 - Landscape: OBS's main stream service (custom, server = the landscape `srtUrl`, remembered as Relay's in the profile
   so the pre-flight check knows it). Vertical: the vertical canvas's "CTD Relay" output (`ctd_vertical_set_output`
-  with the vertical `srtUrl`, empty key). A profile without a vertical `srtUrl` gets the landscape output only, with a
-  note.
+  with the vertical `srtUrl`, empty key).
 - Refused while a stream is running. Starting the stream stays a person's action (CTD OBS Web, a Live app, or Relay
   Pro on someone's request); nothing here starts it.
 - The codecs are not switched (the dock's Send stream does that after asking); a stream encoder that isn't H.264 +
   AAC is reported in `note`.
-- **Automatically once**: on the first supervised run, after the scene collection step, until it succeeds once
-  (retried after 30 s, doubling up to 5 min, while Relay can't give the addresses yet). Marked in `supervised.json`.
+- **Automatically once**: on the first supervised run, after the scene collection step. Relay answering the ingest
+  call ends it, whichever outputs had an address (marked in `supervised.json`). Only no answer (not connected, an
+  HTTP error, OBS busy) is tried again: after 30 s, doubling up to 5 min, at most 10 times; then it waits for a
+  person (the dock, `SendStreamToRelay`) or the next start.
 - **On request**: vendor request `SendStreamToRelay` (no fields), for Relay Pro or CTD OBS Web, and the dock's Send
-  stream button in supervised mode. Answer: `{"ok": true, "landscape": "srt://127.0.0.1:8890", "vertical": true,
-  "note": ""}` (only host and port of the address: the query holds the key and passphrase) or `{"ok": false,
-  "error": "…"}`. It waits for Relay and OBS (a few seconds at most).
+  stream button in supervised mode. Answer:
+
+  ```json
+  {"ok": true, "note": "",
+   "landscape": {"set": true, "server": "srt://127.0.0.1:8890", "reason": ""},
+   "vertical": {"set": false, "server": "",
+                "reason": "Relay gave no srtUrl: the input isn't marked \"fed by CTD OBS (server)\", or SRT is off"}}
+  ```
+
+  `server` is host and port only (the query holds the key and passphrase). `{"ok": false, "error": "…"}` only when
+  Relay or OBS didn't answer, or a stream is running. It waits for both (a few seconds at most).
+- **Where the outcome shows**: `GetSupervisedState` `outputs.landscape` / `outputs.vertical` (`{set, reason}`, kept
+  across restarts), and the CTD Relay dock's managed line ("Vertical output: not set (…)").
 
 ## 7. Vendor requests (vendor `ctd`)
 
@@ -172,17 +203,19 @@ inputs; OBS never streams to platforms.
 | `GetRelayStatus` | as before, plus `managed` |
 | `SetRelayServer`, `StartRelayPairing`, `DisconnectRelay`, `SetRelayProfile` (and `CancelRelayPairing` once it exists) | `{"ok": false, "error": "managed by Relay Pro"}` in supervised mode |
 | `SendStreamToRelay` | section 6 |
-| `GetSupervisedState` | `supervised`; in supervised mode also `collection`, `sendStream` (the last outcome, or "pending"/"done"), `sendStreamDone`, `waitingForCamera` |
+| `GetSupervisedState` | `supervised`; in supervised mode also `collection`, `sendStream` (the last outcome, or "pending"/"done"), `sendStreamDone`, `outputs` (`landscape` and `vertical`: `{set, reason}`), `waitingForCamera` |
 
 ## 8. Tests
 
 - `test/supervised` (CI "Relay Feed Tests", unit job: Linux, Windows, macOS): the environment, the token file and its
-  backoff, the managed refusals, the profile choice, Send stream's targets (loopback SRT only, never RTMP), the
+  backoff, the managed refusals, the profile choice, Send stream's targets (loopback SRT only, never RTMP; one output present and one null), the
   default-collection plan (feeds → scenes; never the program feeds) and the grid.
-- `test/relay-feed`: `rf_use_srt`, `rf_srt_split`.
+- `test/relay-feed`: `rf_use_rtsp`, `rf_rtsp_check`.
 - `test/relay-feed/e2e/supervised-e2e.sh` (CI job in "Relay Feed Tests"): the real `src/multistream.c` with Relay
   Pro's environment against a stand-in for the internal link: a 401, the token file rewritten, the re-read, the
-  profile from the environment, refusals, nothing secret logged or saved, the srtReadUrl split, the first-run plan,
-  Send stream's targets; then the engine plays an encrypted SRT feed from an ffmpeg listener through the split.
+  profile from the environment, refusals, nothing secret logged or saved, the rtspReadUrl check, the first-run plan,
+  Send stream's targets with the vertical `srtUrl` null (landscape set, vertical unset with its reason); then the
+  engine plays the feed over RTSP/TCP from MediaMTX with the path's read password (a wrong one plays nothing, no
+  password in any log).
 - Not covered without OBS: building the collection in a live CTD OBS, and the Send stream's OBS side; those land in
   Relay Pro Max's end-to-end test in CI (contract "Done").

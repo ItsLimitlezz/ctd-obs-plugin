@@ -92,19 +92,27 @@ struct sv_ingest_feed {
 	const char *srt_url; /* srtUrl */
 };
 
+/* One output's target: url set (as Relay gives it), or NULL with the reason it stays unset. */
+struct sv_output_target {
+	const char *url;
+	const char *reason;
+};
+
 struct sv_stream_targets {
-	bool ok;                 /* the landscape output can be set */
-	const char *main_server; /* the landscape feed's srtUrl, as given (key empty) */
-	const char *vertical;    /* the vertical feed's srtUrl, or NULL: the vertical output isn't set */
-	const char *error;       /* !ok: why; ok: a note about the vertical output, or NULL */
+	struct sv_output_target landscape; /* OBS's main stream */
+	struct sv_output_target vertical;  /* the vertical canvas's "CTD Relay" output */
+	bool any;                          /* at least one output can be set */
 };
 
 /* An "srt://" URL whose host is loopback (127.0.0.0/8, localhost, [::1]). */
 bool sv_srt_loopback(const char *url);
 
-/* Where Send stream points OBS's outputs in supervised mode: each feed's srtUrl, exactly as Relay gives it, and only
- * when it is SRT on loopback (the contract: OBS's outputs go back into the profile's own inputs over loopback SRT,
- * never RTMP, never off this machine). feeds may be NULL when count is 0. */
+/* Where Send stream points OBS's outputs in supervised mode: each feed's srtUrl, exactly as Relay gives it
+ * ("srt://127.0.0.1:<port>?streamid=publish:<path>:key=<key>&latency=20000[&passphrase=...]"), and only when it is
+ * SRT on loopback (the contract: OBS's outputs go back into the profile's own inputs over loopback SRT, never RTMP,
+ * never off this machine). Each output on its own: Relay gives srtUrl null for an input that isn't marked "fed by
+ * CTD OBS (server)", or while SRT is off; that output then stays unset, with the reason. feeds may be NULL when
+ * count is 0. */
 void sv_stream_targets(const struct sv_ingest_feed *feeds, size_t count, struct sv_stream_targets *out);
 
 /* What may be shown or logged of an SRT address: "srt://host:port". The query holds the key and the passphrase. */

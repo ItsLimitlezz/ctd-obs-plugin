@@ -12,8 +12,8 @@ Feeds: /api/v1/profiles/default/guest-feeds/q7m2x9k4tb (plays), .../guest-feeds/
 
 Supervised mode (supervised-e2e.sh, docs/supervised.md): with STUB_ACCEPT_FILE set, it also answers the API calls
 CTD OBS makes over Relay Pro's internal link: GET /api/v1/ (whoami), /profiles (show-a, show-b), /status,
-/profiles/{id}/guest-feeds (q7m2x9k4tb with srtReadUrl = STUB_SRT_READ, c4n8w1p6zd without) and
-/profiles/{id}/ingest (srtUrl = STUB_SRT_PUBLISH_<FEED>). Only the token in STUB_ACCEPT_FILE (read at every request,
+/profiles/{id}/guest-feeds (q7m2x9k4tb with rtspReadUrl = STUB_RTSP_READ, c4n8w1p6zd without) and
+/profiles/{id}/ingest (srtUrl = STUB_SRT_PUBLISH_<FEED>, null when empty: an input not fed by CTD OBS). Only the token in STUB_ACCEPT_FILE (read at every request,
 as Relay Pro would hold a re-issued one) is accepted; any other gets 401, counted in "unauthorized".
 """
 import json
@@ -29,7 +29,7 @@ PORT, DIR, TOKEN, STATS = int(sys.argv[1]), sys.argv[2], sys.argv[3], sys.argv[4
 stats = {"requests": 0, "no_auth": 0, "wrong_token": 0, "segments": 0, "viewers": 0, "query_token": 0,
          "unauthorized": 0, "api_ok": 0, "ingest": 0}
 ACCEPT_FILE = os.environ.get("STUB_ACCEPT_FILE")
-SRT_READ = os.environ.get("STUB_SRT_READ", "")
+RTSP_READ = os.environ.get("STUB_RTSP_READ", "")
 SRT_PUBLISH = {"landscape": os.environ.get("STUB_SRT_PUBLISH_LANDSCAPE", ""),
                "vertical": os.environ.get("STUB_SRT_PUBLISH_VERTICAL", "")}
 API = re.compile(r"/api/v1/(|profiles|status|profiles/([A-Za-z0-9_-]+)/(guest-feeds|ingest))")
@@ -82,8 +82,8 @@ class Handler(BaseHTTPRequestHandler):
             body = {"feeds": [{"feed": "landscape", "online": False}, {"feed": "vertical", "online": False}]}
         elif m.group(3) == "guest-feeds":
             cam1 = {"slot": "q7m2x9k4tb", "name": "Remote cam 1", "online": True}
-            if SRT_READ:
-                cam1["srtReadUrl"] = SRT_READ
+            if RTSP_READ:
+                cam1["rtspReadUrl"] = RTSP_READ
             body = {"maxSlots": 4, "maxViewers": 2,
                     "guestFeeds": [cam1, {"slot": "c4n8w1p6zd", "name": "Remote cam 2", "online": False}]}
         else:

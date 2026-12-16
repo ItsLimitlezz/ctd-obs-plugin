@@ -137,35 +137,37 @@ static void test_feedback(void)
 	CHECK(!rf_is_feedback("default", &land, "", "landscape"));         /* this OBS sends nowhere */
 }
 
-static void test_srt(void)
+static void test_rtsp(void)
 {
-	/* no srtReadUrl: always HLS */
-	CHECK(!rf_use_srt(false, 0) && !rf_use_srt(false, 7));
-	/* SRT first, three times; then HLS and SRT take turns (HLS can say why a feed won't play) */
-	CHECK(rf_use_srt(true, 0) && rf_use_srt(true, 1) && rf_use_srt(true, 2));
-	CHECK(!rf_use_srt(true, 3) && rf_use_srt(true, 4) && !rf_use_srt(true, 5) && rf_use_srt(true, 6));
+	/* no rtspReadUrl: always HLS */
+	CHECK(!rf_use_rtsp(false, 0) && !rf_use_rtsp(false, 7));
+	/* RTSP first, three times; then HLS and RTSP take turns (HLS can say why a feed won't play) */
+	CHECK(rf_use_rtsp(true, 0) && rf_use_rtsp(true, 1) && rf_use_rtsp(true, 2));
+	CHECK(!rf_use_rtsp(true, 3) && rf_use_rtsp(true, 4) && !rf_use_rtsp(true, 5) && rf_use_rtsp(true, 6));
 
-	char url[256], opts[512];
-	CHECK(rf_srt_split("srt://127.0.0.1:8890?streamid=read:live/show/guest/q7m2x9k4tb:reader:s3cret&latency=200000"
-			   "&passphrase=p4ss%20phrase1",
-			   url, sizeof(url), opts, sizeof(opts)));
-	/* nothing secret in the URL (it is logged) */
-	CHECK(strcmp(url, "srt://127.0.0.1:8890?latency=200000") == 0);
-	CHECK(strcmp(opts, "streamid: read:live/show/guest/q7m2x9k4tb:reader:s3cret\r\npassphrase: p4ss phrase1\r\n") ==
-	      0);
-	CHECK(rf_srt_split("srt://[::1]:9000?streamid=read%3Alive%2Fx", url, sizeof(url), opts, sizeof(opts)));
-	CHECK(strcmp(url, "srt://[::1]:9000") == 0 && strcmp(opts, "streamid: read:live/x\r\n") == 0);
-	/* a stream id is needed; no user info; only srt://; no control characters smuggled into the options */
-	CHECK(!rf_srt_split("srt://127.0.0.1:8890?latency=1", url, sizeof(url), opts, sizeof(opts)) && !url[0] &&
-	      !opts[0]);
-	CHECK(!rf_srt_split("srt://a@127.0.0.1:8890?streamid=x", url, sizeof(url), opts, sizeof(opts)));
-	CHECK(!rf_srt_split("rtmp://127.0.0.1/live?streamid=x", url, sizeof(url), opts, sizeof(opts)));
-	CHECK(!rf_srt_split("srt://127.0.0.1:8890?streamid=x%0D%0Apassphrase:%20y", url, sizeof(url), opts,
-			    sizeof(opts)));
-	CHECK(!rf_srt_split("srt://127.0.0.1:8890?streamid=x%zz", url, sizeof(url), opts, sizeof(opts)));
-	CHECK(!rf_srt_split("srt://127.0.0.1:8890?streamid=", url, sizeof(url), opts, sizeof(opts)));
-	CHECK(!rf_srt_split(NULL, url, sizeof(url), opts, sizeof(opts)));
-	CHECK(!rf_srt_split("srt://127.0.0.1:8890?streamid=abc", url, 8, opts, sizeof(opts))); /* doesn't fit */
+	char shown[256];
+	CHECK(rf_rtsp_check("rtsp://ctdobs:s3cretPass@127.0.0.1:8554/live/show/guest/q7m2x9k4tb", shown,
+			    sizeof(shown)));
+	/* what may be logged: no user info */
+	CHECK(strcmp(shown, "rtsp://127.0.0.1:8554/live/show/guest/q7m2x9k4tb") == 0);
+	CHECK(rf_rtsp_check("rtsp://ctdobs:pw@[::1]:8554/x", shown, sizeof(shown)) &&
+	      strcmp(shown, "rtsp://[::1]:8554/x") == 0);
+	CHECK(rf_rtsp_check("rtsp://127.0.0.1/x", NULL, 0));
+	/* only rtsp://, only 127.0.0.1 or ::1 */
+	CHECK(!rf_rtsp_check("rtsps://ctdobs:pw@127.0.0.1:8554/x", shown, sizeof(shown)) && !shown[0]);
+	CHECK(!rf_rtsp_check("rtmp://127.0.0.1/x", NULL, 0));
+	CHECK(!rf_rtsp_check("srt://127.0.0.1:8890?streamid=read:x", NULL, 0));
+	CHECK(!rf_rtsp_check("rtsp://ctdobs:pw@127.0.0.2:8554/x", NULL, 0));
+	CHECK(!rf_rtsp_check("rtsp://ctdobs:pw@localhost:8554/x", NULL, 0));
+	CHECK(!rf_rtsp_check("rtsp://ctdobs:pw@127.0.0.1.example.com:8554/x", NULL, 0));
+	CHECK(!rf_rtsp_check("rtsp://ctdobs:pw@192.0.2.10:8554/x", NULL, 0));
+	CHECK(!rf_rtsp_check("rtsp://a@b@127.0.0.1:8554/x", NULL, 0));
+	CHECK(!rf_rtsp_check("rtsp://127.0.0.1:85x4/x", NULL, 0));
+	CHECK(!rf_rtsp_check("rtsp://127.0.0.1:/x", NULL, 0));
+	CHECK(!rf_rtsp_check("rtsp://127.0.0.1:8554", NULL, 0)); /* no path */
+	CHECK(!rf_rtsp_check("rtsp://127.0.0.1:8554/x y", NULL, 0));
+	CHECK(!rf_rtsp_check("rtsp://127.0.0.1:8554/x#f", NULL, 0));
+	CHECK(!rf_rtsp_check("", NULL, 0) && !rf_rtsp_check(NULL, NULL, 0));
 }
 
 int main(void)
@@ -176,7 +178,7 @@ int main(void)
 	test_wait();
 	test_titles();
 	test_feedback();
-	test_srt();
+	test_rtsp();
 	if (failures) {
 		fprintf(stderr, "%d check(s) failed\n", failures);
 		return 1;

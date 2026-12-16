@@ -5,8 +5,9 @@
  * the token or an SRT address's secrets:
  *   managed, link (connected after a 401 and a re-read of the token file), profile (from the environment), locked,
  *   refused (pairing, a new address and disconnect change nothing), token_matches (the file's new token is in use),
- *   srt_read (the extra feed's srtReadUrl, split for the engine: shown without secrets), plan (the first-run scenes),
- *   stream (Send stream's targets from the profile's ingest: loopback SRT, never RTMP).
+ *   rtsp_read (the extra feed's rtspReadUrl: checked, shown without its password), plan (the first-run scenes),
+ *   stream (Send stream's targets from the profile's ingest: loopback SRT, never RTMP; a null srtUrl leaves that
+ *   output unset with the reason).
  * Usage: supervised-e2e EXPECTED_PROFILE EXPECTED_TOKEN SECONDS
  */
 
@@ -87,16 +88,15 @@ int main(int argc, char **argv)
 	const bool access = ms_api_access(&base, &token, &profile);
 	printf("token_matches=%s\n", access && token && strcmp(token, want_token) == 0 ? "yes" : "no");
 
-	/* the extra feed Relay offers over SRT, as the CTD Relay Feed source would play it */
-	char *srt = ms_feed_srt_read_url(want_profile, "guest/q7m2x9k4tb");
-	char url[512] = "", options[1024] = "";
-	const bool split = srt && rf_srt_split(srt, url, sizeof(url), options, sizeof(options));
-	printf("srt_read=%s url=%s options_have_streamid=%s\n", split ? "yes" : "no", url,
-	       strstr(options, "streamid: read:") ? "yes" : "no");
-	char *no_srt = ms_feed_srt_read_url(want_profile, "guest/c4n8w1p6zd");
-	printf("srt_read_absent=%s\n", no_srt ? "no" : "yes");
-	bfree(srt);
-	bfree(no_srt);
+	/* the extra feed Relay offers over RTSP, as the CTD Relay Feed source would play it */
+	char *rtsp = ms_feed_rtsp_read_url(want_profile, "guest/q7m2x9k4tb");
+	char shown[512] = "";
+	const bool usable = rtsp && rf_rtsp_check(rtsp, shown, sizeof(shown));
+	printf("rtsp_read=%s shown=%s\n", usable ? "yes" : "no", shown);
+	char *no_rtsp = ms_feed_rtsp_read_url(want_profile, "guest/c4n8w1p6zd");
+	printf("rtsp_read_absent=%s\n", no_rtsp ? "no" : "yes");
+	bfree(rtsp);
+	bfree(no_rtsp);
 
 	/* the first-run plan from the profile's extra feeds */
 	obs_data_t *list = s.guest_feeds ? obs_data_get_obj(s.guest_feeds, want_profile) : NULL;
@@ -140,10 +140,13 @@ int main(int argc, char **argv)
 		}
 		struct sv_stream_targets t;
 		sv_stream_targets(in, m, &t);
-		char shown[128];
-		sv_srt_shown(t.main_server, shown, sizeof(shown));
-		printf("stream=%s http=%s landscape=%s vertical=%s\n", t.ok ? "ok" : "refused",
-		       status == HTTP_OK ? "ok" : http_status_text(status), shown, t.vertical ? "yes" : "no");
+		char main_shown[128], vertical_shown[128];
+		sv_srt_shown(t.landscape.url, main_shown, sizeof(main_shown));
+		sv_srt_shown(t.vertical.url, vertical_shown, sizeof(vertical_shown));
+		printf("stream=%s landscape=%s vertical=%s\n", status == HTTP_OK ? "ok" : http_status_text(status),
+		       t.landscape.url ? main_shown : "unset", t.vertical.url ? vertical_shown : "unset");
+		printf("reasons=landscape:%s|vertical:%s\n", t.landscape.reason ? t.landscape.reason : "-",
+		       t.vertical.reason ? t.vertical.reason : "-");
 		for (size_t i = 0; i < m; i++)
 			obs_data_release(fh[i]);
 		obs_data_array_release(fa);

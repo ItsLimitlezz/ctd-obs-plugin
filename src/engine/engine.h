@@ -156,14 +156,13 @@ struct ctd_engine_callbacks {
 	void (*log)(void *opaque, enum ctd_log_level level, const char *message);
 	void (*tick)(void *opaque);
 	/* Optional: read an http(s) URL instead of SRT (CTD Relay's live feeds as HLS, API v1.14 and v1.17). Called on
-	 * the worker thread before every connection attempt, with the failed attempts in a row. Fill url (it is logged:
-	 * no secrets in it) and headers ("Name: value\r\n" lines, sent on the playlist and every segment request, never
+	 * the worker thread before every connection attempt, with the failed attempts in a row. Fill url (it is logged,
+	 * without its user info) and headers ("Name: value\r\n" lines, sent on the playlist and every segment request, never
 	 * logged) and return true to connect now; return false to skip this attempt and wait *wait_ms (100 to 60000)
 	 * first. *wait_ms is also the wait after this attempt if it fails (the host backs off by failures); the loss
 	 * picture is applied meanwhile. While it is set, the config's host, port, path and SRT
-	 * settings are ignored. An "srt://" url is read over SRT instead (CTD Relay's srtReadUrl): then headers carry
-	 * the SRT options as "streamid: <value>\r\n" and "passphrase: <value>\r\n" lines, never in the url (it is
-	 * logged). */
+	 * settings are ignored. An "rtsp://" url is read over RTSP, TCP only (CTD Relay's rtspReadUrl): headers are
+	 * ignored then, and the url's user info (a read password) is left out of anything logged. */
 	bool (*open_url)(void *opaque, unsigned failures, char *url, size_t url_size, char *headers,
 			 size_t headers_size, int *wait_ms);
 };

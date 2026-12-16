@@ -22,6 +22,7 @@
 #define FEEDS_WAIT_NS (20 * NS_PER_S) /* how long the first run waits for the profile's extra feeds */
 #define SEND_RETRY_FIRST_S 30
 #define SEND_RETRY_MAX_S 300
+#define SEND_MAX_TRIES 10 /* then it waits for a person (the dock, SendStreamToRelay) or the next start */
 #define UI_TIMEOUT_MS 15000
 #define RELAY_FEED_ID "ctd_relay_feed_source"
 #define MARKER_FILE "supervised.json"
@@ -38,7 +39,13 @@ static struct {
 	pthread_mutex_t mutex; /* guards everything below */
 	char *collection;      /* "built", "skipped: …" or NULL (pending) */
 	bool send_done;
-	char *send_result;      /* the last Send stream's outcome, for GetSupervisedState */
+	char *send_result; /* the last Send stream's outcome, for GetSupervisedState */
+	/* each output as the last Send stream left it (0 landscape, 1 vertical), for GetSupervisedState and the dock */
+	struct {
+		bool known; /* a Send stream has decided about it */
+		bool set;
+		char reason[192]; /* !set: why */
+	} out[2];
 	char *placeholder_uuid; /* the "Camera 1" Relay Feed source still waiting for an extra feed */
 	char *waiting_uuid;     /* its "Waiting for a camera" text */
 } sv;
@@ -51,6 +58,8 @@ static void set_str(char **field, const char *value)
 	*field = value && *value ? bstrdup(value) : NULL;
 }
 
+static const char *const output_names[2] = {"landscape", "vertical"};
+
 static void load_markers(void)
 {
 	char *file = ctd_settings_path(MARKER_FILE);
@@ -62,6 +71,17 @@ static void load_markers(void)
 	sv.send_done = obs_data_get_bool(data, "sendStreamDone");
 	set_str(&sv.placeholder_uuid, obs_data_get_string(data, "placeholderSource"));
 	set_str(&sv.waiting_uuid, obs_data_get_string(data, "waitingSource"));
+	obs_data_t *outputs = obs_data_get_obj(data, "outputs");
+	for (int i = 0; outputs && i < 2; i++) {
+		obs_data_t *o = obs_data_get_obj(outputs, output_names[i]);
+		if (o) {
+			sv.out[i].known = true;
+			sv.out[i].set = obs_data_get_bool(o, "set");
+			snprintf(sv.out[i].reason, sizeof(sv.out[i].reason), "%s", obs_data_get_string(o, "reason"));
+		}
+		obs_data_release(o);
+	}
+	obs_data_release(outputs);
 	obs_data_release(data);
 }
 
@@ -76,6 +96,18 @@ static void save_markers(void)
 		obs_data_set_string(data, "placeholderSource", sv.placeholder_uuid);
 	if (sv.waiting_uuid)
 		obs_data_set_string(data, "waitingSource", sv.waiting_uuid);
+	obs_data_t *outputs = obs_data_create();
+	for (int i = 0; i < 2; i++) {
+		if (!sv.out[i].known)
+			continue;
+		obs_data_t *o = obs_data_create();
+		obs_data_set_bool(o, "set", sv.out[i].set);
+		obs_data_set_string(o, "reason", sv.out[i].reason);
+		obs_data_set_obj(outputs, output_names[i], o);
+		obs_data_release(o);
+	}
+	obs_data_set_obj(data, "outputs", outputs);
+	obs_data_release(outputs);
 	char *file = ctd_settings_path(MARKER_FILE);
 	if (file && !obs_data_save_json_safe(data, file, "tmp", "bak"))
 		blog(LOG_WARNING, "[CTD] supervised: couldn't save %s", MARKER_FILE);
@@ -435,6 +467,17 @@ static void collection_run(struct ui_job *base)
 		calldata_set_string(&cd, "scene", obs_source_get_name(obs_scene_get_source(vert_scenes[0])));
 		proc_handler_call(obs_get_proc_handler(), "aitum_vertical_switch_scene", &cd);
 		calldata_free(&cd);
+		/* The canvas's program and stream use the new scenes at once (it finds scenes by name in the canvas, and
+		 * the landscape link above switches it). Its own Scenes list, its "get_scenes" vendor request and its
+		 * per-scene hotkeys are filled when it loads a collection; OBS won't reload the active collection
+		 * (selecting it again does nothing), so a canvas that offers a reload proc is asked to list them now. */
+		calldata_t reload = {0};
+		const bool listed = proc_handler_call(obs_get_proc_handler(), "ctd_vertical_reload_scenes", &reload);
+		calldata_free(&reload);
+		if (!listed)
+			blog(LOG_INFO,
+			     "[CTD] supervised: the vertical canvas plays the new scenes now; its own Scenes list "
+			     "shows them from the next start (it has no ctd_vertical_reload_scenes)");
 	}
 
 	for (size_t i = 0; i < SV_MAX_CAMERAS; i++) {
@@ -567,12 +610,13 @@ static void bind_placeholder(const struct ms_snapshot *s)
 
 struct stream_job {
 	struct ui_job base;
-	char *main_server; /* secrets: wiped before freeing */
+	char *main_server; /* secrets: wiped before freeing; NULL: that output stays unset */
 	char *vertical;
 	/* out */
-	bool ok;
-	bool vertical_set;
+	bool ok; /* the job ran (not refused because a stream is running) */
+	bool main_set, vertical_set;
 	char error[256];
+	char vertical_error[192];
 	char note[256];
 };
 
@@ -631,7 +675,8 @@ static void codec_note(char *out, size_t size)
 									   : "AAC");
 }
 
-/* UI thread: OBS's main stream and the vertical canvas's "CTD Relay" output to Relay's loopback SRT addresses */
+/* UI thread: OBS's main stream and the vertical canvas's "CTD Relay" output to Relay's loopback SRT addresses; an
+ * output without one is left as it is */
 static void stream_run(struct ui_job *base)
 {
 	struct stream_job *job = (struct stream_job *)base;
@@ -639,44 +684,46 @@ static void stream_run(struct ui_job *base)
 		snprintf(job->error, sizeof(job->error), "a stream is running: stop it first");
 		return;
 	}
-	obs_data_t *settings = obs_data_create();
-	obs_data_set_string(settings, "server", job->main_server);
-	obs_data_set_string(settings, "key", ""); /* the srtUrl's streamid carries it */
-	obs_data_set_bool(settings, "ctd_relay", true);
-	obs_service_t *service = obs_service_create("rtmp_custom", "default_service", settings, NULL);
-	obs_data_release(settings);
-	if (!service) {
-		snprintf(job->error, sizeof(job->error), "couldn't create the stream service");
-		return;
-	}
-	obs_frontend_set_streaming_service(service);
-	obs_frontend_save_streaming_service();
-	obs_service_release(service);
-	/* remembered in the profile, as the dock's Send stream does, so the pre-flight check knows it is Relay's */
-	config_t *profile = obs_frontend_get_profile_config();
-	if (profile) {
-		config_set_string(profile, "CTD", "RelayStreamServer", job->main_server);
-		config_save_safe(profile, "tmp", NULL);
-	}
 	job->ok = true;
-
+	if (job->main_server) {
+		obs_data_t *settings = obs_data_create();
+		obs_data_set_string(settings, "server", job->main_server);
+		obs_data_set_string(settings, "key", ""); /* the srtUrl's streamid carries it */
+		obs_data_set_bool(settings, "ctd_relay", true);
+		obs_service_t *service = obs_service_create("rtmp_custom", "default_service", settings, NULL);
+		obs_data_release(settings);
+		if (service) {
+			obs_frontend_set_streaming_service(service);
+			obs_frontend_save_streaming_service();
+			obs_service_release(service);
+			job->main_set = true;
+			/* remembered in the profile, as the dock's Send stream does, so the pre-flight check knows it */
+			config_t *profile = obs_frontend_get_profile_config();
+			if (profile) {
+				config_set_string(profile, "CTD", "RelayStreamServer", job->main_server);
+				config_save_safe(profile, "tmp", NULL);
+			}
+		} else {
+			snprintf(job->error, sizeof(job->error), "couldn't create the stream service");
+		}
+	}
 	if (job->vertical) {
 		calldata_t cd = {0};
 		calldata_set_string(&cd, "server", job->vertical);
 		calldata_set_string(&cd, "key", "");
 		if (!proc_handler_call(obs_get_proc_handler(), "ctd_vertical_set_output", &cd)) {
-			snprintf(job->note, sizeof(job->note),
+			snprintf(job->vertical_error, sizeof(job->vertical_error),
 				 "the vertical canvas can't be set (no ctd_vertical_set_output)");
 		} else if (!calldata_bool(&cd, "success")) {
 			const char *why = calldata_string(&cd, "error");
-			snprintf(job->note, sizeof(job->note), "the vertical canvas refused its output: %s",
-				 why && *why ? why : "no reason given");
+			snprintf(job->vertical_error, sizeof(job->vertical_error),
+				 "the vertical canvas refused its output: %s", why && *why ? why : "no reason given");
 		} else {
 			job->vertical_set = true;
 		}
 		calldata_free(&cd);
 	}
-	if (!*job->note)
+	if (job->main_set || job->vertical_set)
 		codec_note(job->note, sizeof(job->note));
 }
 
@@ -686,11 +733,20 @@ static int stopping_cb(void *opaque)
 	return os_atomic_load_bool(&sv.stopping);
 }
 
-static void record_send(bool ok, const char *text)
+/* call with the mutex held */
+static void set_output_state(int i, bool set, const char *reason)
+{
+	sv.out[i].known = true;
+	sv.out[i].set = set;
+	snprintf(sv.out[i].reason, sizeof(sv.out[i].reason), "%s", set || !reason ? "" : reason);
+}
+
+/* Relay answered: the outcome is final for the first run, whatever outputs Relay had addresses for */
+static void record_send(bool done, const char *text)
 {
 	pthread_mutex_lock(&sv.mutex);
 	set_str(&sv.send_result, text);
-	if (ok && !sv.send_done) {
+	if (done && !sv.send_done) {
 		sv.send_done = true;
 		save_markers();
 	}
@@ -708,6 +764,16 @@ static bool send_failed(obs_data_t *response, const char *error)
 	record_send(false, text.array);
 	dstr_free(&text);
 	return false;
+}
+
+static void output_response(obs_data_t *response, const char *name, bool set, const char *server, const char *reason)
+{
+	obs_data_t *o = obs_data_create();
+	obs_data_set_bool(o, "set", set);
+	obs_data_set_string(o, "server", set ? server : ""); /* srt://host:port only */
+	obs_data_set_string(o, "reason", set || !reason ? "" : reason);
+	obs_data_set_obj(response, name, o);
+	obs_data_release(o);
 }
 
 bool supervised_send_stream(obs_data_t *response)
@@ -746,45 +812,55 @@ bool supervised_send_stream(obs_data_t *response)
 	}
 	struct sv_stream_targets targets;
 	sv_stream_targets(in, n, &targets);
-	struct stream_job *job = NULL;
-	if (targets.ok) {
-		job = bzalloc(sizeof(*job));
-		job->base.run = stream_run;
-		job->base.destroy = stream_destroy;
-		job->main_server = bstrdup(targets.main_server);
-		job->vertical = targets.vertical ? bstrdup(targets.vertical) : NULL;
-	}
-	char shown[160];
-	sv_srt_shown(targets.main_server, shown, sizeof(shown));
-	const char *note = targets.ok ? targets.error : NULL;
+	char main_shown[160], vertical_shown[160];
+	sv_srt_shown(targets.landscape.url, main_shown, sizeof(main_shown));
+	sv_srt_shown(targets.vertical.url, vertical_shown, sizeof(vertical_shown));
+	struct stream_job *job = bzalloc(sizeof(*job));
+	job->base.run = stream_run;
+	job->base.destroy = stream_destroy;
+	job->main_server = targets.landscape.url ? bstrdup(targets.landscape.url) : NULL;
+	job->vertical = targets.vertical.url ? bstrdup(targets.vertical.url) : NULL;
+	/* the reasons point into the core's constant strings, not into the reply */
+	const char *main_reason = targets.landscape.reason, *vertical_reason = targets.vertical.reason;
 	for (size_t i = 0; i < n; i++)
 		obs_data_release(held[i]);
 	obs_data_array_release(feeds);
 	obs_data_release(ingest); /* it held the stream keys */
 
-	if (!job) {
-		send_failed(response, targets.error);
-		goto done;
-	}
-	if (!run_on_ui(&job->base, UI_TIMEOUT_MS)) {
+	if (targets.any && !run_on_ui(&job->base, UI_TIMEOUT_MS)) {
 		send_failed(response, "OBS didn't answer in time");
-	} else if (!job->ok) {
+	} else if (targets.any && !job->ok) {
 		send_failed(response, job->error);
 	} else {
+		/* done: each output set, or left unset with the reason (Relay gave it no loopback srtUrl) */
 		ok = true;
-		const char *final_note = note ? note : job->note;
+		if (job->main_server && !job->main_set)
+			main_reason = job->error;
+		if (job->vertical && !job->vertical_set)
+			vertical_reason = job->vertical_error;
 		obs_data_set_bool(response, "ok", true);
-		obs_data_set_string(response, "landscape", shown);
-		obs_data_set_bool(response, "vertical", job->vertical_set);
-		obs_data_set_string(response, "note", final_note ? final_note : "");
+		output_response(response, "landscape", job->main_set, main_shown, main_reason);
+		output_response(response, "vertical", job->vertical_set, vertical_shown, vertical_reason);
+		obs_data_set_string(response, "note", job->note);
 		struct dstr text = {0};
-		dstr_printf(&text, "done: landscape to %s%s%s%s", shown, job->vertical_set ? ", vertical too" : "",
-			    final_note && *final_note ? "; " : "", final_note ? final_note : "");
+		dstr_printf(&text, "done: landscape %s%s%s, vertical %s%s%s%s%s", job->main_set ? "to " : "not set (",
+			    job->main_set ? main_shown : main_reason, job->main_set ? "" : ")",
+			    job->vertical_set ? "to " : "not set (",
+			    job->vertical_set ? vertical_shown : vertical_reason, job->vertical_set ? "" : ")",
+			    *job->note ? "; " : "", job->note);
+		pthread_mutex_lock(&sv.mutex);
+		set_output_state(0, job->main_set, main_reason);
+		set_output_state(1, job->vertical_set, vertical_reason);
+		save_markers();
+		pthread_mutex_unlock(&sv.mutex);
 		record_send(true, text.array);
 		blog(LOG_INFO, "[CTD] supervised: Send stream %s", text.array);
 		dstr_free(&text);
 	}
-	ui_job_release(&job->base);
+	if (targets.any)
+		ui_job_release(&job->base);
+	else
+		stream_destroy(&job->base); /* never queued: nothing to set */
 
 done:
 	if (token) {
@@ -822,7 +898,7 @@ static void *worker_thread(void *unused)
 	(void)unused;
 	os_set_thread_name("ctd-supervised");
 	uint64_t connected_since = 0, next_send = 0;
-	unsigned send_wait_s = SEND_RETRY_FIRST_S;
+	unsigned send_wait_s = SEND_RETRY_FIRST_S, send_tries = 0;
 	char last_error[256] = "";
 	while (!os_atomic_load_bool(&sv.stopping)) {
 		os_event_timedwait(sv.wake, 1000);
@@ -833,7 +909,7 @@ static void *worker_thread(void *unused)
 
 		pthread_mutex_lock(&sv.mutex);
 		const bool collection_pending = !sv.collection;
-		const bool send_pending = !sv.send_done;
+		const bool send_pending = !sv.send_done && send_tries < SEND_MAX_TRIES;
 		const bool bind_pending = sv.placeholder_uuid != NULL;
 		pthread_mutex_unlock(&sv.mutex);
 		if (!collection_pending && !send_pending && !bind_pending)
@@ -856,12 +932,18 @@ static void *worker_thread(void *unused)
 		}
 		ms_snapshot_free(&s);
 
-		/* Send stream once the collection is settled; again later if Relay can't give the addresses yet */
+		/* Send stream once the collection is settled. Relay answering is the end of it, whichever outputs it had a
+		 * loopback srtUrl for (null ones stay unset, with the reason); only no answer is tried again, a few times */
 		if (connected && !collection_pending && send_pending && now >= next_send) {
 			obs_data_t *response = obs_data_create();
 			if (!supervised_send_stream(response)) {
 				const char *error = obs_data_get_string(response, "error");
-				if (strcmp(error, last_error) != 0)
+				if (++send_tries >= SEND_MAX_TRIES)
+					blog(LOG_WARNING,
+					     "[CTD] supervised: first-run Send stream: %s; giving up until someone asks (the "
+					     "dock, SendStreamToRelay) or CTD OBS starts again",
+					     error);
+				else if (strcmp(error, last_error) != 0)
 					blog(LOG_WARNING, "[CTD] supervised: first-run Send stream: %s (trying again)",
 					     error);
 				snprintf(last_error, sizeof(last_error), "%s", error);
@@ -945,5 +1027,35 @@ void supervised_ws_state(obs_data_t *request, obs_data_t *response, void *param)
 			    sv.send_result ? sv.send_result : (sv.send_done ? "done" : "pending"));
 	obs_data_set_bool(response, "sendStreamDone", sv.send_done);
 	obs_data_set_bool(response, "waitingForCamera", sv.placeholder_uuid != NULL);
+	obs_data_t *outputs = obs_data_create();
+	for (int i = 0; i < 2; i++) {
+		obs_data_t *o = obs_data_create();
+		obs_data_set_bool(o, "set", sv.out[i].known && sv.out[i].set);
+		obs_data_set_string(o, "reason", !sv.out[i].known ? "Send stream hasn't run yet" : sv.out[i].reason);
+		obs_data_set_obj(outputs, output_names[i], o);
+		obs_data_release(o);
+	}
+	obs_data_set_obj(response, "outputs", outputs);
+	obs_data_release(outputs);
 	pthread_mutex_unlock(&sv.mutex);
+}
+
+char *supervised_outputs_line(void)
+{
+	if (!sv.active)
+		return NULL;
+	struct dstr line = {0};
+	pthread_mutex_lock(&sv.mutex);
+	for (int i = 0; i < 2; i++) {
+		if (!sv.out[i].known)
+			continue;
+		dstr_catf(&line, "%s%s %s", line.len ? "\n" : "",
+			  i == 0 ? obs_module_text("Supervised.Landscape") : obs_module_text("Supervised.Vertical"),
+			  sv.out[i].set ? obs_module_text("Supervised.OutputSet")
+					: obs_module_text("Supervised.OutputUnset"));
+		if (!sv.out[i].set && *sv.out[i].reason)
+			dstr_catf(&line, " (%s)", sv.out[i].reason);
+	}
+	pthread_mutex_unlock(&sv.mutex);
+	return line.array;
 }

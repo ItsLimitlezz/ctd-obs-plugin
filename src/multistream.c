@@ -12,6 +12,7 @@
 #include "obs/ctd-settings.h"
 #include "show/json.h"
 #include "supervised-core.h"
+#include "obs/relay-feed-core.h"
 
 #include <obs-module.h>
 #include <plugin-support.h>
@@ -1361,10 +1362,10 @@ static void update_guest_feed(const char *profile, obs_data_t *feed)
 		obs_data_t *item = obs_data_array_item(items, i);
 		if (strcmp(obs_data_get_string(item, "slot"), slot) == 0) {
 			obs_data_t *fresh = clone_data(feed);
-			/* an event may leave the SRT read address out: the listing's stays until the next listing */
-			if (!obs_data_has_user_value(fresh, "srtReadUrl") &&
-			    obs_data_has_user_value(item, "srtReadUrl"))
-				obs_data_set_string(fresh, "srtReadUrl", obs_data_get_string(item, "srtReadUrl"));
+			/* an event may leave the RTSP read address out: the listing's stays until the next listing */
+			if (!obs_data_has_user_value(fresh, "rtspReadUrl") &&
+			    obs_data_has_user_value(item, "rtspReadUrl"))
+				obs_data_set_string(fresh, "rtspReadUrl", obs_data_get_string(item, "rtspReadUrl"));
 			obs_data_array_erase(items, i);
 			obs_data_array_insert(items, i, fresh);
 			obs_data_release(fresh);
@@ -2818,7 +2819,7 @@ bool ms_managed(void)
 	return ms.managed; /* set once in ms_init, before any other thread */
 }
 
-char *ms_feed_srt_read_url(const char *profile_id, const char *feed)
+char *ms_feed_rtsp_read_url(const char *profile_id, const char *feed)
 {
 	if (!os_atomic_load_bool(&ms.alive) || !safe_id(profile_id) || !feed)
 		return NULL;
@@ -2842,10 +2843,10 @@ char *ms_feed_srt_read_url(const char *profile_id, const char *feed)
 	}
 	for (size_t i = 0; items && i < obs_data_array_count(items) && !url; i++) {
 		obs_data_t *item = obs_data_array_item(items, i);
-		const char *srt = obs_data_get_string(item, "srtReadUrl");
-		if (strcmp(obs_data_get_string(item, key), want) == 0 && strncmp(srt, "srt://", 6) == 0 &&
-		    strlen(srt) < 1024)
-			url = bstrdup(srt);
+		const char *rtsp = obs_data_get_string(item, "rtspReadUrl");
+		/* only rtsp:// to 127.0.0.1 or [::1] (relay-feed-core.c): anything else stays on HLS */
+		if (strcmp(obs_data_get_string(item, key), want) == 0 && rf_rtsp_check(rtsp, NULL, 0))
+			url = bstrdup(rtsp);
 		obs_data_release(item);
 	}
 	obs_data_array_release(items);

@@ -235,6 +235,21 @@ bool sv_srt_loopback(const char *url)
 	return url && strlen(url) < 2048 && url_host(url, "srt://", host, sizeof(host)) && host_is_loopback(host);
 }
 
+static void output_target(bool listed, const char *url, struct sv_output_target *out)
+{
+	out->url = NULL;
+	if (!listed)
+		out->reason = "the profile has no such feed";
+	else if (!url || !*url)
+		out->reason = "Relay gave no srtUrl: the input isn't marked \"fed by CTD OBS (server)\", or SRT is off";
+	else if (!sv_srt_loopback(url))
+		out->reason = "the srtUrl isn't SRT on loopback (127.0.0.1)";
+	else {
+		out->url = url;
+		out->reason = NULL;
+	}
+}
+
 void sv_stream_targets(const struct sv_ingest_feed *feeds, size_t count, struct sv_stream_targets *out)
 {
 	memset(out, 0, sizeof(*out));
@@ -250,28 +265,9 @@ void sv_stream_targets(const struct sv_ingest_feed *feeds, size_t count, struct 
 			vertical = feeds[i].srt_url;
 		}
 	}
-	if (!has_landscape) {
-		out->error = "the profile has no landscape feed";
-		return;
-	}
-	if (!landscape || !*landscape) {
-		out->error = "Relay gave no srtUrl for the landscape feed (is SRT on in Relay Pro?)";
-		return;
-	}
-	if (!sv_srt_loopback(landscape)) {
-		out->error = "the landscape srtUrl is not SRT on loopback (127.0.0.1)";
-		return;
-	}
-	out->ok = true;
-	out->main_server = landscape;
-	if (!has_vertical)
-		out->error = "the profile has no vertical feed: only the landscape output was set";
-	else if (!vertical || !*vertical)
-		out->error = "Relay gave no srtUrl for the vertical feed: only the landscape output was set";
-	else if (!sv_srt_loopback(vertical))
-		out->error = "the vertical srtUrl is not SRT on loopback: only the landscape output was set";
-	else
-		out->vertical = vertical;
+	output_target(has_landscape, landscape, &out->landscape);
+	output_target(has_vertical, vertical, &out->vertical);
+	out->any = out->landscape.url || out->vertical.url;
 }
 
 void sv_srt_shown(const char *url, char *out, size_t size)

@@ -196,42 +196,39 @@ static void test_managed(void)
 static void test_stream(void)
 {
 	struct sv_stream_targets t;
+	/* Relay's shape: the server OBS's own key in the stream id, 20 ms latency */
 	const struct sv_ingest_feed both[] = {
 		{"landscape",
-		 "srt://127.0.0.1:8890?streamid=publish:live/show/landscape?key=K1&passphrase=p4ssphr4se1"},
-		{"vertical", "srt://127.0.0.1:8890?streamid=publish:live/show/vertical?key=K2"},
+		 "srt://127.0.0.1:8890?streamid=publish:live/show/landscape:key=K1&latency=20000&passphrase=p4ssphr4se1"},
+		{"vertical", "srt://127.0.0.1:8890?streamid=publish:live/show/vertical:key=K2&latency=20000"},
 	};
 	sv_stream_targets(both, 2, &t);
-	CHECK(t.ok && t.main_server == both[0].srt_url && t.vertical == both[1].srt_url && !t.error);
+	CHECK(t.any && t.landscape.url == both[0].srt_url && t.vertical.url == both[1].srt_url);
+	CHECK(!t.landscape.reason && !t.vertical.reason);
 
-	/* never RTMP: no srtUrl is an error, not a fallback */
-	const struct sv_ingest_feed none[] = {{"landscape", NULL}, {"vertical", ""}};
-	sv_stream_targets(none, 2, &t);
-	CHECK(!t.ok && !t.main_server && strstr(t.error, "srtUrl"));
-
-	/* the public ingest address is not loopback: refused */
-	const struct sv_ingest_feed public_host[] = {{"landscape", "srt://relay.example.com:8890?streamid=x"}};
-	sv_stream_targets(public_host, 1, &t);
-	CHECK(!t.ok && strstr(t.error, "loopback"));
-	const struct sv_ingest_feed lan[] = {{"landscape", "srt://192.0.2.10:8890?streamid=x"}};
-	sv_stream_targets(lan, 1, &t);
-	CHECK(!t.ok);
-	const struct sv_ingest_feed rtmp[] = {{"landscape", "rtmp://127.0.0.1:1935/live"}};
-	sv_stream_targets(rtmp, 1, &t);
-	CHECK(!t.ok);
-
-	/* the vertical output is optional: landscape set, a note says why the vertical isn't */
+	/* one present, one null (an input not marked "fed by CTD OBS (server)"): that one stays unset, with why */
 	const struct sv_ingest_feed landscape_only[] = {{"landscape", both[0].srt_url}, {"vertical", NULL}};
 	sv_stream_targets(landscape_only, 2, &t);
-	CHECK(t.ok && !t.vertical && t.error && strstr(t.error, "vertical"));
-	sv_stream_targets(both, 1, &t);
-	CHECK(t.ok && !t.vertical && strstr(t.error, "no vertical feed"));
-	const struct sv_ingest_feed vertical_public[] = {{"landscape", both[0].srt_url},
-							 {"vertical", "srt://relay.example.com:8890?streamid=y"}};
-	sv_stream_targets(vertical_public, 2, &t);
-	CHECK(t.ok && !t.vertical);
+	CHECK(t.any && t.landscape.url && !t.vertical.url && strstr(t.vertical.reason, "fed by CTD OBS (server)"));
+	const struct sv_ingest_feed vertical_only[] = {{"landscape", ""}, {"vertical", both[1].srt_url}};
+	sv_stream_targets(vertical_only, 2, &t);
+	CHECK(t.any && !t.landscape.url && t.vertical.url == both[1].srt_url && strstr(t.landscape.reason, "srtUrl"));
+
+	/* both null (SRT off): nothing to set, never RTMP instead */
+	const struct sv_ingest_feed none[] = {{"landscape", NULL}, {"vertical", NULL}};
+	sv_stream_targets(none, 2, &t);
+	CHECK(!t.any && !t.landscape.url && !t.vertical.url && t.landscape.reason && t.vertical.reason);
+
+	/* the public ingest address, a LAN one or RTMP: not loopback SRT */
+	const struct sv_ingest_feed public_host[] = {{"landscape", "srt://relay.example.com:8890?streamid=x"},
+						     {"vertical", "srt://192.0.2.10:8890?streamid=y"}};
+	sv_stream_targets(public_host, 2, &t);
+	CHECK(!t.any && strstr(t.landscape.reason, "loopback") && strstr(t.vertical.reason, "loopback"));
+	const struct sv_ingest_feed rtmp[] = {{"landscape", "rtmp://127.0.0.1:1935/live"}};
+	sv_stream_targets(rtmp, 1, &t);
+	CHECK(!t.any && strstr(t.vertical.reason, "no such feed"));
 	sv_stream_targets(NULL, 0, &t);
-	CHECK(!t.ok && t.error);
+	CHECK(!t.any && t.landscape.reason && t.vertical.reason);
 
 	CHECK(sv_srt_loopback("srt://localhost:8890?streamid=a"));
 	CHECK(sv_srt_loopback("srt://[::1]:8890"));

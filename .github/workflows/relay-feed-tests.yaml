@@ -64,7 +64,7 @@ jobs:
         run: test/relay-feed/e2e/hls-e2e.sh
 
   supervised-e2e:
-    name: Supervised Relay link and SRT read path, end to end (ubuntu-24.04) 🔗
+    name: Supervised Relay link and RTSP read path, end to end (ubuntu-24.04) 🔗
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
@@ -75,5 +75,12 @@ jobs:
           sudo apt-get install -y --no-install-recommends ffmpeg pkg-config libavformat-dev libavcodec-dev \
             libavutil-dev libswresample-dev libcurl4-openssl-dev libobs-dev
 
-      - name: Managed link (401, token re-read, profile from env), srtReadUrl over SRT, Send stream targets 🔗
+      - name: Install MediaMTX 📦
+        run: |
+          curl -fsSL -o "$RUNNER_TEMP/mediamtx.tar.gz" \
+            https://github.com/bluenviron/mediamtx/releases/download/v1.9.3/mediamtx_v1.9.3_linux_amd64.tar.gz
+          mkdir -p "$RUNNER_TEMP/mediamtx" && tar -xzf "$RUNNER_TEMP/mediamtx.tar.gz" -C "$RUNNER_TEMP/mediamtx"
+          echo "MEDIAMTX=$RUNNER_TEMP/mediamtx/mediamtx" >>"$GITHUB_ENV"
+
+      - name: Managed link (401, token re-read, profile from env), rtspReadUrl over RTSP/TCP, Send stream targets 🔗
         run: test/relay-feed/e2e/supervised-e2e.sh
