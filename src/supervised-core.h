@@ -30,12 +30,18 @@ extern "C" {
 /* what every request that would change the managed connection answers */
 #define SV_MANAGED_ERROR "managed by Relay Pro"
 
+/* The one app id Relay Pro lets the built-in token register (any other id: 409 app_owned). Fixed: never saved, never
+ * renewed. */
+#define SV_APP_ID "ctd-obs-server"
+
 /* ---- the environment ---- */
 
 struct sv_env {
 	bool supervised;       /* CTD_OBS_SUPERVISED is exactly "1" */
-	bool link;             /* supervised, with a usable URL and token file: connect with them */
-	char url[512];         /* CTD_OBS_RELAY_URL without a trailing '/', e.g. "http://127.0.0.1:41234/api/v1" */
+	bool link;             /* supervised, with a usable URL and token file: connect with them (an empty value, as
+				  Relay Pro gives both when it has no connection, counts as not set) */
+	char url[512];         /* CTD_OBS_RELAY_URL without a trailing '/', e.g. "http://127.0.0.1:41234/api/v1"; the
+				  port changes between Relay starts: read at every start, never saved */
 	char token_file[1024]; /* CTD_OBS_RELAY_TOKEN_FILE, an absolute path */
 	char profile[65];      /* CTD_OBS_RELAY_PROFILE, or "" (then: the token's only profile, else the first) */
 	char error[160];       /* supervised but no link, or a profile id that was ignored: why, for the log */
@@ -46,9 +52,9 @@ typedef const char *(*sv_getenv_fn)(const char *name);
 /* Reads the four variables through get (getenv in the plugin). Never fails: out says what is usable. */
 void sv_env_parse(sv_getenv_fn get, struct sv_env *out);
 
-/* Relay's API base as Relay Pro gives it: "http://" to a loopback host (127.0.0.0/8, localhost, [::1]) or
- * "https://" to any host, with no user info, query or fragment. A plain-HTTP address off this machine would put the
- * token on the network, so it is refused. */
+/* Relay's API base as Relay Pro gives it: its internal link, "http://" to a loopback host (127.0.0.0/8, localhost,
+ * [::1]), with no user info, query or fragment. Anything else is refused: the built-in token works only there (403
+ * internal_only elsewhere), and a plain-HTTP address off this machine would put the token on the network. */
 bool sv_relay_url_ok(const char *url);
 
 /* A profile id that may go into a URL path: [A-Za-z0-9_-], 1 to 64 characters. */
@@ -88,11 +94,13 @@ const char *sv_pick_profile(const char *env_profile, const char *const *ids, siz
 
 /* One entry of GET /profiles/{id}/ingest "feeds" (NULL fields: absent). */
 struct sv_ingest_feed {
-	const char *feed;    /* "landscape" or "vertical" */
-	const char *srt_url; /* srtUrl */
+	const char *feed;           /* "landscape" or "vertical" */
+	const char *srt_url;        /* srtUrl (null or "": no address for this output) */
+	const char *srt_url_reason; /* srtUrlReason: Relay's sentence for a null srtUrl (may be NULL or "") */
 };
 
-/* One output's target: url set (as Relay gives it), or NULL with the reason it stays unset. */
+/* One output's target: url set (as Relay gives it), or NULL with the reason it stays unset. Both point into the
+ * feeds given to sv_stream_targets or into constant strings: copy them before releasing the reply. */
 struct sv_output_target {
 	const char *url;
 	const char *reason;
@@ -111,12 +119,91 @@ bool sv_srt_loopback(const char *url);
  * ("srt://127.0.0.1:<port>?streamid=publish:<path>:key=<key>&latency=20000[&passphrase=...]"), and only when it is
  * SRT on loopback (the contract: OBS's outputs go back into the profile's own inputs over loopback SRT, never RTMP,
  * never off this machine). Each output on its own: Relay gives srtUrl null for an input that isn't marked "fed by
- * CTD OBS (server)", or while SRT is off; that output then stays unset, with the reason. feeds may be NULL when
- * count is 0. */
+ * CTD OBS (server)", or while SRT is off; that output then stays unset, with Relay's srtUrlReason (or a plain reason
+ * when it gives none). Nothing else in the reply is used: for the built-in token serverUrl, streamKey and fullUrl are
+ * empty strings and srtla is null. feeds may be NULL when count is 0. */
 void sv_stream_targets(const struct sv_ingest_feed *feeds, size_t count, struct sv_stream_targets *out);
 
 /* What may be shown or logged of an SRT address: "srt://host:port". The query holds the key and the passphrase. */
+
+/* A Relay event after which the outputs' and inputs' addresses are asked for again (GET /profiles/{id}/ingest and
+ * /guest-feeds): events carry no address. guest.feeds.changed (the feed list changed) and system.reset. */
+bool sv_event_reasks_addresses(const char *type);
 void sv_srt_shown(const char *url, char *out, size_t size);
+
+/* ---- the outputs, fed by themselves (supervised mode only) ---- */
+
+/*
+ * In supervised mode CTD OBS feeds Relay's own inputs by itself, like a camera that is always plugged in (Relay's
+ * go-live rule still decides whether anything reaches a platform). Each output (landscape: OBS's main stream;
+ * vertical: the vertical canvas's "CTD Relay" output) is started once Send stream has set it, and started again after
+ * a drop, with a backoff of 1 s doubling to 15 s (inside Relay's 15 s disconnect grace), Relay's ingest asked again
+ * before every retry. A person's stop is kept (persisted) until a person starts it again. Relay giving no srtUrl
+ * leaves the output unset until an event (guest.feeds.changed, an ingest change) or the next start.
+ */
+
+/* GetSupervisedState outputs.<landscape|vertical>.state: exactly these names (CTD OBS Web's /healthz reads them) */
+enum sv_out_state {
+	SV_OUT_LIVE,         /* "live": sending */
+	SV_OUT_RECONNECTING, /* "reconnecting": retrying after a drop */
+	SV_OUT_STARTING,     /* "starting": set up, not publishing yet */
+	SV_OUT_STOPPED,      /* "stopped": stopped by a person (persisted) */
+	SV_OUT_UNSET,        /* "unset": no srtUrl (reason: srtUrlReason) */
+	SV_OUT_ERROR,        /* "error": anything else (reason) */
+};
+const char *sv_out_state_name(enum sv_out_state state);
+
+#define SV_RESTART_MAX_MS 15000
+#define SV_LIVE_STEADY_MS 10000 /* live this long: the backoff starts again from 1 s */
+#define SV_CONNECT_WAIT_MS 4000 /* a start that isn't running after this long has failed: the next one may go */
+
+/* How long to wait before starting an output again after `failures` starts in a row that didn't stay up: 0 for the
+ * first start, then 1, 2, 4, 8 s, then every 15 s. */
+unsigned sv_restart_ms(unsigned failures);
+
+struct sv_output {
+	/* what Send stream decided */
+	bool address; /* set to Relay's srtUrl: may be started */
+	bool unset;   /* Relay gave no srtUrl (or none usable): wait for an event or the next start */
+	bool error;   /* setting it failed, or Relay couldn't be asked */
+	/* what a person decided */
+	bool paused;     /* stopped by a person: never started until a person starts it (persisted) */
+	bool paused_off; /* seen not running since it was paused (until then, still running is its stop finishing) */
+	/* what OBS says */
+	bool active;       /* the output runs */
+	bool reconnecting; /* OBS is reconnecting it (its own retries) */
+	/* the plugin's own bookkeeping */
+	bool ever_live;    /* it ran since its address was set: a stop now is a drop */
+	bool dropped;      /* it stopped without a person: retrying */
+	unsigned failures; /* starts in a row that didn't stay up */
+	unsigned long long next_start_ms;
+	unsigned long long live_since_ms;
+};
+
+enum sv_output_action {
+	SV_ACT_NONE,
+	SV_ACT_START,          /* start it now (its address was just set) */
+	SV_ACT_REASK_AND_START /* ask Relay's ingest again (Send stream), then start it if it still has an address */
+};
+
+/* One look at an output: active is what OBS says now, now_ms a monotonic clock. Says what to do: the first start
+ * once Send stream has set it; after a drop (it stopped, and not by a person), Relay's ingest asked again and a new
+ * start, 1 s after the drop, then with the backoff (sv_restart_ms, never sooner than SV_CONNECT_WAIT_MS after the last
+ * try). Running again while paused (after it was seen stopped) means a person started it: the pause is cleared. */
+enum sv_output_action sv_output_tick(struct sv_output *o, bool active, unsigned long long now_ms);
+/* Send stream's answer: an address (true), or none (unset: null srtUrl; error: it couldn't be set) */
+void sv_output_set(struct sv_output *o, bool address, bool error);
+/* A person stopped it, or started it again */
+void sv_output_person(struct sv_output *o, bool started);
+enum sv_out_state sv_output_state(const struct sv_output *o);
+
+/* The persisted part: whether a person stopped each output. <data dir>/ctd-obs/supervised-state.json, written
+ * atomically (a temp file and a rename). Missing or unreadable: neither paused. */
+bool sv_state_read(const char *path, bool *landscape_paused, bool *vertical_paused);
+bool sv_state_write(const char *path, bool landscape_paused, bool vertical_paused);
+/* "<CTD_OBS_DATA_DIR>/ctd-obs/supervised-state.json", or false when CTD_OBS_DATA_DIR isn't set (or too long). */
+bool sv_state_path(sv_getenv_fn get, char *out, size_t size);
+#define SV_ENV_DATA_DIR "CTD_OBS_DATA_DIR"
 
 /* ---- the default scene collection (first run) ---- */
 

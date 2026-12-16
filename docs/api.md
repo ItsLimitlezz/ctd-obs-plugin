@@ -246,8 +246,8 @@ or so) to follow a pairing.
 
 | Request | Fields | What |
 |---|---|---|
-| `SendStreamToRelay` | | OBS's main stream and the vertical canvas's "CTD Relay" output to the profile's own inputs over loopback SRT (Relay's `srtUrl`, never RTMP). Answers `ok`, `landscape` and `vertical` (`{set, server, reason}`: `server` is `srt://host:port` only; an output whose `srtUrl` Relay gives as null stays unset, with the reason), `note`, or `error` (Relay or OBS didn't answer). Refused while streaming; never starts a stream. |
-| `GetSupervisedState` | | `supervised`; when supervised, `collection` (the first-run scene collection: `pending`, `built: …`, `skipped: …`), `sendStream`, `sendStreamDone`, `outputs` (`landscape`, `vertical`: `{set, reason}`), `waitingForCamera` |
+| `SendStreamToRelay` | `start` (bool, optional) | OBS's main stream and the vertical canvas's "CTD Relay" output to the profile's own inputs over loopback SRT (Relay's `srtUrl`, never RTMP). Answers `ok`, `landscape` and `vertical` (`{set, server, reason}`: `server` is `srt://host:port` only; an output whose `srtUrl` Relay gives as null stays unset, with Relay's `srtUrlReason`), `note`, or `error` (Relay or OBS didn't answer). Without `start`: refused while streaming. `"start": true` is a person starting to send: a stop they made is forgotten and the outputs start by themselves again (an output already running is left as it is). docs/supervised.md, 6a. |
+| `GetSupervisedState` | | `supervised`; when supervised, `collection` (the first-run scene collection: `pending`, `built: …`, `skipped: …`), `sendStream`, `sendStreamDone`, `outputs` (`landscape`, `vertical`: `{set, reason, state, paused_by_user, sending}`; `state` is `live`, `reconnecting`, `starting`, `stopped`, `unset` or `error`), `waitingForCamera` |
 
 ### Keeping multiview scenes live
 

@@ -75,8 +75,6 @@ bool sv_relay_url_ok(const char *url)
 	char host[256];
 	if (!url || !*url || strlen(url) >= 512 || strpbrk(url, "?# \t\r\n"))
 		return false;
-	if (url_host(url, "https://", host, sizeof(host)))
-		return true;
 	return url_host(url, "http://", host, sizeof(host)) && host_is_loopback(host);
 }
 
@@ -120,7 +118,7 @@ void sv_env_parse(sv_getenv_fn get, struct sv_env *out)
 		trimmed[--len] = '\0';
 	if (strlen(url) >= sizeof(out->url) || !sv_relay_url_ok(trimmed)) {
 		copy_str(out->error, sizeof(out->error),
-			 SV_ENV_RELAY_URL " must be http:// on loopback (or https://), without a query");
+			 SV_ENV_RELAY_URL " must be http:// on loopback (Relay's internal link), without a query");
 		return;
 	}
 	if (strlen(file) >= sizeof(out->token_file) || !absolute_path(file)) {
@@ -235,11 +233,13 @@ bool sv_srt_loopback(const char *url)
 	return url && strlen(url) < 2048 && url_host(url, "srt://", host, sizeof(host)) && host_is_loopback(host);
 }
 
-static void output_target(bool listed, const char *url, struct sv_output_target *out)
+static void output_target(bool listed, const char *url, const char *relay_reason, struct sv_output_target *out)
 {
 	out->url = NULL;
 	if (!listed)
 		out->reason = "the profile has no such feed";
+	else if ((!url || !*url) && relay_reason && *relay_reason)
+		out->reason = relay_reason; /* srtUrlReason: Relay's own sentence */
 	else if (!url || !*url)
 		out->reason = "Relay gave no srtUrl: the input isn't marked \"fed by CTD OBS (server)\", or SRT is off";
 	else if (!sv_srt_loopback(url))
@@ -253,20 +253,22 @@ static void output_target(bool listed, const char *url, struct sv_output_target 
 void sv_stream_targets(const struct sv_ingest_feed *feeds, size_t count, struct sv_stream_targets *out)
 {
 	memset(out, 0, sizeof(*out));
-	const char *landscape = NULL, *vertical = NULL;
+	const char *landscape = NULL, *vertical = NULL, *landscape_reason = NULL, *vertical_reason = NULL;
 	bool has_landscape = false, has_vertical = false;
 	for (size_t i = 0; i < count; i++) {
 		const char *feed = feeds[i].feed ? feeds[i].feed : "";
 		if (strcmp(feed, "landscape") == 0 && !has_landscape) {
 			has_landscape = true;
 			landscape = feeds[i].srt_url;
+			landscape_reason = feeds[i].srt_url_reason;
 		} else if (strcmp(feed, "vertical") == 0 && !has_vertical) {
 			has_vertical = true;
 			vertical = feeds[i].srt_url;
+			vertical_reason = feeds[i].srt_url_reason;
 		}
 	}
-	output_target(has_landscape, landscape, &out->landscape);
-	output_target(has_vertical, vertical, &out->vertical);
+	output_target(has_landscape, landscape, landscape_reason, &out->landscape);
+	output_target(has_vertical, vertical, vertical_reason, &out->vertical);
 	out->any = out->landscape.url || out->vertical.url;
 }
 
@@ -282,6 +284,195 @@ void sv_srt_shown(const char *url, char *out, size_t size)
 	if (memchr(start, '@', len))
 		len = 0; /* user info: show nothing of it */
 	snprintf(out, size, "srt://%.*s", (int)len, start);
+}
+
+bool sv_event_reasks_addresses(const char *type)
+{
+	return type && (strcmp(type, "guest.feeds.changed") == 0 || strcmp(type, "system.reset") == 0);
+}
+
+/* ---------------------------------------------------- the outputs --- */
+
+const char *sv_out_state_name(enum sv_out_state state)
+{
+	switch (state) {
+	case SV_OUT_LIVE:
+		return "live";
+	case SV_OUT_RECONNECTING:
+		return "reconnecting";
+	case SV_OUT_STARTING:
+		return "starting";
+	case SV_OUT_STOPPED:
+		return "stopped";
+	case SV_OUT_UNSET:
+		return "unset";
+	case SV_OUT_ERROR:
+	default:
+		return "error";
+	}
+}
+
+unsigned sv_restart_ms(unsigned failures)
+{
+	if (failures == 0)
+		return 0;
+	if (failures >= 5)
+		return SV_RESTART_MAX_MS;
+	const unsigned ms = 1000u << (failures - 1);
+	return ms > SV_RESTART_MAX_MS ? SV_RESTART_MAX_MS : ms;
+}
+
+enum sv_output_action sv_output_tick(struct sv_output *o, bool active, unsigned long long now_ms)
+{
+	const bool was_active = o->active;
+	o->active = active;
+	if (!active && o->paused)
+		o->paused_off = true;
+	if (active && o->paused && !o->paused_off)
+		return SV_ACT_NONE; /* a person's stop, still finishing */
+	if (active) {
+		o->paused = false; /* running again: a person has started it */
+		if (!was_active)
+			o->live_since_ms = now_ms;
+		o->ever_live = true;
+		o->dropped = false;
+		o->next_start_ms = 0;
+		if (o->failures && now_ms - o->live_since_ms >= SV_LIVE_STEADY_MS)
+			o->failures = 0;
+		return SV_ACT_NONE;
+	}
+	o->reconnecting = false;
+	if (was_active && !o->paused) {
+		/* it stopped, and not by a person: a drop (a disconnect, a refused key, Relay restarting) */
+		o->dropped = true;
+		o->next_start_ms = now_ms + sv_restart_ms(o->failures + 1);
+	}
+	if (o->paused || o->unset || o->error || !o->address || now_ms < o->next_start_ms)
+		return SV_ACT_NONE;
+	const bool first = o->failures == 0 && !o->dropped && !o->ever_live;
+	o->failures++;
+	/* the next try only once this one had time to connect, and not before the backoff */
+	const unsigned wait = sv_restart_ms(o->failures);
+	o->next_start_ms = now_ms + (wait > SV_CONNECT_WAIT_MS ? wait : SV_CONNECT_WAIT_MS);
+	if (!first)
+		o->dropped = true;
+	return first ? SV_ACT_START : SV_ACT_REASK_AND_START;
+}
+
+void sv_output_set(struct sv_output *o, bool address, bool error)
+{
+	o->address = address;
+	o->unset = !address && !error;
+	o->error = !address && error;
+	if (!address) {
+		o->ever_live = o->dropped = false;
+		o->failures = 0;
+		o->next_start_ms = 0;
+	}
+}
+
+void sv_output_person(struct sv_output *o, bool started)
+{
+	o->paused = !started;
+	o->paused_off = false;
+	o->failures = 0;
+	o->next_start_ms = 0;
+	o->dropped = false;
+}
+
+enum sv_out_state sv_output_state(const struct sv_output *o)
+{
+	if (o->paused)
+		return SV_OUT_STOPPED;
+	if (o->unset)
+		return SV_OUT_UNSET;
+	if (o->active)
+		return o->reconnecting ? SV_OUT_RECONNECTING : SV_OUT_LIVE;
+	if (o->error || !o->address)
+		return SV_OUT_ERROR;
+	return o->dropped ? SV_OUT_RECONNECTING : SV_OUT_STARTING;
+}
+
+static bool json_paused(const char *text, const char *name)
+{
+	char key[32];
+	snprintf(key, sizeof(key), "\"%s\"", name);
+	const char *at = strstr(text, key);
+	if (!at)
+		return false;
+	const char *end = strchr(at, '}');
+	const char *flag = strstr(at, "\"pausedByUser\"");
+	if (!flag || (end && flag > end))
+		return false;
+	flag = strchr(flag + 14, ':');
+	if (!flag)
+		return false;
+	flag++;
+	while (*flag == ' ' || *flag == '\t' || *flag == '\n' || *flag == '\r')
+		flag++;
+	return strncmp(flag, "true", 4) == 0;
+}
+
+bool sv_state_read(const char *path, bool *landscape_paused, bool *vertical_paused)
+{
+	*landscape_paused = *vertical_paused = false;
+	FILE *f = path && *path ? fopen(path, "rb") : NULL;
+	if (!f)
+		return false;
+	char text[1024];
+	const size_t got = fread(text, 1, sizeof(text) - 1, f);
+	fclose(f);
+	text[got] = '\0';
+	*landscape_paused = json_paused(text, "landscape");
+	*vertical_paused = json_paused(text, "vertical");
+	return true;
+}
+
+bool sv_state_write(const char *path, bool landscape_paused, bool vertical_paused)
+{
+	if (!path || !*path || strlen(path) > 4000)
+		return false;
+	char tmp[4096];
+	snprintf(tmp, sizeof(tmp), "%s.tmp", path);
+	FILE *f = fopen(tmp, "wb");
+	if (!f)
+		return false;
+	const int n = fprintf(
+		f, "{\n  \"landscape\": { \"pausedByUser\": %s },\n  \"vertical\": { \"pausedByUser\": %s }\n}\n",
+		landscape_paused ? "true" : "false", vertical_paused ? "true" : "false");
+	const bool written = n > 0 && fflush(f) == 0;
+	fclose(f);
+	if (!written) {
+		remove(tmp);
+		return false;
+	}
+#ifdef _WIN32
+	remove(path); /* rename doesn't replace on Windows */
+#endif
+	if (rename(tmp, path) != 0) {
+		remove(tmp);
+		return false;
+	}
+	return true;
+}
+
+bool sv_state_path(sv_getenv_fn get, char *out, size_t size)
+{
+	const char *dir = get ? get(SV_ENV_DATA_DIR) : NULL;
+	if (size)
+		out[0] = '\0';
+	if (!dir || !*dir)
+		return false;
+	size_t len = strlen(dir);
+	while (len > 1 && (dir[len - 1] == '/' || dir[len - 1] == '\\'))
+		len--;
+	const int n = snprintf(out, size, "%.*s/ctd-obs/supervised-state.json", (int)len, dir);
+	if (n < 0 || (size_t)n >= size) {
+		if (size)
+			out[0] = '\0';
+		return false;
+	}
+	return true;
 }
 
 /* ---------------------------------------------- default collection --- */

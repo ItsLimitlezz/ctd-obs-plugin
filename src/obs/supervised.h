@@ -2,13 +2,17 @@
  * CTD OBS supervised mode, the OBS side (docs/supervised.md): run as Relay Pro's child process, with the CTD Relay
  * connection managed by Relay Pro (src/multistream.c) and the rules in src/supervised-core.c.
  *
- * Once per data folder, on the first run in supervised mode:
- * - the default scene collection: "Camera N" scenes, one per extra feed of the profile, each a CTD Relay Feed source
- *   fitted to the canvas, "Wide" when there are several, and matching scenes on the vertical canvas (linked to the
- *   landscape ones). Only when the collection is still OBS's fresh one; never over a person's edits;
- * - Send stream: OBS's main output and the vertical canvas's "CTD Relay" output to the profile's own inputs over
- *   loopback SRT. Starting the stream stays a person's action.
- * Both are marked done in supervised.json (the plugin's settings folder) and never run again.
+ * - Once per data folder, on the first run in supervised mode, the default scene collection: "Camera N" scenes, one
+ *   per extra feed of the profile, each a CTD Relay Feed source fitted to the canvas, "Wide" when there are several,
+ *   and matching scenes on the vertical canvas (linked to the landscape ones). Only when the collection is still OBS's
+ *   fresh one; never over a person's edits. Marked done in supervised.json (the plugin's settings folder).
+ * - At every start, at once, and again whenever Relay's addresses may have changed (guest.feeds.changed,
+ *   system.reset, a new event stream, the profile's status, a stopped stream, and every 30 s while an output has
+ *   none): Send stream, OBS's main output and the vertical canvas's "CTD Relay" output to the profile's own inputs over
+ *   loopback SRT (Relay's srtUrl; srtUrlReason when it gives none).
+ * - The outputs feed Relay by themselves: started once set, started again after a drop (Relay's ingest asked again
+ *   first, 1 s doubling to 15 s), a person's stop kept in <CTD_OBS_DATA_DIR>/ctd-obs/supervised-state.json until a
+ *   person starts sending again. GetSupervisedState reports each output's state (supervised-core.h, sv_out_state).
  */
 
 #pragma once
@@ -38,7 +42,8 @@ void supervised_send_stream_async(void);
  * SRT" / "Vertical output: not set (why)"), or NULL. bfree it. */
 char *supervised_outputs_line(void);
 
-/* obs-websocket vendor requests (registered by ws-relay.c) */
+/* obs-websocket vendor requests (registered by ws-relay.c). SendStreamToRelay's {"start": true} is a person starting
+ * to send. */
 void supervised_ws_send_stream(obs_data_t *request, obs_data_t *response, void *param);
 void supervised_ws_state(obs_data_t *request, obs_data_t *response, void *param);
 

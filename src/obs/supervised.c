@@ -16,13 +16,20 @@
 #include <util/platform.h>
 #include <util/threading.h>
 
+#include <stdint.h>
+#include <stdlib.h>
 #include <string.h>
 
 #define NS_PER_S 1000000000ull
 #define FEEDS_WAIT_NS (20 * NS_PER_S) /* how long the first run waits for the profile's extra feeds */
-#define SEND_RETRY_FIRST_S 30
-#define SEND_RETRY_MAX_S 300
-#define SEND_MAX_TRIES 10 /* then it waits for a person (the dock, SendStreamToRelay) or the next start */
+/* Relay not answering the outputs' GET: asked again after 1 s, doubling up to 30 s, for as long as it runs. Soon at
+ * start: a crashed CTD OBS that is back within the disconnect grace keeps the show going. */
+#define SEND_RETRY_FIRST_S 1
+#define SEND_RETRY_MAX_S 30
+#define PERSON_STOP_COMMIT_NS (5 * NS_PER_S) /* a stop is a person's once CTD OBS is still running this long after */
+#define OUTPUT_TICK_MS 500
+#define CTD_VERTICAL_OUTPUT "CTD Relay" /* the vertical canvas's output Send stream sets (ctd_vertical_set_output) */
+#define STATE_FILE "supervised-state.json"
 #define UI_TIMEOUT_MS 15000
 #define RELAY_FEED_ID "ctd_relay_feed_source"
 #define MARKER_FILE "supervised.json"
@@ -33,21 +40,36 @@ static struct {
 	bool thread_running;
 	os_event_t *wake; /* auto-reset */
 	volatile bool stopping;
-	volatile bool loaded;       /* OBS_FRONTEND_EVENT_FINISHED_LOADING has come */
+	volatile bool loaded; /* OBS_FRONTEND_EVENT_FINISHED_LOADING has come */
+	volatile bool reask;  /* OBS is reconnecting an output: ask for the outputs' addresses again */
+	volatile bool
+		quitting; /* CTD OBS is quitting (proc ctd_supervised_quitting, or EXIT): its stops are no person's */
+	/* per output (0 landscape, 1 vertical), set by the output's signals (any thread) */
+	volatile bool person_stop[2]; /* "stopping", not asked for by the plugin */
+	volatile bool own_stop[2];    /* the plugin is stopping it (a new address) */
+	volatile bool reconnecting[2];
+	char state_file[1024];      /* where a person's stop is kept (sv_state_*) */
 	pthread_mutex_t send_mutex; /* one Send stream at a time */
 
 	pthread_mutex_t mutex; /* guards everything below */
 	char *collection;      /* "built", "skipped: …" or NULL (pending) */
-	bool send_done;
-	char *send_result; /* the last Send stream's outcome, for GetSupervisedState */
+	bool send_done;        /* this run: Relay has answered the outputs' GET at least once */
+	char *send_result;     /* the last Send stream's outcome, for GetSupervisedState */
 	/* each output as the last Send stream left it (0 landscape, 1 vertical), for GetSupervisedState and the dock */
 	struct {
 		bool known; /* a Send stream has decided about it */
 		bool set;
-		char reason[192]; /* !set: why */
+		char reason[256]; /* !set: why (Relay's srtUrlReason when it gave one) */
 	} out[2];
-	char *placeholder_uuid; /* the "Camera 1" Relay Feed source still waiting for an extra feed */
-	char *waiting_uuid;     /* its "Waiting for a camera" text */
+	/* the address each output was last set to in this run (secrets: wiped), so an unchanged answer sets nothing */
+	char *applied[2];
+	/* the outputs fed by themselves (supervised-core.h, sv_output_*) */
+	struct sv_output outs[2];
+	uint64_t stop_pending_ns[2]; /* a person's stop seen at, persisted once CTD OBS is still running a while later */
+	bool paused_saved[2];        /* what the state file says */
+	char start_error[2][192];    /* the last start's failure */
+	char *placeholder_uuid;      /* the "Camera 1" Relay Feed source still waiting for an extra feed */
+	char *waiting_uuid;          /* its "Waiting for a camera" text */
 } sv;
 
 /* ------------------------------------------------------------ markers --- */
@@ -68,7 +90,6 @@ static void load_markers(void)
 	if (!data)
 		return;
 	set_str(&sv.collection, obs_data_get_string(data, "collection"));
-	sv.send_done = obs_data_get_bool(data, "sendStreamDone");
 	set_str(&sv.placeholder_uuid, obs_data_get_string(data, "placeholderSource"));
 	set_str(&sv.waiting_uuid, obs_data_get_string(data, "waitingSource"));
 	obs_data_t *outputs = obs_data_get_obj(data, "outputs");
@@ -91,7 +112,6 @@ static void save_markers(void)
 	obs_data_t *data = obs_data_create();
 	if (sv.collection)
 		obs_data_set_string(data, "collection", sv.collection);
-	obs_data_set_bool(data, "sendStreamDone", sv.send_done);
 	if (sv.placeholder_uuid)
 		obs_data_set_string(data, "placeholderSource", sv.placeholder_uuid);
 	if (sv.waiting_uuid)
@@ -612,8 +632,11 @@ struct stream_job {
 	struct ui_job base;
 	char *main_server; /* secrets: wiped before freeing; NULL: that output stays unset */
 	char *vertical;
+	bool per_output; /* automatic: an output that is running is skipped (busy), not the whole job refused */
 	/* out */
-	bool ok; /* the job ran (not refused because a stream is running) */
+	bool ok;                       /* the job ran (not refused because a stream is running) */
+	bool busy;                     /* refused: a stream is running */
+	bool main_busy, vertical_busy; /* per_output: that output runs, so it wasn't touched */
 	bool main_set, vertical_set;
 	char error[256];
 	char vertical_error[192];
@@ -680,12 +703,16 @@ static void codec_note(char *out, size_t size)
 static void stream_run(struct ui_job *base)
 {
 	struct stream_job *job = (struct stream_job *)base;
-	if (obs_frontend_streaming_active() || vertical_streaming()) {
+	const bool main_active = obs_frontend_streaming_active(), vertical_active = vertical_streaming();
+	if (!job->per_output && (main_active || vertical_active)) {
 		snprintf(job->error, sizeof(job->error), "a stream is running: stop it first");
+		job->busy = true;
 		return;
 	}
 	job->ok = true;
-	if (job->main_server) {
+	if (job->main_server && main_active) {
+		job->main_busy = true;
+	} else if (job->main_server) {
 		obs_data_t *settings = obs_data_create();
 		obs_data_set_string(settings, "server", job->main_server);
 		obs_data_set_string(settings, "key", ""); /* the srtUrl's streamid carries it */
@@ -707,7 +734,9 @@ static void stream_run(struct ui_job *base)
 			snprintf(job->error, sizeof(job->error), "couldn't create the stream service");
 		}
 	}
-	if (job->vertical) {
+	if (job->vertical && vertical_active) {
+		job->vertical_busy = true;
+	} else if (job->vertical) {
 		calldata_t cd = {0};
 		calldata_set_string(&cd, "server", job->vertical);
 		calldata_set_string(&cd, "key", "");
@@ -741,15 +770,28 @@ static void set_output_state(int i, bool set, const char *reason)
 	snprintf(sv.out[i].reason, sizeof(sv.out[i].reason), "%s", set || !reason ? "" : reason);
 }
 
-/* Relay answered: the outcome is final for the first run, whatever outputs Relay had addresses for */
+/* call with the mutex held: the address output i now has in OBS (NULL: none set by this run) */
+static void set_applied(int i, const char *url)
+{
+	wipe_free(sv.applied[i]);
+	sv.applied[i] = url ? bstrdup(url) : NULL;
+}
+
+static bool applied_is(int i, const char *url)
+{
+	pthread_mutex_lock(&sv.mutex);
+	const bool same = url && sv.applied[i] && strcmp(sv.applied[i], url) == 0;
+	pthread_mutex_unlock(&sv.mutex);
+	return same;
+}
+
+/* Relay answered: this run has the outputs' addresses (or Relay's reasons there are none) */
 static void record_send(bool done, const char *text)
 {
 	pthread_mutex_lock(&sv.mutex);
 	set_str(&sv.send_result, text);
-	if (done && !sv.send_done) {
+	if (done)
 		sv.send_done = true;
-		save_markers();
-	}
 	pthread_mutex_unlock(&sv.mutex);
 }
 
@@ -776,7 +818,183 @@ static void output_response(obs_data_t *response, const char *name, bool set, co
 	obs_data_release(o);
 }
 
-bool supervised_send_stream(obs_data_t *response)
+/* ---------------------------------------------------- the outputs' control --- */
+
+/* UI thread: start or stop one output (0 OBS's main stream, 1 the vertical canvas's "CTD Relay" output) */
+struct output_job {
+	struct ui_job base;
+	int index;
+	bool start; /* else stop */
+	bool done;  /* out: asked */
+	char error[192];
+};
+
+static void output_destroy(struct ui_job *base)
+{
+	bfree(base);
+}
+
+static void output_run(struct ui_job *base)
+{
+	struct output_job *job = (struct output_job *)base;
+	const bool active = job->index == 0 ? obs_frontend_streaming_active() : vertical_streaming();
+	if (job->start == active) {
+		if (!job->start)
+			os_atomic_set_bool(&sv.own_stop[job->index],
+					   false); /* nothing to stop: no "stopping" will come */
+		job->done = true;
+		return;
+	}
+	if (job->index == 0) {
+		if (job->start)
+			obs_frontend_streaming_start();
+		else
+			obs_frontend_streaming_stop();
+		job->done = true;
+		return;
+	}
+	calldata_t cd = {0};
+	calldata_set_int(&cd, "width", 0);
+	calldata_set_int(&cd, "height", 0);
+	calldata_set_string(&cd, "name", CTD_VERTICAL_OUTPUT);
+	const bool called = proc_handler_call(
+		obs_get_proc_handler(),
+		job->start ? "aitum_vertical_start_stream_output" : "aitum_vertical_stop_stream_output", &cd);
+	calldata_free(&cd);
+	if (called)
+		job->done = true;
+	else
+		snprintf(job->error, sizeof(job->error), "the vertical canvas has no %s",
+			 job->start ? "aitum_vertical_start_stream_output" : "aitum_vertical_stop_stream_output");
+}
+
+static bool output_control(int index, bool start, char *error, size_t error_size)
+{
+	struct output_job *job = bzalloc(sizeof(*job));
+	job->base.run = output_run;
+	job->base.destroy = output_destroy;
+	job->index = index;
+	job->start = start;
+	if (!start)
+		os_atomic_set_bool(&sv.own_stop[index], true); /* its "stopping" is the plugin's, not a person's */
+	const bool ran = run_on_ui(&job->base, UI_TIMEOUT_MS);
+	const bool done = ran && job->done;
+	if (error && error_size)
+		snprintf(error, error_size, "%s", !ran ? "OBS didn't answer in time" : job->error);
+	ui_job_release(&job->base);
+	return done;
+}
+
+/* The output's signals: a person's stop ("stopping" the plugin didn't ask for) and OBS's own reconnecting. Any thread:
+ * only flags. */
+static void on_stopping(void *param, calldata_t *cd)
+{
+	(void)cd;
+	const int i = (int)(intptr_t)param;
+	if (os_atomic_exchange_bool(&sv.own_stop[i], false) || os_atomic_load_bool(&sv.quitting) ||
+	    os_atomic_load_bool(&sv.stopping))
+		return;
+	os_atomic_set_bool(&sv.person_stop[i], true);
+	os_event_signal(sv.wake);
+}
+
+static void on_reconnect(void *param, calldata_t *cd)
+{
+	(void)cd;
+	os_atomic_set_bool(&sv.reconnecting[(int)(intptr_t)param], true);
+	os_atomic_set_bool(&sv.reask, true); /* the key may no longer count: ask Relay */
+	os_event_signal(sv.wake);
+}
+
+static void on_reconnected(void *param, calldata_t *cd)
+{
+	(void)cd;
+	os_atomic_set_bool(&sv.reconnecting[(int)(intptr_t)param], false);
+}
+
+/* the output object each output's signals are connected to (weak: the vertical canvas makes a new one per start) */
+static obs_weak_output_t *watched[2];
+
+static void watch_disconnect(int i)
+{
+	obs_output_t *output = watched[i] ? obs_weak_output_get_output(watched[i]) : NULL;
+	if (output) {
+		signal_handler_t *sh = obs_output_get_signal_handler(output);
+		signal_handler_disconnect(sh, "stopping", on_stopping, (void *)(intptr_t)i);
+		signal_handler_disconnect(sh, "reconnect", on_reconnect, (void *)(intptr_t)i);
+		signal_handler_disconnect(sh, "reconnect_success", on_reconnected, (void *)(intptr_t)i);
+	}
+	obs_output_release(output);
+	obs_weak_output_release(watched[i]);
+	watched[i] = NULL;
+}
+
+/* UI thread: connect to output i's signals when it is a new object */
+static void watch(int i, obs_output_t *output)
+{
+	if (!output)
+		return;
+	if (watched[i] && obs_weak_output_references_output(watched[i], output))
+		return;
+	watch_disconnect(i);
+	signal_handler_t *sh = obs_output_get_signal_handler(output);
+	signal_handler_connect(sh, "stopping", on_stopping, (void *)(intptr_t)i);
+	signal_handler_connect(sh, "reconnect", on_reconnect, (void *)(intptr_t)i);
+	signal_handler_connect(sh, "reconnect_success", on_reconnected, (void *)(intptr_t)i);
+	watched[i] = obs_output_get_weak_output(output);
+}
+
+/* UI thread: whether each output runs, and its signals watched */
+struct poll_job {
+	struct ui_job base;
+	bool active[2];
+};
+
+static void poll_destroy(struct ui_job *base)
+{
+	bfree(base);
+}
+
+static void poll_run(struct ui_job *base)
+{
+	struct poll_job *job = (struct poll_job *)base;
+	job->active[0] = obs_frontend_streaming_active();
+	job->active[1] = vertical_streaming();
+	obs_output_t *main_output = obs_frontend_get_streaming_output();
+	watch(0, main_output);
+	obs_output_release(main_output);
+	calldata_t cd = {0};
+	calldata_set_int(&cd, "width", 0);
+	calldata_set_int(&cd, "height", 0);
+	calldata_set_string(&cd, "name", CTD_VERTICAL_OUTPUT);
+	if (proc_handler_call(obs_get_proc_handler(), "aitum_vertical_get_stream_output", &cd)) {
+		obs_output_t *vertical = calldata_ptr(&cd, "output"); /* a reference */
+		watch(1, vertical);
+		obs_output_release(vertical);
+	}
+	calldata_free(&cd);
+}
+
+/* call with the mutex held: write the state file when a person's stop or start changed it */
+static void save_paused(void)
+{
+	const bool l = sv.outs[0].paused, v = sv.outs[1].paused;
+	if (l == sv.paused_saved[0] && v == sv.paused_saved[1])
+		return;
+	if (sv_state_write(sv.state_file, l, v)) {
+		sv.paused_saved[0] = l;
+		sv.paused_saved[1] = v;
+	} else {
+		blog(LOG_WARNING, "[CTD] supervised: couldn't save %s", STATE_FILE);
+	}
+}
+
+/* ------------------------------------------------------- Send stream itself --- */
+
+/* Asks Relay for the outputs' addresses and sets them. automatic: an address unchanged since this run set it is left
+ * alone, and an output that runs is not touched (one whose address changed or went is stopped, so that it starts
+ * again with the new one). */
+static bool send_stream(obs_data_t *response, bool automatic)
 {
 	if (!sv.active)
 		return send_failed(response, "not supervised (CTD_OBS_SUPERVISED is not 1)");
@@ -800,6 +1018,7 @@ bool supervised_send_stream(obs_data_t *response)
 		goto done;
 	}
 
+	/* only feeds[].srtUrl (and srtUrlReason): serverUrl, streamKey and fullUrl are empty for this token, srtla null */
 	obs_data_array_t *feeds = obs_data_get_array(ingest, "feeds");
 	const size_t count = feeds ? obs_data_array_count(feeds) : 0;
 	struct sv_ingest_feed in[8];
@@ -809,55 +1028,103 @@ bool supervised_send_stream(obs_data_t *response)
 		held[n] = obs_data_array_item(feeds, i);
 		in[n].feed = obs_data_get_string(held[n], "feed");
 		in[n].srt_url = obs_data_get_string(held[n], "srtUrl");
+		in[n].srt_url_reason = obs_data_get_string(held[n], "srtUrlReason");
 	}
 	struct sv_stream_targets targets;
 	sv_stream_targets(in, n, &targets);
 	char main_shown[160], vertical_shown[160];
 	sv_srt_shown(targets.landscape.url, main_shown, sizeof(main_shown));
 	sv_srt_shown(targets.vertical.url, vertical_shown, sizeof(vertical_shown));
+	/* the reasons may point into the reply (srtUrlReason): copied before it goes */
+	char main_reason[256], vertical_reason[256];
+	snprintf(main_reason, sizeof(main_reason), "%s", targets.landscape.reason ? targets.landscape.reason : "");
+	snprintf(vertical_reason, sizeof(vertical_reason), "%s",
+		 targets.vertical.reason ? targets.vertical.reason : "");
+	/* automatic: an output already on that address is left as it is */
+	const bool main_same = automatic && applied_is(0, targets.landscape.url);
+	const bool vertical_same = automatic && applied_is(1, targets.vertical.url);
 	struct stream_job *job = bzalloc(sizeof(*job));
 	job->base.run = stream_run;
 	job->base.destroy = stream_destroy;
-	job->main_server = targets.landscape.url ? bstrdup(targets.landscape.url) : NULL;
-	job->vertical = targets.vertical.url ? bstrdup(targets.vertical.url) : NULL;
-	/* the reasons point into the core's constant strings, not into the reply */
-	const char *main_reason = targets.landscape.reason, *vertical_reason = targets.vertical.reason;
+	job->per_output = automatic;
+	job->main_server = targets.landscape.url && !main_same ? bstrdup(targets.landscape.url) : NULL;
+	job->vertical = targets.vertical.url && !vertical_same ? bstrdup(targets.vertical.url) : NULL;
+	char *main_url = targets.landscape.url ? bstrdup(targets.landscape.url) : NULL;
+	char *vertical_url = targets.vertical.url ? bstrdup(targets.vertical.url) : NULL;
 	for (size_t i = 0; i < n; i++)
 		obs_data_release(held[i]);
 	obs_data_array_release(feeds);
 	obs_data_release(ingest); /* it held the stream keys */
 
-	if (targets.any && !run_on_ui(&job->base, UI_TIMEOUT_MS)) {
+	const bool run = job->main_server || job->vertical;
+	if (run && !run_on_ui(&job->base, UI_TIMEOUT_MS)) {
 		send_failed(response, "OBS didn't answer in time");
-	} else if (targets.any && !job->ok) {
+	} else if (run && !job->ok) {
 		send_failed(response, job->error);
 	} else {
-		/* done: each output set, or left unset with the reason (Relay gave it no loopback srtUrl) */
+		/* done: each output set (or already on that address), or left unset with the reason */
 		ok = true;
-		if (job->main_server && !job->main_set)
-			main_reason = job->error;
-		if (job->vertical && !job->vertical_set)
-			vertical_reason = job->vertical_error;
+		const bool main_set = main_same || job->main_set;
+		const bool vertical_set = vertical_same || job->vertical_set;
+		const bool main_error = job->main_server && !job->main_set && !job->main_busy;
+		const bool vertical_error = job->vertical && !job->vertical_set && !job->vertical_busy;
+		if (main_error)
+			snprintf(main_reason, sizeof(main_reason), "%s", job->error);
+		if (vertical_error)
+			snprintf(vertical_reason, sizeof(vertical_reason), "%s", job->vertical_error);
 		obs_data_set_bool(response, "ok", true);
-		output_response(response, "landscape", job->main_set, main_shown, main_reason);
-		output_response(response, "vertical", job->vertical_set, vertical_shown, vertical_reason);
+		output_response(response, "landscape", main_set, main_shown, main_reason);
+		output_response(response, "vertical", vertical_set, vertical_shown, vertical_reason);
 		obs_data_set_string(response, "note", job->note);
 		struct dstr text = {0};
-		dstr_printf(&text, "done: landscape %s%s%s, vertical %s%s%s%s%s", job->main_set ? "to " : "not set (",
-			    job->main_set ? main_shown : main_reason, job->main_set ? "" : ")",
-			    job->vertical_set ? "to " : "not set (",
-			    job->vertical_set ? vertical_shown : vertical_reason, job->vertical_set ? "" : ")",
-			    *job->note ? "; " : "", job->note);
+		dstr_printf(&text, "done: landscape %s%s%s, vertical %s%s%s%s%s", main_set ? "to " : "not set (",
+			    main_set ? main_shown : main_reason, main_set ? "" : ")",
+			    vertical_set ? "to " : "not set (", vertical_set ? vertical_shown : vertical_reason,
+			    vertical_set ? "" : ")", *job->note ? "; " : "", job->note);
+		/* automatic: an output that runs on an address Relay no longer gives is stopped, to start again with the
+		 * new one (or to stay unset) */
+		bool restart[2] = {job->main_busy, job->vertical_busy};
 		pthread_mutex_lock(&sv.mutex);
-		set_output_state(0, job->main_set, main_reason);
-		set_output_state(1, job->vertical_set, vertical_reason);
-		save_markers();
+		for (int i = 0; i < 2; i++) {
+			const bool busy = i == 0 ? job->main_busy : job->vertical_busy;
+			const bool set = i == 0 ? main_set : vertical_set;
+			const bool failed = i == 0 ? main_error : vertical_error;
+			if (automatic && !busy && !set && sv.outs[i].active && sv.applied[i])
+				restart[i] = true; /* Relay gives it no address now: it goes */
+			if (busy)
+				continue; /* runs on the old address: stopped below, set again after */
+			sv_output_set(&sv.outs[i], set, failed);
+		}
+		const bool changed = !sv.out[0].known || !sv.out[1].known || sv.out[0].set != main_set ||
+				     sv.out[1].set != vertical_set ||
+				     strcmp(sv.out[0].reason, main_set ? "" : main_reason) ||
+				     strcmp(sv.out[1].reason, vertical_set ? "" : vertical_reason) || run;
+		if (!job->main_busy) {
+			set_output_state(0, main_set, main_reason);
+			set_applied(0, main_set ? main_url : NULL);
+		}
+		if (!job->vertical_busy) {
+			set_output_state(1, vertical_set, vertical_reason);
+			set_applied(1, vertical_set ? vertical_url : NULL);
+		}
+		if (changed)
+			save_markers();
 		pthread_mutex_unlock(&sv.mutex);
 		record_send(true, text.array);
-		blog(LOG_INFO, "[CTD] supervised: Send stream %s", text.array);
+		if (changed || !automatic)
+			blog(LOG_INFO, "[CTD] supervised: Send stream %s", text.array);
 		dstr_free(&text);
+		for (int i = 0; i < 2; i++) {
+			if (!restart[i])
+				continue;
+			blog(LOG_INFO, "[CTD] supervised: the %s output's address changed: stopping it to start again",
+			     i == 0 ? "landscape" : "vertical");
+			output_control(i, false, NULL, 0);
+		}
 	}
-	if (targets.any)
+	wipe_free(main_url);
+	wipe_free(vertical_url);
+	if (run)
 		ui_job_release(&job->base);
 	else
 		stream_destroy(&job->base); /* never queued: nothing to set */
@@ -871,6 +1138,27 @@ done:
 	bfree(profile);
 	pthread_mutex_unlock(&sv.send_mutex);
 	return ok;
+}
+
+/* A person starts sending (SendStreamToRelay with "start": true): their stop is forgotten, both outputs may start */
+static void person_starts(void)
+{
+	pthread_mutex_lock(&sv.mutex);
+	for (int i = 0; i < 2; i++) {
+		if (sv.outs[i].paused)
+			blog(LOG_INFO, "[CTD] supervised: the %s output may start again (asked)",
+			     i == 0 ? "landscape" : "vertical");
+		sv_output_person(&sv.outs[i], true);
+		sv.stop_pending_ns[i] = 0;
+	}
+	save_paused();
+	pthread_mutex_unlock(&sv.mutex);
+	os_event_signal(sv.wake);
+}
+
+bool supervised_send_stream(obs_data_t *response)
+{
+	return send_stream(response, false);
 }
 
 static void *send_async_thread(void *unused)
@@ -893,15 +1181,88 @@ void supervised_send_stream_async(void)
 
 /* ---------------------------------------------------------- the worker --- */
 
+/* One look at both outputs: a person's stops, drops, and starts (supervised-core.h, sv_output_tick) */
+static void outputs_tick(bool *want_send)
+{
+	struct poll_job *poll = bzalloc(sizeof(*poll));
+	poll->base.run = poll_run;
+	poll->base.destroy = poll_destroy;
+	const bool polled = run_on_ui(&poll->base, UI_TIMEOUT_MS);
+	const bool active[2] = {poll->active[0], poll->active[1]};
+	ui_job_release(&poll->base);
+	if (!polled)
+		return;
+	const uint64_t now = os_gettime_ns();
+	for (int i = 0; i < 2; i++) {
+		const char *name = i == 0 ? "landscape" : "vertical";
+		pthread_mutex_lock(&sv.mutex);
+		struct sv_output *o = &sv.outs[i];
+		/* a person's stop: at once in memory; in the state file once CTD OBS is still running a while later (a
+		 * quitting CTD OBS stops its stream too, and that is no person's) */
+		if (os_atomic_exchange_bool(&sv.person_stop[i], false)) {
+			sv_output_person(o, false);
+			sv.stop_pending_ns[i] = now;
+			blog(LOG_INFO,
+			     "[CTD] supervised: the %s output was stopped by a person: not started again until "
+			     "someone starts it",
+			     name);
+		}
+		if (sv.stop_pending_ns[i] && now - sv.stop_pending_ns[i] >= PERSON_STOP_COMMIT_NS &&
+		    !os_atomic_load_bool(&sv.quitting)) {
+			sv.stop_pending_ns[i] = 0;
+			save_paused();
+		}
+		const bool was_paused = o->paused;
+		o->reconnecting = os_atomic_load_bool(&sv.reconnecting[i]);
+		const enum sv_output_action action = sv_output_tick(o, active[i], now / 1000000ull);
+		if (!active[i])
+			os_atomic_set_bool(&sv.reconnecting[i], false);
+		if (was_paused && !o->paused) {
+			sv.stop_pending_ns[i] = 0;
+			blog(LOG_INFO, "[CTD] supervised: the %s output was started by a person", name);
+			save_paused();
+		}
+		pthread_mutex_unlock(&sv.mutex);
+		if (action == SV_ACT_NONE)
+			continue;
+		if (action == SV_ACT_REASK_AND_START) {
+			/* before every retry: Relay's ingest again (a null srtUrl leaves it unset, with the reason) */
+			obs_data_t *response = obs_data_create();
+			const bool answered = send_stream(response, true);
+			obs_data_release(response);
+			if (!answered) {
+				*want_send = true;
+				continue; /* no answer (Relay restarting): the next try after the backoff */
+			}
+			pthread_mutex_lock(&sv.mutex);
+			const bool may = o->address && !o->paused && !o->active;
+			pthread_mutex_unlock(&sv.mutex);
+			if (!may)
+				continue;
+		}
+		char error[192] = "";
+		const bool asked = output_control(i, true, error, sizeof(error));
+		pthread_mutex_lock(&sv.mutex);
+		snprintf(sv.start_error[i], sizeof(sv.start_error[i]), "%s", asked ? "" : error);
+		pthread_mutex_unlock(&sv.mutex);
+		if (asked)
+			blog(LOG_INFO, "[CTD] supervised: starting the %s output%s", name,
+			     action == SV_ACT_REASK_AND_START ? " again" : "");
+		else
+			blog(LOG_WARNING, "[CTD] supervised: couldn't start the %s output: %s", name, error);
+	}
+}
+
 static void *worker_thread(void *unused)
 {
 	(void)unused;
 	os_set_thread_name("ctd-supervised");
-	uint64_t connected_since = 0, next_send = 0;
-	unsigned send_wait_s = SEND_RETRY_FIRST_S, send_tries = 0;
+	uint64_t connected_since = 0, next_send = 0, seen_addresses = 0;
+	unsigned send_wait_s = SEND_RETRY_FIRST_S;
+	bool want_send = true; /* at every start: the addresses may have changed since the last one */
 	char last_error[256] = "";
 	while (!os_atomic_load_bool(&sv.stopping)) {
-		os_event_timedwait(sv.wake, 1000);
+		os_event_timedwait(sv.wake, want_send ? 250 : OUTPUT_TICK_MS);
 		if (os_atomic_load_bool(&sv.stopping))
 			break;
 		if (!os_atomic_load_bool(&sv.loaded))
@@ -909,11 +1270,8 @@ static void *worker_thread(void *unused)
 
 		pthread_mutex_lock(&sv.mutex);
 		const bool collection_pending = !sv.collection;
-		const bool send_pending = !sv.send_done && send_tries < SEND_MAX_TRIES;
 		const bool bind_pending = sv.placeholder_uuid != NULL;
 		pthread_mutex_unlock(&sv.mutex);
-		if (!collection_pending && !send_pending && !bind_pending)
-			break; /* all done: nothing more to watch */
 
 		struct ms_snapshot s;
 		ms_snapshot_get(&s);
@@ -924,6 +1282,34 @@ static void *worker_thread(void *unused)
 		} else if (!connected_since) {
 			connected_since = now;
 		}
+		/* Relay's events carry no address: a new event stream, guest.feeds.changed, system.reset or a change of the
+		 * profile's status asks again; so does OBS reconnecting an output */
+		if (s.addresses_seq != seen_addresses) {
+			seen_addresses = s.addresses_seq;
+			want_send = true;
+		}
+		if (os_atomic_exchange_bool(&sv.reask, false))
+			want_send = true;
+
+		/* the outputs first, without waiting for the scene collection: a show may be waiting for them */
+		if (connected && want_send && now >= next_send) {
+			obs_data_t *response = obs_data_create();
+			if (send_stream(response, true)) {
+				want_send = false;
+				send_wait_s = SEND_RETRY_FIRST_S;
+				last_error[0] = '\0';
+			} else {
+				const char *error = obs_data_get_string(response, "error");
+				if (strcmp(error, last_error) != 0)
+					blog(LOG_WARNING, "[CTD] supervised: Send stream: %s (trying again)", error);
+				snprintf(last_error, sizeof(last_error), "%s", error);
+				next_send = now + (uint64_t)send_wait_s * NS_PER_S;
+				send_wait_s = send_wait_s * 2 > SEND_RETRY_MAX_S ? SEND_RETRY_MAX_S : send_wait_s * 2;
+			}
+			obs_data_release(response);
+		}
+		/* then each output started, kept going, or left stopped by a person */
+		outputs_tick(&want_send);
 
 		if (connected && collection_pending && (feeds_known(&s) || now - connected_since > FEEDS_WAIT_NS)) {
 			build_collection(&s);
@@ -931,27 +1317,6 @@ static void *worker_thread(void *unused)
 			bind_placeholder(&s);
 		}
 		ms_snapshot_free(&s);
-
-		/* Send stream once the collection is settled. Relay answering is the end of it, whichever outputs it had a
-		 * loopback srtUrl for (null ones stay unset, with the reason); only no answer is tried again, a few times */
-		if (connected && !collection_pending && send_pending && now >= next_send) {
-			obs_data_t *response = obs_data_create();
-			if (!supervised_send_stream(response)) {
-				const char *error = obs_data_get_string(response, "error");
-				if (++send_tries >= SEND_MAX_TRIES)
-					blog(LOG_WARNING,
-					     "[CTD] supervised: first-run Send stream: %s; giving up until someone asks (the "
-					     "dock, SendStreamToRelay) or CTD OBS starts again",
-					     error);
-				else if (strcmp(error, last_error) != 0)
-					blog(LOG_WARNING, "[CTD] supervised: first-run Send stream: %s (trying again)",
-					     error);
-				snprintf(last_error, sizeof(last_error), "%s", error);
-				next_send = now + (uint64_t)send_wait_s * NS_PER_S;
-				send_wait_s = send_wait_s * 2 > SEND_RETRY_MAX_S ? SEND_RETRY_MAX_S : send_wait_s * 2;
-			}
-			obs_data_release(response);
-		}
 	}
 	return NULL;
 }
@@ -963,12 +1328,27 @@ static void frontend_event(enum obs_frontend_event event, void *unused)
 		os_atomic_set_bool(&sv.loaded, true);
 		os_event_signal(sv.wake);
 	} else if (event == OBS_FRONTEND_EVENT_EXIT) {
+		os_atomic_set_bool(&sv.quitting, true);
 		os_atomic_set_bool(&sv.stopping, true);
 		os_event_signal(sv.wake);
 	}
 }
 
+/* proc "void ctd_supervised_quitting()": CTD OBS is about to stop its outputs to quit (SIGTERM). Those stops are no
+ * person's: the outputs start again at the next start. Any thread. */
+static void proc_quitting(void *data, calldata_t *cd)
+{
+	(void)data;
+	(void)cd;
+	os_atomic_set_bool(&sv.quitting, true);
+}
+
 /* ---------------------------------------------------------------- API --- */
+
+static const char *env_get(const char *name)
+{
+	return getenv(name);
+}
 
 void supervised_init(void)
 {
@@ -979,8 +1359,33 @@ void supervised_init(void)
 	pthread_mutex_init(&sv.send_mutex, NULL);
 	os_event_init(&sv.wake, OS_EVENT_TYPE_AUTO);
 	load_markers();
-	blog(LOG_INFO, "[CTD] supervised: first-run collection %s, Send stream %s",
-	     sv.collection ? sv.collection : "pending", sv.send_done ? "done" : "pending");
+	/* a person's stop: <CTD_OBS_DATA_DIR>/ctd-obs/supervised-state.json (else the plugin's settings folder) */
+	if (sv_state_path(env_get, sv.state_file, sizeof(sv.state_file))) {
+		char dir[1024];
+		snprintf(dir, sizeof(dir), "%s", sv.state_file);
+		char *slash = strrchr(dir, '/');
+		if (slash) {
+			*slash = '\0';
+			os_mkdirs(dir);
+		}
+	} else {
+		char *file = ctd_settings_path(STATE_FILE);
+		snprintf(sv.state_file, sizeof(sv.state_file), "%s", file ? file : "");
+		bfree(file);
+	}
+	bool paused[2] = {false, false};
+	sv_state_read(sv.state_file, &paused[0], &paused[1]);
+	for (int i = 0; i < 2; i++) {
+		sv.outs[i].paused = sv.paused_saved[i] = paused[i];
+		if (paused[i])
+			blog(LOG_INFO, "[CTD] supervised: the %s output stays stopped (a person stopped it)",
+			     output_names[i]);
+	}
+	blog(LOG_INFO,
+	     "[CTD] supervised: first-run collection %s; the outputs' addresses are asked for at once, and the outputs "
+	     "start by themselves",
+	     sv.collection ? sv.collection : "pending");
+	proc_handler_add(obs_get_proc_handler(), "void ctd_supervised_quitting()", proc_quitting, NULL);
 	obs_frontend_add_event_callback(frontend_event, NULL);
 	if (pthread_create(&sv.thread, NULL, worker_thread, NULL) == 0)
 		sv.thread_running = true;
@@ -990,6 +1395,7 @@ void supervised_shutdown(void)
 {
 	if (!sv.active)
 		return;
+	os_atomic_set_bool(&sv.quitting, true);
 	os_atomic_set_bool(&sv.stopping, true);
 	os_event_signal(sv.wake);
 	if (sv.thread_running) {
@@ -999,19 +1405,30 @@ void supervised_shutdown(void)
 	obs_frontend_remove_event_callback(frontend_event, NULL);
 	pthread_mutex_lock(&sv.send_mutex); /* a Send stream from obs-websocket or the dock finishes first */
 	pthread_mutex_unlock(&sv.send_mutex);
+	for (int i = 0; i < 2; i++)
+		watch_disconnect(i);
 	os_event_destroy(sv.wake);
 	set_str(&sv.collection, NULL);
 	set_str(&sv.send_result, NULL);
 	set_str(&sv.placeholder_uuid, NULL);
 	set_str(&sv.waiting_uuid, NULL);
+	for (int i = 0; i < 2; i++)
+		set_applied(i, NULL);
+	sv.send_done = false;
 	sv.active = false;
 }
 
 void supervised_ws_send_stream(obs_data_t *request, obs_data_t *response, void *param)
 {
-	(void)request;
 	(void)param;
-	supervised_send_stream(response);
+	/* "start": true is a person starting to send: their earlier stop is forgotten and the outputs start */
+	const bool start = request && obs_data_get_bool(request, "start");
+	if (!start || !sv.active) {
+		supervised_send_stream(response);
+		return;
+	}
+	person_starts();
+	send_stream(response, true); /* an output already running is left as it is */
 }
 
 void supervised_ws_state(obs_data_t *request, obs_data_t *response, void *param)
@@ -1030,8 +1447,24 @@ void supervised_ws_state(obs_data_t *request, obs_data_t *response, void *param)
 	obs_data_t *outputs = obs_data_create();
 	for (int i = 0; i < 2; i++) {
 		obs_data_t *o = obs_data_create();
+		enum sv_out_state state = sv_output_state(&sv.outs[i]);
+		const char *reason = "";
+		const bool failed = sv.send_result && strncmp(sv.send_result, "failed: ", 8) == 0;
+		if (state == SV_OUT_ERROR && !sv.outs[i].address && !sv.outs[i].error) {
+			/* Send stream hasn't decided about it in this run yet: starting, unless Relay isn't answering */
+			state = failed ? SV_OUT_ERROR : SV_OUT_STARTING;
+			reason = failed ? sv.send_result + 8 : "";
+		} else if (state == SV_OUT_UNSET || state == SV_OUT_ERROR) {
+			reason = *sv.out[i].reason ? sv.out[i].reason : sv.start_error[i];
+		} else if ((state == SV_OUT_STARTING || state == SV_OUT_RECONNECTING) && *sv.start_error[i]) {
+			state = SV_OUT_ERROR; /* it can't be started (OBS didn't answer, no vertical canvas) */
+			reason = sv.start_error[i];
+		}
 		obs_data_set_bool(o, "set", sv.out[i].known && sv.out[i].set);
-		obs_data_set_string(o, "reason", !sv.out[i].known ? "Send stream hasn't run yet" : sv.out[i].reason);
+		obs_data_set_string(o, "reason", reason);
+		obs_data_set_string(o, "state", sv_out_state_name(state));
+		obs_data_set_bool(o, "sending", state == SV_OUT_LIVE);
+		obs_data_set_bool(o, "paused_by_user", state == SV_OUT_STOPPED);
 		obs_data_set_obj(outputs, output_names[i], o);
 		obs_data_release(o);
 	}
@@ -1055,6 +1488,8 @@ char *supervised_outputs_line(void)
 					: obs_module_text("Supervised.OutputUnset"));
 		if (!sv.out[i].set && *sv.out[i].reason)
 			dstr_catf(&line, " (%s)", sv.out[i].reason);
+		else
+			dstr_catf(&line, " [%s]", sv_out_state_name(sv_output_state(&sv.outs[i])));
 	}
 	pthread_mutex_unlock(&sv.mutex);
 	return line.array;

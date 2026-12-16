@@ -127,6 +127,9 @@ struct ms_snapshot {
 	 * Every profile's list is refreshed every minute; the chosen profile's is kept current by its events. A profile
 	 * missing here isn't known yet (or this CTD Relay has no extra feeds, before 0.2.90). NULL until the first. */
 	obs_data_t *guest_feeds;
+	/* Supervised mode: goes up when the outputs' and inputs' addresses should be asked for again (a new event stream,
+	 * guest.feeds.changed, system.reset, a change of the chosen profile's status): Relay's events carry no address */
+	uint64_t addresses_seq;
 	uint64_t seq; /* goes up whenever anything changes */
 };
 

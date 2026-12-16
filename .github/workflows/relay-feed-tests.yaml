@@ -82,5 +82,5 @@ jobs:
           mkdir -p "$RUNNER_TEMP/mediamtx" && tar -xzf "$RUNNER_TEMP/mediamtx.tar.gz" -C "$RUNNER_TEMP/mediamtx"
           echo "MEDIAMTX=$RUNNER_TEMP/mediamtx/mediamtx" >>"$GITHUB_ENV"
 
-      - name: Managed link (401, token re-read, profile from env), rtspReadUrl over RTSP/TCP, Send stream targets 🔗
+      - name: Managed link as Relay Pro Max built it, rtspReadUrl over RTSP/TCP, the outputs feeding Relay by themselves 🔗
         run: test/relay-feed/e2e/supervised-e2e.sh

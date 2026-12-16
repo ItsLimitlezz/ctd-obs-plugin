@@ -113,6 +113,7 @@ static struct {
 	enum ms_summary overlay_summary_state;
 	obs_data_t *ingest;
 	uint64_t ingest_seq;
+	uint64_t addresses_seq; /* supervised: ask Relay for the addresses again (ms_snapshot) */
 	bool ingest_requested;
 	obs_data_array_t *chat;
 	uint64_t chat_seq;
@@ -395,12 +396,6 @@ static char *config_file(void)
 	return ctd_settings_path("multistream.json");
 }
 
-/* supervised mode keeps only what isn't secret, and never touches multistream.json (a desktop pairing) */
-static char *managed_config_file(void)
-{
-	return ctd_settings_path("multistream-managed.json");
-}
-
 static void load_settings(void)
 {
 	char *file = config_file();
@@ -441,18 +436,8 @@ static void load_settings(void)
 /* call with the mutex held */
 static void save_settings(void)
 {
-	if (ms.managed) {
-		/* the address and token are Relay Pro's: only the app id this OBS registers under is kept */
-		obs_data_t *data = obs_data_create();
-		if (ms.app_id && *ms.app_id)
-			obs_data_set_string(data, "app_id", ms.app_id);
-		char *file = managed_config_file();
-		if (file && !obs_data_save_json_safe(data, file, "tmp", "bak"))
-			blog(LOG_WARNING, "[CTD] relay: couldn't save the managed connection's settings");
-		bfree(file);
-		obs_data_release(data);
-		return;
-	}
+	if (ms.managed)
+		return; /* the address (its port changes at every Relay start), the token and the app id are Relay Pro's */
 	obs_data_t *data = obs_data_create();
 	obs_data_set_string(data, "server", ms.server ? ms.server : "");
 	obs_data_set_string(data, "token", ms.token ? ms.token : "");
@@ -1484,7 +1469,13 @@ static enum hb_result heartbeat(const char *base, const char *token)
 	if (status != HTTP_OTHER_4XX)
 		return HB_REFUSED;
 	pthread_mutex_lock(&ms.mutex);
-	if (!ms.app_id_renewed) {
+	if (ms.managed) {
+		/* Relay Pro lets the built-in token register ctd-obs-server alone; another id would be refused too */
+		if (!ms.app_id_renewed)
+			blog(LOG_WARNING, "[CTD] relay: Relay Pro refused to register \"%s\" (409); trying again later",
+			     id);
+		ms.app_id_renewed = true; /* logged once per token */
+	} else if (!ms.app_id_renewed) {
 		renew_app_id();
 		ms.events_register = true; /* register under it at the next round */
 		blog(LOG_INFO, "[CTD] relay: \"%s\" belongs to an earlier connection; registering as \"%s\"", id,
@@ -2100,6 +2091,9 @@ static void handle_event(const char *type, obs_data_t *envelope)
 		add_alert("notice", obs_data_get_string(data, "message"));
 	} else if (strcmp(type, "profile.status") == 0) {
 		update_profile(data);
+		/* supervised: a show that ended may give the outputs their addresses (srtUrl is null while live) */
+		if (ms.managed && same(obs_data_get_string(data, "id"), ms.profile_id))
+			ms.addresses_seq++;
 	} else if (strcmp(type, "profiles.changed") == 0) {
 		ms.profiles_dirty = true;
 	} else if (strcmp(type, "show.changed") == 0) {
@@ -2115,10 +2109,17 @@ static void handle_event(const char *type, obs_data_t *envelope)
 	} else if (strcmp(type, "system.reset") == 0) {
 		ms.resync_needed = true;
 		ms.guest_feeds_dirty = true;
+		if (ms.managed && sv_event_reasks_addresses(type))
+			ms.addresses_seq++;
 	} else if (strcmp(type, "guest.feed.status") == 0) {
 		obs_data_t *src = obs_data_get_obj(envelope, "src");
 		update_guest_feed(src ? obs_data_get_string(src, "profile") : NULL, data);
 		obs_data_release(src);
+	} else if (strcmp(type, "guest.feeds.changed") == 0 && ms.managed && sv_event_reasks_addresses(type)) {
+		/* supervised: the event carries no address (rtspReadUrl), so the list is asked for again rather than
+		 * taken from it, and so are the outputs' (Relay Pro, "the built-in connection as built") */
+		ms.guest_feeds_dirty = true;
+		ms.addresses_seq++;
 	} else if (strcmp(type, "guest.feeds.changed") == 0) {
 		obs_data_t *src = obs_data_get_obj(envelope, "src");
 		const char *profile = src ? obs_data_get_string(src, "profile") : "";
@@ -2243,6 +2244,8 @@ static void *ms_events_thread(void *unused)
 				 * to replay: the asset library (LUTs; the mirror deletes what is gone) and the extra feeds */
 				ms.library_dirty = true;
 				ms.guest_feeds_dirty = true;
+				if (ms.managed)
+					ms.addresses_seq++; /* and the outputs' addresses, which events don't carry */
 				ms.seq++;
 				pthread_mutex_unlock(&ms.mutex);
 				os_event_signal(ms.wake);
@@ -2531,7 +2534,10 @@ static void *ms_thread(void *unused)
 			const uint64_t obsws_sent = ms.obsws_sent;
 			ms.obsws_dirty = false;
 			pthread_mutex_unlock(&ms.mutex);
-			if (!registered || (share && !revision_known)) {
+			if (ms.managed) {
+				/* supervised: never (Relay Pro reaches this OBS's obs-websocket itself, on loopback; it
+				 * answers PUT /apps/ctd-obs-server/obs-websocket with 400 for the built-in token) */
+			} else if (!registered || (share && !revision_known)) {
 				/* not until this connection is registered: before that the hub can't take it (a 404 would read
 				 * as an older hub, and settle a revoke that isn't). A share waits for the API revision too:
 				 * whether the password may go depends on it. */
@@ -2564,8 +2570,10 @@ static void *ms_thread(void *unused)
 			{
 				char id[48];
 				app_id(id, sizeof(id));
+				/* supervised: never (Relay Pro dials this OBS's obs-websocket itself, on loopback; the
+				 * built-in token can't hold an uplink) */
 				obs_uplink_set(base, token, id, (unsigned)os_atomic_load_long(&ms.access_generation),
-					       share && uplink && registered && obsws_server_on);
+					       !ms.managed && share && uplink && registered && obsws_server_on);
 			}
 			/* an urgent event brings the next batch forward, unless the hub asked us to back off */
 			if (events_urgent && !events_backing_off) {
@@ -2645,13 +2653,8 @@ static void managed_init(const struct sv_env *env)
 {
 	ms.managed = true;
 	ms.profile_locked = true;
-	char *file = managed_config_file();
-	obs_data_t *data = file ? obs_data_create_from_json_file_safe(file, "bak") : NULL;
-	bfree(file);
-	set_string(&ms.app_id, data ? obs_data_get_string(data, "app_id") : NULL);
-	obs_data_release(data);
-	if (!ms.app_id)
-		set_string(&ms.app_id, "ctd-obs-server"); /* the container's host name changes at every start */
+	/* the one id the built-in token may register (any other: 409 app_owned); never saved, never renewed */
+	set_string(&ms.app_id, SV_APP_ID);
 	set_string(&ms.env_profile, env->profile);
 	set_string(&ms.profile_id, env->profile);
 	if (*env->error)
@@ -2805,6 +2808,7 @@ void ms_snapshot_get(struct ms_snapshot *out)
 	out->upgrade_message = copy_or_empty(ms.upgrade_message);
 	out->guest_feeds = ms.guest_feeds;
 	obs_data_addref(out->guest_feeds);
+	out->addresses_seq = ms.addresses_seq;
 	out->seq = ms.seq;
 	pthread_mutex_unlock(&ms.mutex);
 }
