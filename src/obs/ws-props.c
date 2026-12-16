@@ -27,19 +27,22 @@
 #define CTD_IS_DIR(mode) S_ISDIR(mode)
 #endif
 
-/* props-json.h mirrors libobs's enums; a libobs that renumbers them must fail here, not at run time */
-_Static_assert((int)PJ_COLOR_ALPHA == (int)OBS_PROPERTY_COLOR_ALPHA && (int)PJ_GROUP == (int)OBS_PROPERTY_GROUP &&
-		       (int)PJ_FRAME_RATE == (int)OBS_PROPERTY_FRAME_RATE && (int)PJ_BUTTON == (int)OBS_PROPERTY_BUTTON,
-	       "obs_property_type");
-_Static_assert((int)PJ_FORMAT_BOOL == (int)OBS_COMBO_FORMAT_BOOL && (int)PJ_COMBO_RADIO == (int)OBS_COMBO_TYPE_RADIO,
-	       "obs_combo_*");
-_Static_assert((int)PJ_PATH_DIRECTORY == (int)OBS_PATH_DIRECTORY && (int)PJ_TEXT_INFO == (int)OBS_TEXT_INFO &&
-		       (int)PJ_INFO_ERROR == (int)OBS_TEXT_INFO_ERROR &&
-		       (int)PJ_NUMBER_SLIDER == (int)OBS_NUMBER_SLIDER,
-	       "obs_path_type, obs_text_type, obs_number_type");
-_Static_assert((int)PJ_GROUP_CHECKABLE == (int)OBS_GROUP_CHECKABLE && (int)PJ_BUTTON_URL == (int)OBS_BUTTON_URL &&
-		       (int)PJ_ELIST_FILES_AND_URLS == (int)OBS_EDITABLE_LIST_TYPE_FILES_AND_URLS,
-	       "obs_group_type, obs_button_type, obs_editable_list_type");
+/* props-json.h mirrors libobs's enums; a libobs that renumbers them must fail here, not at run time. Each side is
+ * checked against the number (MSVC warns when two enum types are compared, even cast). */
+#define CTD_SAME_ENUM(pj, obs, n) _Static_assert((pj) == (n) && (obs) == (n), #obs)
+CTD_SAME_ENUM(PJ_COLOR_ALPHA, OBS_PROPERTY_COLOR_ALPHA, 13);
+CTD_SAME_ENUM(PJ_GROUP, OBS_PROPERTY_GROUP, 12);
+CTD_SAME_ENUM(PJ_FRAME_RATE, OBS_PROPERTY_FRAME_RATE, 11);
+CTD_SAME_ENUM(PJ_BUTTON, OBS_PROPERTY_BUTTON, 8);
+CTD_SAME_ENUM(PJ_FORMAT_BOOL, OBS_COMBO_FORMAT_BOOL, 4);
+CTD_SAME_ENUM(PJ_COMBO_RADIO, OBS_COMBO_TYPE_RADIO, 3);
+CTD_SAME_ENUM(PJ_PATH_DIRECTORY, OBS_PATH_DIRECTORY, 2);
+CTD_SAME_ENUM(PJ_TEXT_INFO, OBS_TEXT_INFO, 3);
+CTD_SAME_ENUM(PJ_INFO_ERROR, OBS_TEXT_INFO_ERROR, 2);
+CTD_SAME_ENUM(PJ_NUMBER_SLIDER, OBS_NUMBER_SLIDER, 1);
+CTD_SAME_ENUM(PJ_GROUP_CHECKABLE, OBS_GROUP_CHECKABLE, 2);
+CTD_SAME_ENUM(PJ_BUTTON_URL, OBS_BUTTON_URL, 1);
+CTD_SAME_ENUM(PJ_ELIST_FILES_AND_URLS, OBS_EDITABLE_LIST_TYPE_FILES_AND_URLS, 2);
 
 #define DEFAULT_ROOTS "/config:/recordings:/media"
 #define MAX_ENTRIES 2000
