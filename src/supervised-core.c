@@ -627,3 +627,65 @@ void sv_grid_cell(int canvas_w, int canvas_h, size_t index, size_t cells, struct
 	out->w = cell_w;
 	out->h = cell_h;
 }
+
+/* ---- the fresh profile's video ---- */
+
+static bool fv_size(const char *v, int *w, int *h)
+{
+	if (!v || !*v)
+		return false;
+	char *end = NULL;
+	const long a = strtol(v, &end, 10);
+	if (!end || (*end != 'x' && *end != 'X'))
+		return false;
+	const char *rest = end + 1;
+	const long b = strtol(rest, &end, 10);
+	if (end == rest || *end || a < 64 || a > 8192 || b < 64 || b > 8192)
+		return false;
+	*w = (int)a;
+	*h = (int)b;
+	return true;
+}
+
+static bool fv_int(const char *v, long lo, long hi, int *out)
+{
+	if (!v || !*v)
+		return false;
+	char *end = NULL;
+	const long n = strtol(v, &end, 10);
+	if (!end || *end || n < lo || n > hi)
+		return false;
+	*out = (int)n;
+	return true;
+}
+
+void sv_fresh_video_get(sv_getenv_fn get, struct sv_fresh_video *out)
+{
+	static const char *const presets[] = {"ultrafast", "superfast", "veryfast", "faster", "fast", "medium"};
+	memset(out, 0, sizeof(*out));
+	out->landscape_width = SV_LANDSCAPE_WIDTH;
+	out->landscape_height = SV_LANDSCAPE_HEIGHT;
+	out->vertical_width = SV_VERTICAL_WIDTH;
+	out->vertical_height = SV_VERTICAL_HEIGHT;
+	out->fps = SV_FPS;
+	out->landscape_kbps = SV_LANDSCAPE_KBPS;
+	out->vertical_kbps = SV_VERTICAL_KBPS;
+	snprintf(out->x264_preset, sizeof(out->x264_preset), "veryfast");
+	if (!get)
+		return;
+	bool any = false;
+	any |= fv_size(get("CTD_OBS_FRESH_LANDSCAPE"), &out->landscape_width, &out->landscape_height);
+	any |= fv_size(get("CTD_OBS_FRESH_VERTICAL"), &out->vertical_width, &out->vertical_height);
+	any |= fv_int(get("CTD_OBS_FRESH_FPS"), 10, 60, &out->fps);
+	any |= fv_int(get("CTD_OBS_FRESH_LANDSCAPE_KBPS"), 500, 50000, &out->landscape_kbps);
+	any |= fv_int(get("CTD_OBS_FRESH_VERTICAL_KBPS"), 500, 50000, &out->vertical_kbps);
+	const char *p = get("CTD_OBS_FRESH_X264_PRESET");
+	for (size_t i = 0; p && i < sizeof(presets) / sizeof(presets[0]); i++) {
+		if (strcmp(p, presets[i]) == 0) {
+			snprintf(out->x264_preset, sizeof(out->x264_preset), "%s", presets[i]);
+			any = true;
+			break;
+		}
+	}
+	out->from_env = any;
+}
