@@ -42,3 +42,27 @@ Design: the serialiser, the sandbox and the filter matching are pure C in `src/o
 
 - `maskedKeys` and every other array is made of objects (`[{"name": …}]`), because obs-websocket only carries objects inside arrays to and from vendors.
 - Masked secrets read as 8 × U+2022. Sending the mask back unchanged leaves the value alone.
+
+## Update: round 2 and Lucia's sandbox ask
+
+- **#81**
+  - The MSVC C5287 fix is in: each mirrored enum is now checked against a number.
+  - The sandbox moved into pure C (`pj_sandboxed`, using realpath(path, NULL)).
+  - Unit tests now build a real folder tree with symlinks: escapes to a sibling, to a file and to `/`; a link that stays inside; `..`; prefix siblings; relative paths; files still to be saved. Forcing the sandbox to allow everything makes 7 checks fail.
+  - Ubuntu, Windows, clang-format and gersemi are green on the latest commit. macOS was queued.
+- **#82 (stacked on #81)** covers the gaps the lanes reported:
+  - W3: GetInputMono, SetInputMono, InputMonoChanged
+  - W4: Advanced-mode encoder persistence, GetCapabilities, Get/SetGlobalConfig, ResetOutputs (hook)
+  - W6: `replace`, and `null` or `remove` to unset a key
+  - W2: GetSourceCaps, `displayName`, `async`
+  - W8: Get/SetSceneItemOptions, Get/SetSourceDeinterlace, CreateGroup, UngroupSceneItem, GetMissingFiles, GetCurrentLog (redacted), SetSceneIndex and Add/Remove/RenameTransition (hooks)
+  - Ubuntu, Windows and the format checks are green. macOS was queued.
+- **ctd-obs follow-up, now 7 frontend hooks plus a probe:**
+  - `ctd_reset_outputs`
+  - `ctd_scene_set_index`
+  - `ctd_transition_add`, `ctd_transition_remove`, `ctd_transition_rename`
+  - `ctd_scene_collection_rename`, `ctd_scene_collection_remove`
+  - `ctd_frontend_hooks(out string names)`, the probe
+
+  docs/api.md, "Through CTD OBS frontend hooks", has the signatures.
+- **Not done:** remuxing recordings (needs a long-running job with progress events) and the auto-config bandwidth test.
