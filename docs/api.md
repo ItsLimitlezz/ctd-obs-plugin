@@ -211,7 +211,7 @@ Everything here is read-only, and nothing renders until an app asks for a screen
 | The app needs | Use |
 |---|---|
 | The vertical scene list and the scene on vertical program | `GetProgramScenes`: the entry with `"canvas": "vertical"` (`scene`, `sceneUuid`, `scenes`). No entry: CTD OBS has no vertical canvas (stock OBS without Aitum Vertical, or its canvas isn't set up), so hide the vertical tile. |
-| To hear about a switch or a scene added, renamed or removed | `ProgramSceneChanged` with `canvas: "vertical"`. With `previous` it is a switch (a transition counts from its start); without, the list changed or it is a periodic resend: take it as the new state, not as a cut. |
+| To hear about a switch or a scene added, renamed or removed | `ProgramSceneChanged` with `canvas: "vertical"`. With `previous` it is a switch (a transition counts from its start); without, the canvas's scene list changed (a scene added, renamed or removed): take it as the new state, not as a cut. (CTD Relay's `obs.scene` also gets a periodic resend without `previous`.) |
 | A picture of the vertical program, or of one vertical scene | obs-websocket's own **`GetSourceScreenshot`** with **`sourceUuid`** (the scene's `uuid`, or the program's `sceneUuid`) and the same `imageFormat` / `imageWidth` / `imageHeight` as the landscape tiles. The picture is the canvas's own shape (1080×1920 for a 1080×1920 canvas); ask for `imageHeight` only, or both sides at 9:16, so it isn't squashed. |
 | Vertical scenes that keep running between screenshots | `KeepScenesLive` with `{"sceneUuid": …}` entries, in the same call (and the same `clientId`) as the landscape scenes. The limits are shared: 16 per client, **12 kept live at once over all clients and both canvases**. |
 | Whether the vertical canvas is on air | `GetProgramScenes`: the vertical entry's `streaming` and `outputs`; then `OutputStateChanged` with `canvas: "vertical"`. |
@@ -282,7 +282,7 @@ disconnect).
 | `IssueRaised`, `IssueCleared` | an issue is raised, or has been gone for 10 s | `GetIssues`'s fields, plus, for an issue about one source, `onProgram` (it is visible on the program scene) and `scene` (that scene) |
 | `FailoverTriggered` | the plugin switched program away from a dead feed, or back ([failover.md](failover.md)) | `canvas` (`landscape`), `from`, `to`, `source`, `reason` (`signal-lost`, `color-bars`, `image-match`, `frozen-picture`; empty for a return), `mode` (`target`, `list`, `return`), `title` |
 | `SyncStatusChanged` | a sync group member's state changes | `group`, `sourceName`, `state`, `previous`, `lost`, `offsetMs`, `delayMs`, `pendingDelayMs` (only while a new delay waits for Sync all) |
-| `ProgramSceneChanged` | a canvas's program scene changes (within 100 ms; a transition counts from its start) | `canvas`, `scene`, `sceneUuid`, `previous`, `atMs`, `scenes` (the canvas's whole list) |
+| `ProgramSceneChanged` | a canvas's program scene changes (within 100 ms; a transition counts from its start), or its scene list changes (no `previous`) | `canvas`, `scene`, `sceneUuid`, `previous`, `atMs`, `scenes` (the canvas's whole list) |
 | `OutputStateChanged` | a stream or OBS's recording goes live, reconnects or stops (within 1 s) | `output` (`main`, `record`, or the output's name, e.g. `vertical_canvas_stream` for Aitum Vertical's), `canvas` (`landscape`, `vertical`, …; missing if none matched), `state` (`live`, `reconnecting`, `stopped`), `previous`, `error` (why it stopped, when OBS says) |
 
 ```json
