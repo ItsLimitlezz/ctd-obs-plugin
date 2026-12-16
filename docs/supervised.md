@@ -176,7 +176,7 @@ inputs; OBS never streams to platforms.
 
 ## 8. Tests
 
-- `test/supervised` (CI "Supervised Mode Tests", Linux, Windows, macOS): the environment, the token file and its
+- `test/supervised` (CI "Relay Feed Tests", unit job: Linux, Windows, macOS): the environment, the token file and its
   backoff, the managed refusals, the profile choice, Send stream's targets (loopback SRT only, never RTMP), the
   default-collection plan (feeds → scenes; never the program feeds) and the grid.
 - `test/relay-feed`: `rf_use_srt`, `rf_srt_split`.

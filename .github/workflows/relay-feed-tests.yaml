@@ -8,6 +8,7 @@ on:
       - src/multistream.*
       - src/supervised-core.*
       - test/relay-feed/**
+      - test/supervised/**
       - .github/workflows/relay-feed-tests.yaml
   push:
     branches: [main]
@@ -18,6 +19,7 @@ on:
       - src/multistream.*
       - src/supervised-core.*
       - test/relay-feed/**
+      - test/supervised/**
   workflow_dispatch:
 permissions:
   contents: read
@@ -38,6 +40,13 @@ jobs:
           cmake -S test/relay-feed -B build-relay-feed-tests -DCMAKE_BUILD_TYPE=Debug
           cmake --build build-relay-feed-tests --config Debug
           ctest --test-dir build-relay-feed-tests -C Debug --output-on-failure
+
+      - name: Build and run the supervised mode rules tests (Relay Pro Max) 🧪
+        shell: bash
+        run: |
+          cmake -S test/supervised -B build-supervised-tests -DCMAKE_BUILD_TYPE=Debug
+          cmake --build build-supervised-tests --config Debug
+          ctest --test-dir build-supervised-tests -C Debug --output-on-failure
 
   e2e:
     name: Relay feed player, end to end (ubuntu-24.04) 📺
