@@ -260,3 +260,54 @@ bool rf_is_feedback(const char *feed_profile_id, const struct rf_feed *feed, con
 		return strcmp(canvas, "vertical") == 0;
 	return false;
 }
+
+bool rf_use_rtsp(bool has_rtsp, unsigned failures)
+{
+	if (!has_rtsp)
+		return false;
+	if (failures < RF_RTSP_TRIES)
+		return true;
+	return (failures - RF_RTSP_TRIES) % 2 == 1;
+}
+
+bool rf_rtsp_check(const char *rtsp_read_url, char *shown, size_t shown_size)
+{
+	if (shown && shown_size)
+		shown[0] = '\0';
+	static const char scheme[] = "rtsp://";
+	if (!rtsp_read_url || strncmp(rtsp_read_url, scheme, sizeof(scheme) - 1) != 0 || strlen(rtsp_read_url) >= 1024)
+		return false;
+	for (const char *c = rtsp_read_url; *c; c++)
+		if ((unsigned char)*c <= 0x20 || *c == 0x7f || *c == '#' || *c == '\\')
+			return false;
+	const char *authority = rtsp_read_url + sizeof(scheme) - 1;
+	const size_t auth_len = strcspn(authority, "/?");
+	if (authority[auth_len] != '/')
+		return false; /* a path is needed */
+	const char *host = authority;
+	const char *at = memchr(authority, '@', auth_len);
+	if (at) {
+		if (memchr(at + 1, '@', (size_t)(authority + auth_len - at - 1)))
+			return false;
+		host = at + 1;
+	}
+	const char *host_end = authority + auth_len;
+	const char *port = NULL;
+	if (strncmp(host, "[::1]", 5) == 0) {
+		port = host + 5;
+	} else if (strncmp(host, "127.0.0.1", 9) == 0) {
+		port = host + 9;
+	} else {
+		return false;
+	}
+	if (port < host_end) {
+		if (*port != ':' || port + 1 == host_end)
+			return false;
+		for (const char *c = port + 1; c < host_end; c++)
+			if (*c < '0' || *c > '9')
+				return false;
+	}
+	if (shown && shown_size)
+		snprintf(shown, shown_size, "%s%s", scheme, host);
+	return true;
+}

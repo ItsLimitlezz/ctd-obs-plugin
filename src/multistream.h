@@ -75,12 +75,15 @@ enum ms_upgrade {
 
 struct ms_snapshot {
 	enum ms_link link;
-	char *message;              /* one line for the dock, e.g. "Connected" or "Can't reach nas.local:30080" */
-	char *server;               /* the address as the user typed it */
-	char *pairing_code;         /* while pairing */
-	char *approve_url;          /* while pairing */
-	char *profile_id;           /* the chosen profile, or empty */
-	bool profile_locked;        /* the token is limited to one profile: no choosing */
+	char *message;       /* one line for the dock, e.g. "Connected" or "Can't reach nas.local:30080" */
+	char *server;        /* the address as the user typed it */
+	char *pairing_code;  /* while pairing */
+	char *approve_url;   /* while pairing */
+	char *profile_id;    /* the chosen profile, or empty */
+	bool profile_locked; /* the token is limited to one profile: no choosing */
+	/* Supervised mode (CTD_OBS_SUPERVISED=1, docs/supervised.md): Relay Pro gave the address and the token; nothing
+	 * here can pair, disconnect, change the address or the profile */
+	bool managed;
 	bool events_live;           /* the event stream is connected */
 	obs_data_array_t *profiles; /* GET /profiles items, kept current by profile.status / profiles.changed */
 	obs_data_t *status;         /* GET /status for the chosen profile, kept current by the events */
@@ -160,6 +163,15 @@ bool ms_api_access(char **api_base, char **token, char **profile_id);
 /* Goes up whenever the token or its scopes change (connected, paired again, an upgrade approved): a cheap check for
  * callers that keep their own connection, such as the CTD Relay Feed source's player. */
 long ms_access_generation(void);
+
+/* Supervised mode: the connection is Relay Pro's (docs/supervised.md). Fixed for OBS's whole run. */
+bool ms_managed(void);
+
+/* The feed's rtspReadUrl in Relay's listing, when Relay Pro's media lane offers one (docs/relay-feed.md): feed is
+ * "landscape", "vertical" or "guest/<slot>". Extra feeds come from GET /profiles/{id}/guest-feeds (every profile), the
+ * main feeds from GET /status (the chosen profile only). Only rtsp:// to 127.0.0.1 or [::1]. NULL when there is none
+ * (bfree it otherwise). It holds a read password: never log it. */
+char *ms_feed_rtsp_read_url(const char *profile_id, const char *feed);
 
 /* API v1.18 (§9.3.1): asks CTD Relay to add scopes (comma-separated, e.g. "feeds:watch") to the token this OBS holds,
  * with reason shown to whoever approves (may be NULL). No new code, no new token: once approved, the same token works

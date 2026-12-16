@@ -253,6 +253,24 @@ static void build_urls(struct ctd_engine *e, char *url, size_t size, char *strea
 		 *e->read_user ? ":<login>" : "", *e->passphrase ? " (encrypted)" : "");
 }
 
+/* What of an open_url address may reach the log: the address without its user info ("rtsp://user:pass@host/x" →
+ * "rtsp://host/x"); CTD Relay's rtspReadUrl carries a read password there. */
+static void url_without_userinfo(const char *url, char *out, size_t size)
+{
+	const char *scheme_end = strstr(url, "://");
+	const char *authority = scheme_end ? scheme_end + 3 : url;
+	const size_t auth_len = strcspn(authority, "/?#");
+	const char *at = NULL;
+	for (const char *c = authority; c < authority + auth_len; c++)
+		if (*c == '@')
+			at = c;
+	if (!at) {
+		snprintf(out, size, "%s", url);
+		return;
+	}
+	snprintf(out, size, "%.*s%s", (int)(authority - url), url, at + 1);
+}
+
 #ifdef __GNUC__
 __attribute__((format(printf, 3, 4)))
 #endif
@@ -1459,7 +1477,7 @@ static const char *discontinuity(struct timeline *timeline, const AVPacket *pack
  * Everything allocated here is freed here.
  */
 static bool run_session(struct ctd_engine *e, const char *url, const char *streamid, const char *http_headers,
-			const char *shown_url, bool log_failures)
+			bool rtsp, const char *shown_url, bool log_failures)
 {
 	AVFormatContext *format = avformat_alloc_context();
 	AVCodecContext *vdec = NULL, *adec = NULL;
@@ -1508,6 +1526,11 @@ static bool run_session(struct ctd_engine *e, const char *url, const char *strea
 		av_dict_set(&options, "seg_max_retry", "2", 0);
 		/* fMP4 parts name their codecs in the init segment; one segment (1 s) is enough to find the rest */
 		av_dict_set(&options, "probesize", "2000000", 0);
+	} else if (rtsp) {
+		/* RTSP from CTD Relay's media lane (open_url, rtspReadUrl): interleaved over the one TCP connection, never
+		 * UDP; a silent server ends the session like a stalled read */
+		av_dict_set(&options, "rtsp_transport", "tcp", 0);
+		av_dict_set(&options, "timeout", "5000000", 0); /* microseconds */
 	} else {
 		/* the srt protocol's own options: kept out of the URL (see build_urls) */
 		av_dict_set(&options, "streamid", streamid, 0);
@@ -1838,7 +1861,7 @@ void ctd_engine_run(struct ctd_engine *e)
 							  sizeof(headers), &asked_ms) ||
 					  !*url;
 				wait_ms = asked_ms < 100 ? 100 : asked_ms > 60000 ? 60000 : asked_ms;
-				snprintf(shown, sizeof(shown), "%s", url);
+				url_without_userinfo(url, shown, sizeof(shown)); /* never a password in the log */
 			} else {
 				build_urls(e, url, sizeof(url), streamid, sizeof(streamid), shown, sizeof(shown));
 			}
@@ -1847,9 +1870,12 @@ void ctd_engine_run(struct ctd_engine *e)
 			const unsigned per_minute =
 				e->reconnect_s > 0 && e->reconnect_s < 60 ? 60u / (unsigned)e->reconnect_s : 1u;
 			const bool log_failure = failures % per_minute == 0;
-			const bool connected =
-				!skipped &&
-				run_session(e, url, streamid, e->cb.open_url ? headers : NULL, shown, log_failure);
+			/* open_url gave an RTSP address (CTD Relay's rtspReadUrl) rather than HLS: no HTTP headers then */
+			const bool rtsp = e->cb.open_url && !skipped && strncmp(url, "rtsp://", 7) == 0;
+			const char *session_headers = e->cb.open_url && !rtsp ? headers : NULL;
+			const bool connected = !skipped &&
+					       run_session(e, url, streamid, session_headers, rtsp, shown, log_failure);
+			memset(url, 0, sizeof(url));           /* an rtspReadUrl holds a password */
 			memset(streamid, 0, sizeof(streamid)); /* it may hold a password */
 			memset(headers, 0, sizeof(headers));   /* and this a token */
 			failures = connected ? 0 : failures + 1;

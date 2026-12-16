@@ -4,9 +4,13 @@
  *   video=<frames> audio=<frames> early_max_ms=<how far ahead of its time a picture was handed out, at most>
  *   size=<w>x<h> state=<last engine state> attempts=<open_url calls>
  * Exit 0 when it played (video and audio frames arrived), 1 otherwise.
+ *
+ * An rtsp:// URL (a Relay rtspReadUrl, supervised-e2e.sh) is checked with rf_rtsp_check as the CTD Relay Feed source
+ * does and read over RTSP/TCP, its password in the URL's user info (TOKEN is ignored then).
  */
 
 #include "engine.h"
+#include "relay-feed-core.h"
 
 #include <libavutil/log.h>
 
@@ -67,6 +71,13 @@ static bool on_open_url(void *opaque, unsigned failures, char *url, size_t url_s
 	(void)opaque;
 	(void)failures;
 	attempts++;
+	if (strncmp(url_arg, "rtsp://", 7) == 0) {
+		if (!rf_rtsp_check(url_arg, NULL, 0))
+			return false;
+		snprintf(url, url_size, "%s", url_arg);
+		headers[0] = '\0';
+		return true;
+	}
 	snprintf(url, url_size, "%s", url_arg);
 	snprintf(headers, headers_size, "Authorization: Bearer %s\r\n", token_arg);
 	*wait_ms = 500;

@@ -20,6 +20,27 @@ dock. Pick the profile and the feed. It plays about 3 seconds behind the sender.
 | Pacing | An HLS segment decodes in a burst. OBS's async video queue holds at most 30 frames and drops them all past that, so pictures and sound go through the engine's delay queue (`pace`), which hands each one out at most 150 ms before its time. The queue is capped at 256 MB. |
 | Threads | One worker thread per source for its whole life. `show` and `hide` come on OBS's graphics thread and only set a flag and wake or stop the player; nothing there waits for a thread. Properties and the dock run on the UI thread and never call the network. |
 
+## RTSP when Relay offers it
+
+Relay Pro's media lane may offer a feed over RTSP as well: an optional **`rtspReadUrl`** on the feed object of its
+listing (`GET /profiles/{id}/guest-feeds` for extra feeds, `GET /status` `feeds[]` for the profile's own), on the
+internal link only, with the built-in token only. A supervised CTD OBS then reads cameras from MediaMTX over
+loopback RTSP/TCP, about a second sooner than HLS (docs/supervised.md). Field and form agreed with Relay Pro (Lester,
+2026-12-16); a Relay that doesn't send it changes nothing.
+
+| | |
+| --- | --- |
+| Form | `rtsp://ctdobs:<password>@127.0.0.1:8554/<path>`: read only, one password per path, served on loopback only. |
+| Accepted | `rtsp://` only, host exactly `127.0.0.1` or `[::1]`, optional port, a path; nothing else (`rf_rtsp_check`). Anything else is ignored and the source stays on HLS. Not SRT: srtla_rec makes remote SRT senders look like 127.0.0.1, so SRT "on loopback" proves nothing. |
+| How it plays | Through the same engine (its open_url mode), FFmpeg's RTSP demuxer with `rtsp_transport=tcp` (never UDP) and a 5 s socket timeout. The password travels in the URL's user info, which the engine strips from anything it logs. Pacing, decoders, audio repair, the card and sync groups are the same as for HLS. |
+| When | Each attempt (`rf_use_rtsp`): RTSP for the first 3 attempts in a row; after that HLS and RTSP take turns, so an HLS attempt (with its probe) can still say why a feed doesn't play (offline, no permission). A session that played starts again with RTSP. |
+| Fallback | HLS, exactly as above, whenever there is no acceptable `rtspReadUrl` or it's HLS's turn. |
+| Secrets | The address carries a read password: never logged, shown, saved in the source's settings or put in a scene collection. Read from the client's listing at every attempt. |
+| Events | A `guest.feed.status` event without `rtspReadUrl` keeps the listing's until the next listing (every minute). |
+
+The log says which transport a source plays over ("playing over RTSP/TCP (Relay's rtspReadUrl)" / "playing over
+HLS").
+
 ## When it can't play
 
 The picture shows a card (the CTD brand, like the CTD Live source's) with what is wrong, over the feed's name. The
@@ -62,8 +83,8 @@ never loop.
 
 ## Limits (v1)
 
-- About 3 s behind, not the ~2 s an LL-HLS player gets: FFmpeg's `hls` demuxer reads whole segments, not LL-HLS parts.
-  A lower-latency read path (SRT) is Relay's §18.7, later.
+- Over HLS, about 3 s behind, not the ~2 s an LL-HLS player gets: FFmpeg's `hls` demuxer reads whole segments, not
+  LL-HLS parts. The lower-latency path is RTSP, where Relay offers `rtspReadUrl` (above).
 - One source per feed: every source is a player on Relay. "Add as source" reuses an existing source for the same feed.
   Add the same source to several scenes, don't make a second one.
 - An extra feed of a profile other than the one this OBS sends to is listed from a refresh every minute (that
@@ -71,6 +92,11 @@ never loop.
   The source itself plays as soon as the feed starts.
 
 ## Checking it without OBS
+
+`test/relay-feed/e2e/supervised-e2e.sh` checks the RTSP path: the `rtspReadUrl` from a Relay stand-in's listing,
+checked, then played by the engine over RTSP/TCP from MediaMTX with that path's read password (pictures, sound; a
+wrong password plays nothing; no password in the log).
+
 
 `test/relay-feed/e2e/hls-e2e.sh` (Linux, CI job "Relay feed player, end to end") makes live fMP4 HLS with ffmpeg,
 serves it through a stand-in for Relay's routes that refuses any request without the token, and checks:
