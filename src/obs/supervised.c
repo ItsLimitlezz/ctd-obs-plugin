@@ -1302,9 +1302,11 @@ static void profile_run(struct ui_job *base)
 				 scene_count, first_items, inputs.count, inputs.count ? ": " : "",
 				 inputs.names.array ? inputs.names.array : "");
 		else
-			snprintf(job->result, sizeof(job->result),
-				 "kept: an existing profile is never changed (output mode %s, video bitrate %lld kb/s%s)",
-				 mode && *mode ? mode : "Simple", kbps, server && *server ? ", a CTD Relay server saved" : "");
+			snprintf(
+				job->result, sizeof(job->result),
+				"kept: an existing profile is never changed (output mode %s, video bitrate %lld kb/s%s)",
+				mode && *mode ? mode : "Simple", kbps,
+				server && *server ? ", a CTD Relay server saved" : "");
 		dstr_free(&inputs.names);
 		return;
 	}

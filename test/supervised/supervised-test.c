@@ -503,7 +503,6 @@ static void test_profile(void)
 	      SV_VERTICAL_HEIGHT == 1280 && SV_FPS == 30 && SV_LANDSCAPE_KBPS == 4500 && SV_VERTICAL_KBPS == 3500);
 }
 
-
 static void test_fresh_video(void)
 {
 	struct sv_fresh_video v;
