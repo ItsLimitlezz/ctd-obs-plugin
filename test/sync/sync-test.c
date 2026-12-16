@@ -85,6 +85,52 @@ static void test_tc_text(void)
 	CHECK(tc.hours == 5 && tc.frames == 8);
 }
 
+static void test_tc_rate(void)
+{
+	struct tc_rate r;
+	/* before the frame numbers wrap: the stream's rate, unless the measured rate says it's wrong */
+	tc_rate_reset(&r);
+	CHECK(fabs(tc_rate_update(&r, 3, false, 25, 0) - 25) < 1e-9);
+	tc_rate_reset(&r);
+	CHECK(fabs(tc_rate_update(&r, 3, false, 50, 25.1) - 25) < 1e-9); /* the probe said double */
+	tc_rate_reset(&r);
+	CHECK(fabs(tc_rate_update(&r, 3, false, 0, 24.9) - 25) < 1e-9); /* the probe said nothing */
+	tc_rate_reset(&r);
+	CHECK(tc_rate_update(&r, 3, false, 0, 0) == 0);
+	CHECK(fabs(tc_rate_update(&r, 4, false, 29.97, 29.9) - 29.97) < 1e-9);
+	/* once wrapped: the frame numbers decide, whatever the probe said */
+	tc_rate_reset(&r);
+	double fps = 0;
+	for (int f = 10; f < 25; f++)
+		fps = tc_rate_update(&r, f, false, 0, 0);
+	fps = tc_rate_update(&r, 0, false, 50, 0);
+	CHECK(fabs(fps - 25) < 1e-9);
+	tc_rate_reset(&r);
+	for (int f = 0; f < 30; f++)
+		tc_rate_update(&r, f, true, 0, 0);
+	CHECK(fabs(tc_rate_update(&r, 2, true, 0, 0) - 29.97) < 0.001); /* drop frame starts at :02 */
+	tc_rate_reset(&r);
+	for (int f = 0; f < 30; f++)
+		tc_rate_update(&r, f, false, 30, 0);
+	CHECK(fabs(tc_rate_update(&r, 0, false, 30, 0) - 30) < 1e-9);
+	tc_rate_reset(&r);
+	for (int f = 0; f < 30; f++)
+		tc_rate_update(&r, f, false, 29.97, 0);
+	CHECK(fabs(tc_rate_update(&r, 0, false, 29.97, 0) - 29.97) < 0.001); /* non-drop 29.97 */
+	tc_rate_reset(&r);
+	for (int f = 0; f < 60; f++)
+		tc_rate_update(&r, f, false, 0, 0);
+	CHECK(fabs(tc_rate_update(&r, 0, false, 0, 0) - 60) < 1e-9);
+	tc_rate_reset(&r);
+	for (int f = 0; f < 24; f++)
+		tc_rate_update(&r, f, false, 23.976, 0);
+	CHECK(fabs(tc_rate_update(&r, 0, false, 23.976, 0) - 23.976) < 0.001);
+	tc_rate_reset(&r);
+	for (int f = 0; f < 50; f++)
+		tc_rate_update(&r, f, false, 25, 0);
+	CHECK(fabs(tc_rate_update(&r, 0, false, 25, 0) - 50) < 1e-9);
+}
+
 /* ------------------------------------------------------------------------------------------- hold while live --- */
 
 static void test_hold(void)
@@ -348,6 +394,7 @@ static void test_input_now(void)
 int main(void)
 {
 	test_tc_text();
+	test_tc_rate();
 	test_hold();
 	test_time_of_day();
 	test_local_delay();

@@ -60,3 +60,66 @@ bool tc_text_from_user_data(const unsigned char *payload, size_t size, struct tc
 		return false;
 	return tc_text_find(payload + TC_TEXT_UUID_BYTES, size - TC_TEXT_UUID_BYTES, out);
 }
+
+/* ------------------------------------------------------------------------------------------- frame rate --- */
+
+static const double standard_rates[] = {23.976, 24, 25, 29.97, 30, 47.952, 48, 50, 59.94, 60};
+
+static double absd(double x)
+{
+	return x < 0 ? -x : x;
+}
+
+/* the nearest standard rate, when it is within 1% of fps; else 0 */
+static double snap_rate(double fps)
+{
+	if (!(fps > 1))
+		return 0;
+	double best = 0;
+	for (size_t i = 0; i < sizeof(standard_rates) / sizeof(standard_rates[0]); i++)
+		if (absd(fps - standard_rates[i]) <= standard_rates[i] * 0.01 &&
+		    (!best || absd(fps - standard_rates[i]) < absd(fps - best)))
+			best = standard_rates[i];
+	return best;
+}
+
+void tc_rate_reset(struct tc_rate *r)
+{
+	r->max_frame = 0;
+	r->last_frame = -1;
+	r->wrapped = false;
+}
+
+double tc_rate_update(struct tc_rate *r, int frames, bool drop_frame, double nominal, double measured)
+{
+	if (frames >= 0 && frames < 60) {
+		if (r->last_frame >= 0 && frames < r->last_frame)
+			r->wrapped = true; /* a new second began */
+		if (frames > r->max_frame)
+			r->max_frame = frames;
+		r->last_frame = frames;
+	}
+	const double from_stream = snap_rate(nominal);
+	if (r->wrapped) {
+		static const int bases[] = {24, 25, 30, 48, 50, 60};
+		const int seen = r->max_frame + 1;
+		int base = 60;
+		for (size_t i = 0; i < sizeof(bases) / sizeof(bases[0]); i++) {
+			if (seen <= bases[i]) {
+				base = bases[i];
+				break;
+			}
+		}
+		const double fractional = base * 1000.0 / 1001.0;
+		const bool stream_fractional = from_stream && absd(from_stream - fractional) < 0.01;
+		if ((base == 30 || base == 60) && (drop_frame || stream_fractional))
+			return fractional; /* 29.97, 59.94 */
+		if ((base == 24 || base == 48) && stream_fractional)
+			return fractional; /* 23.976, 47.952 (no drop frame at these rates) */
+		return base;
+	}
+	const double from_measure = snap_rate(measured);
+	if (from_stream && from_measure && absd(from_stream - from_measure) > from_measure * 0.05)
+		return from_measure; /* the probe got it wrong (often double) */
+	return from_stream ? from_stream : from_measure;
+}

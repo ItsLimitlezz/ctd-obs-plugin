@@ -9,7 +9,7 @@
 #   PUBLISH_SEI_TC  sei-tc's options (e.g. "--fps 25 --time-of-day --offset-ms 180"): every picture carries its
 #                 timecode as text in an SEI user data unregistered message (F6, T22, T23). No B-frames (sei-tc counts
 #                 pictures in the order they come), and the frame rate is sei-tc's --fps
-#   PUBLISH_SEI_GOP  the SEI feeds' keyframe interval in frames (default 0.4 s; see below)
+#   PUBLISH_SEI_GOP  the SEI feeds' keyframe interval in frames (default 2 s)
 #   PUBLISH_AUDIO_KBPS  the AAC bitrate (default 128)
 #   PUBLISH_AUDIO_OFFSET  seconds the beep comes after the flash (T21 uses 0.2)
 #   PUBLISH_FORMAT  the output format (default mpegts; rtsp for an FFmpeg built without SRT)
@@ -34,13 +34,13 @@ beep="aevalsrc='if(lt(mod(t\,1)\,0.05)\,sin(2*PI*1000*t)\,0)':s=48000:c=stereo"
 if [ -n "${PUBLISH_SEI_TC:-}" ]; then
   # H.264 out as Annex-B, the SEI put in front of each picture, then muxed (copied) with the beep and published. The
   # second ffmpeg probes as little as it can, so it starts as soon as the first picture is there.
-  # A keyframe (with its SPS) every 0.4 s: the engine reads the SEI timecode's frame rate from the stream's, which
-  # FFmpeg only finds when an SPS comes within the engine's first 0.5 s of probing. With 1 or 2 s between keyframes a
-  # reader that joins just after one gets 0 (or twice the rate) about half the time.
+  # A keyframe every 2 s, like a real camera: the engine learns the SEI timecode's frame rate from its frame numbers
+  # (src/engine/tc-text.c tc_rate_update), not only from FFmpeg's short probe, which gets 0 or twice the rate when the
+  # reader joins just after a keyframe.
   sei_fps=$(echo " $PUBLISH_SEI_TC " | sed -n 's/.* --fps \([0-9.]*\) .*/\1/p')
   sei_fps="${sei_fps:-30}"
   video="testsrc2=size=${size}:rate=${sei_fps},drawbox=c=white:t=fill:enable='lt(mod(t\,1)\,1/${sei_fps})'"
-  gop="${PUBLISH_SEI_GOP:-$(awk "BEGIN { print int($sei_fps * 0.4 + 0.5) }")}"
+  gop="${PUBLISH_SEI_GOP:-$(awk "BEGIN { print int($sei_fps * 2 + 0.5) }")}"
   # shellcheck disable=SC2086 # the options are meant to split
   ffmpeg -hide_banner -loglevel warning -re -f lavfi -i "$video" \
     -c:v libx264 -preset veryfast -bf 0 -g "$gop" -b:v 3M -pix_fmt yuv420p -f h264 pipe:1 |
