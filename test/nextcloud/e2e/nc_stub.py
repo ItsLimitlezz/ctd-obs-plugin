@@ -9,7 +9,10 @@ OC-Total-Length must match). Files live in memory.
 Test controls (no auth): GET /test/state (JSON), POST /test/fail-chunk?n=<k> (the k-th chunk PUT from now is cut off
 halfway), POST /test/corrupt?path=<files path> (flips one byte of a stored file), POST /test/evil-login (the next
 login flow points its poll endpoint at another host), POST /test/evil-poll-server (the next granted poll names another
-server), POST /test/slow-move?s=<seconds> (the next assembly is done at once, but answered only after that long).
+server), POST /test/slow-move?s=<seconds> (the next assembly is done at once, but answered only after that long),
+POST /test/stall-chunk?n=<k>&s=<seconds> (the k-th chunk PUT from now reads nothing for that long; a client that hung
+up meanwhile leaves no chunk), POST /test/app-password (a new app password, as a finished sign-in would get, with the
+login name and user id: for tests that start signed in).
 
 Usage: nc_stub.py <port>
 """
@@ -39,6 +42,8 @@ state = {
     "requests": [],  # [method, path, had_auth]
     "chunk_puts": {},  # "id/name" -> count
     "fail_chunk_in": 0,
+    "stall_chunk_in": 0,
+    "stall_chunk_s": 0,
     "evil_login": False,
     "evil_poll_server": False,
     "slow_move_s": 0,
@@ -167,6 +172,15 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/test/slow-move":
                 state["slow_move_s"] = float(q["s"][0])
                 return self.send(200)
+            if path == "/test/stall-chunk":
+                state["stall_chunk_in"] = int(q["n"][0])
+                state["stall_chunk_s"] = float(q["s"][0])
+                return self.send(200)
+            if path == "/test/app-password":
+                pw = secrets.token_urlsafe(48)
+                state["passwords"].add(pw)
+                return self.send(200, json.dumps({"login": LOGIN, "user": USER_ID, "password": pw}),
+                                 "application/json")
         return self.send(404)
 
     # ---- login flow v2 -----------------------------------------------------------------------------------------
@@ -283,6 +297,23 @@ class Handler(BaseHTTPRequestHandler):
             etag = state["etags"][p] = secrets.token_hex(8)
         return self.send(204 if existed else 201, headers={"ETag": '"%s"' % etag, "OC-ETag": '"%s"' % etag})
 
+    def store_chunk(self, upload_id, name, dest, data):
+        with lock:
+            up = state["uploads"].get(upload_id)
+            if not up:
+                return self.send(404)
+            return self.store_chunk_locked(up, upload_id, name, dest, data)
+
+    def store_chunk_locked(self, up, upload_id, name, dest, data):
+        if dest != up["dest"]:
+            return self.send(400, "Destination differs")
+        if not re.fullmatch(r"\d{1,5}", name) or not 1 <= int(name) <= 10000:
+            return self.send(400, "bad chunk name")
+        up["chunks"][name] = data
+        key = upload_id + "/" + name
+        state["chunk_puts"][key] = state["chunk_puts"].get(key, 0) + 1
+        return self.send(201)
+
     def uploads(self, p):
         cmd = self.command
         upload_id, _, name = p.partition("/")
@@ -299,6 +330,23 @@ class Handler(BaseHTTPRequestHandler):
                 self.close_connection = True
                 self.connection.shutdown(2)  # the network went away halfway through the chunk
                 return
+            with lock:
+                stall = 0
+                if state["stall_chunk_in"] > 0:
+                    state["stall_chunk_in"] -= 1
+                    if state["stall_chunk_in"] == 0:
+                        stall = state["stall_chunk_s"]
+            if stall:
+                time.sleep(stall)  # a very slow link: the client is in the middle of sending this chunk
+                n = int(self.headers.get("Content-Length") or 0)
+                try:
+                    data = self.rfile.read(n)
+                except OSError:
+                    data = b""
+                if len(data) != n:
+                    self.close_connection = True  # the client hung up: like Nextcloud, keep no partial chunk
+                    return
+                return self.store_chunk(upload_id, name, dest, data)
         data = self.body()
         with lock:
             up = state["uploads"].get(upload_id)
@@ -318,14 +366,7 @@ class Handler(BaseHTTPRequestHandler):
                     items += [(base + k, False, len(v)) for k, v in sorted(up["chunks"].items())]
                 return self.multistatus(items)
             if cmd == "PUT" and name:
-                if dest != up["dest"]:
-                    return self.send(400, "Destination differs")
-                if not re.fullmatch(r"\d{1,5}", name) or not 1 <= int(name) <= 10000:
-                    return self.send(400, "bad chunk name")
-                up["chunks"][name] = data
-                key = upload_id + "/" + name
-                state["chunk_puts"][key] = state["chunk_puts"].get(key, 0) + 1
-                return self.send(201)
+                return self.store_chunk_locked(up, upload_id, name, dest, data)
             if cmd == "MOVE" and name == ".file":
                 if dest != up["dest"]:
                     return self.send(400, "Destination differs")

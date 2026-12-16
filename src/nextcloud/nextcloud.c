@@ -85,7 +85,10 @@ static struct {
 	/* recording files (the frontend's last recording path, followed across split files) */
 	char *rec_current;
 	char *rec_profile;
-	obs_output_t *rec_output;
+	/* Weak: a strong reference would keep the recording output alive after OBS lets go of it on quit, and releasing
+	 * it in nextcloud_shutdown (module unload, after obs_shutdown stopped the video) would destroy a recording that
+	 * can no longer finish stopping: obs_output_destroy waits for it forever. */
+	obs_weak_output_t *rec_output;
 
 	/* is anything streaming? (checked at most once a second) */
 	bool live;
@@ -446,25 +449,38 @@ static void on_file_changed(void *data, calldata_t *cd)
 	free(profile);
 }
 
+/* Stops listening to a recording output's split files. An output already destroyed took its signals with it. */
+static void stop_following(obs_weak_output_t *weak)
+{
+	if (!weak)
+		return;
+	obs_output_t *out = obs_weak_output_get_output(weak);
+	if (out) {
+		signal_handler_disconnect(obs_output_get_signal_handler(out), "file_changed", on_file_changed, NULL);
+		obs_output_release(out); /* whoever kept it alive still holds it */
+	}
+	obs_weak_output_release(weak);
+}
+
 static void recording_started(void)
 {
 	char *path = obs_frontend_get_last_recording();
 	char *profile = obs_frontend_get_current_profile();
 	obs_output_t *out = obs_frontend_get_recording_output();
+	obs_weak_output_t *weak = out ? obs_output_get_weak_output(out) : NULL;
 	pthread_mutex_lock(&nc.lock);
 	free(nc.rec_current);
 	free(nc.rec_profile);
 	nc.rec_current = path ? strdup(path) : NULL;
 	nc.rec_profile = profile ? strdup(profile) : NULL;
-	obs_output_t *old = nc.rec_output;
-	nc.rec_output = out;
+	obs_weak_output_t *old = nc.rec_output;
+	nc.rec_output = weak;
 	pthread_mutex_unlock(&nc.lock);
-	if (old) {
-		signal_handler_disconnect(obs_output_get_signal_handler(old), "file_changed", on_file_changed, NULL);
-		obs_output_release(old);
-	}
-	if (out)
+	stop_following(old);
+	if (out) {
 		signal_handler_connect(obs_output_get_signal_handler(out), "file_changed", on_file_changed, NULL);
+		obs_output_release(out); /* the frontend still holds it: never the last reference */
+	}
 	bfree(path);
 	bfree(profile);
 }
@@ -472,13 +488,10 @@ static void recording_started(void)
 static void disconnect_recording(void)
 {
 	pthread_mutex_lock(&nc.lock);
-	obs_output_t *out = nc.rec_output;
+	obs_weak_output_t *weak = nc.rec_output;
 	nc.rec_output = NULL;
 	pthread_mutex_unlock(&nc.lock);
-	if (out) {
-		signal_handler_disconnect(obs_output_get_signal_handler(out), "file_changed", on_file_changed, NULL);
-		obs_output_release(out);
-	}
+	stop_following(weak);
 }
 
 static void recording_stopped(void)
@@ -1703,21 +1716,27 @@ void nextcloud_init(void)
 	     nc.n, nc.revoke_login[0] ? ", a sign-out to finish" : "");
 }
 
+/* Called from obs_module_unload, on quit: after OBS stopped its video, possibly with a recording still running.
+ * Bounded: the stop flag makes every transfer's interrupt (polled at least once a second) and a hash in progress
+ * give up, the wake ends any wait, and the worker saves the step it was on as unfinished; the queue file then lets the
+ * next start resume it. Nothing here waits for the UI thread or for an output to stop. */
 void nextcloud_shutdown(void)
 {
 	/* nothing new comes in from here on */
 	obs_frontend_remove_event_callback(frontend_event, NULL);
-	disconnect_recording();
 	pthread_mutex_lock(&nc.lock);
 	nc.notify = NULL;
 	pthread_mutex_unlock(&nc.lock);
 
+	const int64_t t0 = now_ms();
 	nc.stop = true;
 	if (nc.wake)
 		os_event_signal(nc.wake);
 	if (nc.thread_started)
 		pthread_join(nc.thread, NULL);
 	nc.thread_started = false;
+	disconnect_recording(); /* a split file reported meanwhile is still saved below */
+	blog(LOG_INFO, "[CTD] nextcloud: stopped in %lld ms", (long long)(now_ms() - t0));
 
 	persist(true, true);
 

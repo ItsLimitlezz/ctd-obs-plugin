@@ -47,3 +47,19 @@ jobs:
 
       - name: Sign in, upload (cut off, resumed), check twice, revoke, against a Nextcloud stand-in ☁️
         run: test/nextcloud/e2e/nc-e2e.sh
+
+  quitting:
+    name: Nextcloud uploads, quitting while recording (ubuntu-24.04) ⏏️
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install libobs, libcurl and a virtual screen 📦
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libobs-dev libcurl4-openssl-dev xvfb xauth \
+            libgl1-mesa-dri libegl-mesa0
+
+      - name: Quit mid-upload while recording (returns within 3 s, the file stays queued), then resume ⏏️
+        run: test/nextcloud/shutdown/nc-shutdown-test.sh
