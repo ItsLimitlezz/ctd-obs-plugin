@@ -20,9 +20,9 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: macos-26 # Apple Silicon: VideoToolbox, pictures read in place (F8)
-            expect: --expect-gpu
-          - os: macos-15-intel
+          # Apple Silicon only: CTD OBS ships for Apple Silicon on macOS, and Homebrew no longer has ready-built
+          # packages for Intel Macs (its FFmpeg would build from source)
+          - os: macos-26 # VideoToolbox, pictures read in place (F8)
             expect: --expect-gpu
           - os: ubuntu-24.04 # no GPU on the runner: software, and hw_decode_map always says no
             expect: ''

@@ -61,7 +61,7 @@ macOS". This spec covers the CTD plugin (this repository) and CTD OBS itself (`c
 ## Tests
 
 - `test/hw-decode/` (`ctd-hw-decode-tests`, workflow `hw-decode-tests.yaml`): decodes an 8-bit H.264 1080p clip and a
-  10-bit HEVC clip at an odd size with `src/engine/hw-decode.c`. On macOS (Apple Silicon and Intel runners) every
+  10-bit HEVC clip at an odd size with `src/engine/hw-decode.c`. On macOS (Apple Silicon runner) every
   picture must decode on VideoToolbox and read in place with exactly the bytes a copy gives; a copy of a mapped picture
   must stay right after the mapping is given back; copies kept across the whole clip must stay right (the mappings go
   back, or VideoToolbox would run out of buffers). On Linux (no GPU) `hw_decode_map` must always say no. It prints the
