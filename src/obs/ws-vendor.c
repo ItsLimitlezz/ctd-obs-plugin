@@ -14,6 +14,8 @@
 #include "sync-groups.h"
 #include "obs-watch.h"
 #include "webhook.h"
+#include "ws-profiles.h"
+#include "ws-props.h"
 #include "ws-relay.h"
 #include "../api/poller.h"
 #include "../multistream.h"
@@ -794,7 +796,9 @@ void ws_vendor_register(void)
 			register_request("KeepScenesLive", keep_scenes_live) &&
 			register_request("ReleaseScenesLive", release_scenes_live) &&
 			register_request("GetKeepScenesLive", get_keep_scenes_live) &&
-			ws_relay_register(register_request); /* F7: CTD Relay pairing from CTD OBS Web */
+			ws_relay_register(register_request) &&  /* F7: CTD Relay pairing from CTD OBS Web */
+			ws_props_register(register_request) &&  /* CTD OBS Web: Properties dialogs, file pickers */
+			ws_profiles_register(register_request); /* CTD OBS Web: Profile and Scene Collection menus */
 	blog(ok ? LOG_INFO : LOG_WARNING, "[CTD] live-source: obs-websocket vendor \"ctd\" %s",
 	     ok ? "registered" : "partly registered");
 	os_atomic_set_bool(&ws_live, true); /* publishes ws_ph and ws_vendor to the emitting threads */
