@@ -26,7 +26,8 @@
  *   --settled-after-sync S   within S seconds of Sync all, every member locked and on screen within the
  *                            --max-spread-frames bound
  * With --live-from, --max-spread-frames leaves out the held time: from --live-from until the group has settled after
- * Sync all (or the end, without one), the members are expected to be apart.
+ * Sync all (or the end, without one), and any later round in which a new delay waits again, the members are expected
+ * to be apart.
  */
 
 #include "engine.h"
@@ -340,8 +341,13 @@ int run_group(int argc, char **argv)
 		}
 		if (all_locked && all_locked_at < 0)
 			all_locked_at = t;
-		/* the held time: from going live until the group has settled after Sync all */
-		const bool held_time = live_from >= 0 && t >= live_from && settled_after_sync_at < 0;
+		/* the held time: from going live until the group has settled after Sync all, and, while still live, any round
+		 * in which a member's new delay is waiting again (a feed that drifts after Sync all is knowingly left apart
+		 * until the next Sync all: that's what holding while live means) */
+		bool waiting_now = false;
+		for (int i = 0; i < count; i++)
+			waiting_now |= holds[i].pending;
+		const bool held_time = live_from >= 0 && t >= live_from && (settled_after_sync_at < 0 || waiting_now);
 		/* the spread on screen: each member's timecode arriving now, less its video delay (ms) */
 		double spread_ms = -1;
 		if (all_settled) {
