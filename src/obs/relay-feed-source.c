@@ -260,8 +260,17 @@ static void look_at_canvases(struct rf_source *ctx)
 		ctx->canvas_w = (int)ovi.base_width;
 		ctx->canvas_h = (int)ovi.base_height;
 	}
+	/* the vertical canvas only while it is switched on (ctd_vertical_get_enabled: an atomic read, any thread). Its
+	 * switch goes off before its video is torn down, and obs_canvas_get_video_info reads the canvas's video without
+	 * a lock, so it is never read once the switch is off. A canvas without the switch never drops its video. */
+	calldata_t cd = {0};
+	calldata_set_bool(&cd, "enabled", true);
+	const bool called = proc_handler_call(obs_get_proc_handler(), "ctd_vertical_get_enabled", &cd);
+	const bool vertical_on = !called || calldata_bool(&cd, "enabled");
+	calldata_free(&cd);
 	struct find_vertical f = {obs_get_main_canvas(), 0, 0};
-	obs_enum_canvases(find_vertical, &f);
+	if (vertical_on)
+		obs_enum_canvases(find_vertical, &f);
 	obs_canvas_release(f.main);
 	ctx->vertical_w = f.width;
 	ctx->vertical_h = f.height;
