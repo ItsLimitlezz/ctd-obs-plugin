@@ -306,6 +306,8 @@ const char *sv_out_state_name(enum sv_out_state state)
 		return "stopped";
 	case SV_OUT_UNSET:
 		return "unset";
+	case SV_OUT_OFF:
+		return "off";
 	case SV_OUT_ERROR:
 	default:
 		return "error";
@@ -326,6 +328,11 @@ enum sv_output_action sv_output_tick(struct sv_output *o, bool active, unsigned 
 {
 	const bool was_active = o->active;
 	o->active = active;
+	if (o->off) {
+		/* its canvas is off: the canvas itself stops it; nothing to set, start or ask */
+		o->reconnecting = false;
+		return SV_ACT_NONE;
+	}
 	if (!active && o->paused)
 		o->paused_off = true;
 	if (active && o->paused && !o->paused_off)
@@ -347,7 +354,18 @@ enum sv_output_action sv_output_tick(struct sv_output *o, bool active, unsigned 
 		o->dropped = true;
 		o->next_start_ms = now_ms + sv_restart_ms(o->failures + 1);
 	}
-	if (o->paused || o->unset || o->error || !o->address || now_ms < o->next_start_ms)
+	if (!o->paused && (o->unset || o->error)) {
+		/* no address from Relay: ask again every few seconds (an input linked again in Relay sends no event) */
+		if (!o->next_ask_ms) {
+			o->next_ask_ms = now_ms + SV_UNSET_ASK_MS;
+			return SV_ACT_NONE;
+		}
+		if (now_ms < o->next_ask_ms)
+			return SV_ACT_NONE;
+		o->next_ask_ms = now_ms + SV_UNSET_ASK_MS;
+		return SV_ACT_REASK;
+	}
+	if (o->paused || !o->address || now_ms < o->next_start_ms)
 		return SV_ACT_NONE;
 	const bool first = o->failures == 0 && !o->dropped && !o->ever_live;
 	o->failures++;
@@ -364,11 +382,25 @@ void sv_output_set(struct sv_output *o, bool address, bool error)
 	o->address = address;
 	o->unset = !address && !error;
 	o->error = !address && error;
+	o->next_ask_ms = 0; /* an answer: the next ask (if still unset) SV_UNSET_ASK_MS from the next look */
 	if (!address) {
 		o->ever_live = o->dropped = false;
 		o->failures = 0;
 		o->next_start_ms = 0;
 	}
+}
+
+void sv_output_set_off(struct sv_output *o, bool off)
+{
+	if (o->off == off)
+		return;
+	o->off = off;
+	/* either way: forget the address and the retries; on again, it is set by the next Send stream */
+	o->address = o->unset = o->error = false;
+	o->ever_live = o->dropped = false;
+	o->failures = 0;
+	o->next_start_ms = 0;
+	o->next_ask_ms = 0;
 }
 
 void sv_output_person(struct sv_output *o, bool started)
@@ -382,6 +414,8 @@ void sv_output_person(struct sv_output *o, bool started)
 
 enum sv_out_state sv_output_state(const struct sv_output *o)
 {
+	if (o->off)
+		return SV_OUT_OFF;
 	if (o->paused)
 		return SV_OUT_STOPPED;
 	if (o->unset)
@@ -482,6 +516,43 @@ bool sv_profile_is_fresh(bool first_supervised_run, bool collection_fresh, const
 {
 	const bool simple = !output_mode || !*output_mode || strcmp(output_mode, "Simple") == 0;
 	return first_supervised_run && collection_fresh && simple && bitrate_is_default && !has_relay_server;
+}
+
+static bool contains_nocase(const char *text, const char *word)
+{
+	const size_t n = strlen(word);
+	for (const char *p = text; *p; p++) {
+		size_t i = 0;
+		while (i < n && p[i] && tolower((unsigned char)p[i]) == tolower((unsigned char)word[i]))
+			i++;
+		if (i == n)
+			return true;
+	}
+	return false;
+}
+
+bool sv_renderer_is_software(const char *renderer)
+{
+	static const char *const software[] = {
+		"llvmpipe", "softpipe", "lavapipe", "swrast", "swr", "software rasterizer", "basic render driver"};
+	if (!renderer || !*renderer)
+		return false;
+	for (size_t i = 0; i < sizeof(software) / sizeof(software[0]); i++)
+		if (contains_nocase(renderer, software[i]))
+			return true;
+	return false;
+}
+
+void sv_renderer_name(const char *renderer, char *out, size_t size)
+{
+	if (!size)
+		return;
+	size_t n = 0;
+	for (const char *p = renderer ? renderer : ""; *p && n + 1 < size && n < SV_RENDERER_NAME_MAX; p++) {
+		const unsigned char c = (unsigned char)*p;
+		out[n++] = c >= 0x20 && c < 0x7f ? (char)c : ' ';
+	}
+	out[n] = '\0';
 }
 
 bool sv_simple_encoder_is_hardware(const char *encoder)
@@ -687,5 +758,19 @@ void sv_fresh_video_get(sv_getenv_fn get, struct sv_fresh_video *out)
 			break;
 		}
 	}
+	const char *vc = get("CTD_OBS_FRESH_VERTICAL_CANVAS");
+	if (vc && (strcmp(vc, "on") == 0 || strcmp(vc, "off") == 0 || strcmp(vc, "auto") == 0)) {
+		out->vertical_canvas = vc[1] == 'n' ? SV_VCANVAS_ON : vc[1] == 'f' ? SV_VCANVAS_OFF : SV_VCANVAS_AUTO;
+		any = true;
+	}
 	out->from_env = any;
+}
+
+bool sv_fresh_vertical_on(const struct sv_fresh_video *fv, bool software_rendering)
+{
+	if (fv->vertical_canvas == SV_VCANVAS_ON)
+		return true;
+	if (fv->vertical_canvas == SV_VCANVAS_OFF)
+		return false;
+	return !software_rendering;
 }

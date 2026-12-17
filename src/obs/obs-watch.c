@@ -80,8 +80,12 @@ static void canvas_label(obs_canvas_t *canvas, char *out, size_t size)
 	struct obs_video_info ovi;
 	if (is_main)
 		snprintf(out, size, "landscape");
-	else if (obs_canvas_get_video_info(canvas, &ovi) && ovi.base_height > ovi.base_width)
-		snprintf(out, size, "vertical");
+	else if (obs_canvas_get_video_info(canvas, &ovi)
+			 ? ovi.base_height > ovi.base_width
+			 : (obs_canvas_get_name(canvas) &&
+			    (strcmp(obs_canvas_get_name(canvas), "Vertical") == 0 ||
+			     strcmp(obs_canvas_get_name(canvas), "Aitum Vertical") == 0)))
+		snprintf(out, size, "vertical"); /* by its size; by its name while it is switched off (no video) */
 	else
 		snprintf(out, size, "%s", obs_canvas_get_name(canvas));
 }

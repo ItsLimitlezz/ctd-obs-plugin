@@ -29,6 +29,7 @@
 #define PERSON_STOP_COMMIT_NS (5 * NS_PER_S) /* a stop is a person's once CTD OBS is still running this long after */
 #define OUTPUT_TICK_MS 500
 #define CTD_VERTICAL_OUTPUT "CTD Relay" /* the vertical canvas's output Send stream sets (ctd_vertical_set_output) */
+#define VERTICAL_OFF_REASON "the vertical canvas is off (Relay makes the vertical from the landscape)"
 #define STATE_FILE "supervised-state.json"
 #define UI_TIMEOUT_MS 15000
 #define RELAY_FEED_ID "ctd_relay_feed_source"
@@ -55,6 +56,8 @@ static struct {
 	char *collection;      /* "built", "skipped: …" or NULL (pending) */
 	bool first_run;        /* no supervised.json at start: the first supervised run in this data folder */
 	char *profile_setup;   /* the fresh profile's output sizes: "set: …", "kept: …" (NULL: not looked at yet) */
+	char renderer[SV_RENDERER_NAME_MAX + 1]; /* what OBS draws with (GL_RENDERER), "" until loaded */
+	bool renderer_software;                  /* a software renderer: a server without a GPU */
 	/* what was last written to stderr per output (Relay's log), and how many lines this minute */
 	char reported[2][224];
 	uint64_t report_minute_ns;
@@ -190,16 +193,28 @@ static bool run_on_ui(struct ui_job *job, int timeout_ms)
 
 /* --------------------------------------------------------- OBS helpers --- */
 
+static const char *env_get(const char *name);
+
 struct find_canvas {
 	obs_canvas_t *main;
 	obs_canvas_t *found;
 };
 
+/* the vertical canvas's own name (ctd-vertical-canvas CANVAS_NAME, and upstream's before the rename) */
+static bool vertical_canvas_name(obs_canvas_t *canvas)
+{
+	const char *name = obs_canvas_get_name(canvas);
+	return name && (strcmp(name, "Vertical") == 0 || strcmp(name, "Aitum Vertical") == 0);
+}
+
 static bool find_vertical(void *param, obs_canvas_t *canvas)
 {
 	struct find_canvas *f = param;
 	struct obs_video_info ovi = {0};
-	if (canvas != f->main && obs_canvas_get_video_info(canvas, &ovi) && ovi.base_height > ovi.base_width) {
+	/* by its size while it has video; by its name while it is switched off (no video then) */
+	const bool video = obs_canvas_get_video_info(canvas, &ovi);
+	if (canvas != f->main &&
+	    ((video && ovi.base_height > ovi.base_width) || (!video && vertical_canvas_name(canvas)))) {
 		f->found = obs_canvas_get_ref(canvas);
 		return false;
 	}
@@ -380,7 +395,14 @@ static void collection_run(struct ui_job *base)
 	struct vertical_scenes vscenes = {0};
 	struct obs_video_info vovi = {0};
 	bool vertical = false;
-	if (canvas && obs_canvas_get_video_info(canvas, &vovi)) {
+	if (canvas && !obs_canvas_get_video_info(canvas, &vovi)) {
+		/* switched off (no video, no GPU): its scenes are built at the size a fresh profile gives it */
+		struct sv_fresh_video fv;
+		sv_fresh_video_get(env_get, &fv);
+		vovi.base_width = (uint32_t)fv.vertical_width;
+		vovi.base_height = (uint32_t)fv.vertical_height;
+	}
+	if (canvas) {
 		obs_canvas_enum_scenes(canvas, collect_vertical, &vscenes);
 		vertical = sv_vertical_is_fresh(vscenes.count, vscenes.first ? scene_items(vscenes.first) : 0);
 		if (!vertical)
@@ -417,7 +439,9 @@ static void collection_run(struct ui_job *base)
 		obs_data_release(settings);
 		if (!sources[i] || !land_scenes[i])
 			continue;
-		place(obs_scene_add(land_scenes[i], sources[i]), &land_full, false);
+		obs_sceneitem_t *land_item = obs_scene_add(land_scenes[i], sources[i]);
+		obs_sceneitem_t *vert_item = NULL;
+		place(land_item, &land_full, false);
 
 		if (vertical) {
 			if (i == 0 && vscenes.first) {
@@ -430,7 +454,8 @@ static void collection_run(struct ui_job *base)
 			}
 			if (vert_scenes[i]) {
 				/* a 16:9 camera fills the 9:16 frame, cropped at the sides */
-				place(obs_scene_add(vert_scenes[i], sources[i]), &vert_full, true);
+				vert_item = obs_scene_add(vert_scenes[i], sources[i]);
+				place(vert_item, &vert_full, true);
 				link_vertical(obs_scene_get_source(land_scenes[i]), vert_w, vert_h,
 					      obs_source_get_name(obs_scene_get_source(vert_scenes[i])));
 			}
@@ -458,6 +483,12 @@ static void collection_run(struct ui_job *base)
 				if (vert_scenes[i])
 					place_centre(obs_scene_add(vert_scenes[i], text), vert_w, vert_h);
 				obs_source_release(text);
+				/* only the text is drawn (and sent) while waiting: the feed source's own "CHOOSE A FEED" card
+				 * would show under it. It is shown again once it gets a feed (bind_run). */
+				if (land_item)
+					obs_sceneitem_set_visible(land_item, false);
+				if (vert_item)
+					obs_sceneitem_set_visible(vert_item, false);
 			}
 		}
 	}
@@ -585,6 +616,28 @@ static void bind_destroy(struct ui_job *job)
 	bfree(job);
 }
 
+static bool show_item_of(obs_scene_t *scene, obs_sceneitem_t *item, void *source)
+{
+	(void)scene;
+	if (obs_sceneitem_get_source(item) == source)
+		obs_sceneitem_set_visible(item, true);
+	return true;
+}
+
+static bool show_in_scene(void *source, obs_source_t *scene_source)
+{
+	obs_scene_t *scene = obs_scene_from_source(scene_source);
+	if (scene)
+		obs_scene_enum_items(scene, show_item_of, source);
+	return true;
+}
+
+static bool show_in_canvas(void *source, obs_canvas_t *canvas)
+{
+	obs_canvas_enum_scenes(canvas, show_in_scene, source);
+	return true;
+}
+
 /* UI thread: the "Camera 1" source the first run made, still without a feed, gets the profile's first extra feed */
 static void bind_run(struct ui_job *base)
 {
@@ -604,6 +657,9 @@ static void bind_run(struct ui_job *base)
 		if (text)
 			obs_source_remove(text);
 		obs_source_release(text);
+		/* hidden while it waited (the text alone was drawn): shown in every scene of every canvas */
+		obs_enum_scenes(show_in_scene, source);
+		obs_enum_canvases(show_in_canvas, source);
 		blog(LOG_INFO, "[CTD] supervised: the first extra feed went into \"%s\"", obs_source_get_name(source));
 		obs_frontend_save();
 	}
@@ -855,6 +911,10 @@ static enum sv_out_state output_state(int i, const char **reason)
 {
 	enum sv_out_state state = sv_output_state(&sv.outs[i]);
 	*reason = "";
+	if (state == SV_OUT_OFF) {
+		*reason = VERTICAL_OFF_REASON;
+		return state;
+	}
 	const bool failed = sv.send_result && strncmp(sv.send_result, "failed: ", 8) == 0;
 	if (state == SV_OUT_ERROR && !sv.outs[i].address && !sv.outs[i].error) {
 		/* Send stream hasn't decided about it in this run yet: starting, unless Relay isn't answering */
@@ -1012,9 +1072,22 @@ static void watch(int i, obs_output_t *output)
 }
 
 /* UI thread: whether each output runs, and its signals watched */
+/* The vertical canvas's own switch (proc ctd_vertical_get_enabled, any thread). A canvas without the proc (older) is
+ * on, as before. */
+static bool vertical_canvas_on(void)
+{
+	calldata_t cd = {0};
+	calldata_set_bool(&cd, "enabled", true);
+	const bool called = proc_handler_call(obs_get_proc_handler(), "ctd_vertical_get_enabled", &cd);
+	const bool on = !called || calldata_bool(&cd, "enabled");
+	calldata_free(&cd);
+	return on;
+}
+
 struct poll_job {
 	struct ui_job base;
 	bool active[2];
+	bool vertical_on; /* the vertical canvas is switched on (true when it has no switch: an older canvas) */
 };
 
 static void poll_destroy(struct ui_job *base)
@@ -1027,6 +1100,7 @@ static void poll_run(struct ui_job *base)
 	struct poll_job *job = (struct poll_job *)base;
 	job->active[0] = obs_frontend_streaming_active();
 	job->active[1] = vertical_streaming();
+	job->vertical_on = vertical_canvas_on();
 	obs_output_t *main_output = obs_frontend_get_streaming_output();
 	watch(0, main_output);
 	obs_output_release(main_output);
@@ -1099,6 +1173,14 @@ static bool send_stream(obs_data_t *response, bool automatic)
 	}
 	struct sv_stream_targets targets;
 	sv_stream_targets(in, n, &targets);
+	/* the vertical canvas switched off: nothing of CTD OBS goes to the vertical input (Relay makes it) */
+	pthread_mutex_lock(&sv.mutex);
+	const bool vertical_off = sv.outs[1].off;
+	pthread_mutex_unlock(&sv.mutex);
+	if (vertical_off) {
+		targets.vertical.url = NULL;
+		targets.vertical.reason = VERTICAL_OFF_REASON;
+	}
 	char main_shown[160], vertical_shown[160];
 	sv_srt_shown(targets.landscape.url, main_shown, sizeof(main_shown));
 	sv_srt_shown(targets.vertical.url, vertical_shown, sizeof(vertical_shown));
@@ -1156,11 +1238,13 @@ static bool send_stream(obs_data_t *response, bool automatic)
 			const bool busy = i == 0 ? job->main_busy : job->vertical_busy;
 			const bool set = i == 0 ? main_set : vertical_set;
 			const bool failed = i == 0 ? main_error : vertical_error;
-			if (automatic && !busy && !set && sv.outs[i].active && sv.applied[i])
-				restart[i] = true; /* Relay gives it no address now: it goes */
+			if (automatic && !busy && !set && sv.outs[i].active && sv.applied[i] && !sv.outs[i].off)
+				restart[i] =
+					true; /* Relay gives it no address now: it goes (off: its canvas stops it) */
 			if (busy)
 				continue; /* runs on the old address: stopped below, set again after */
-			sv_output_set(&sv.outs[i], set, failed);
+			if (!sv.outs[i].off)
+				sv_output_set(&sv.outs[i], set, failed);
 		}
 		const bool changed = !sv.out[0].known || !sv.out[1].known || sv.out[0].set != main_set ||
 				     sv.out[1].set != vertical_set ||
@@ -1257,7 +1341,7 @@ void supervised_send_stream_async(void)
 
 struct profile_job {
 	struct ui_job base;
-	char result[256]; /* out */
+	char result[384]; /* out */
 };
 
 static void profile_destroy(struct ui_job *base)
@@ -1268,7 +1352,6 @@ static void profile_destroy(struct ui_job *base)
 /* UI thread, before any output starts: a profile first-run just created gets sizes fit for a CPU-bound server
  * (landscape 1280x720 at 30 fps, 4500 kb/s; vertical 720x1280 at 30 fps, 3500 kb/s; x264 veryfast without a hardware
  * encoder; 2 s keyframes). An existing profile is never changed. */
-static const char *env_get(const char *name);
 
 static void profile_run(struct ui_job *base)
 {
@@ -1328,7 +1411,53 @@ static void profile_run(struct ui_job *base)
 	/* the defaults, or a lighter set from the container's environment (CTD_OBS_FRESH_*, supervised-core.h) */
 	struct sv_fresh_video fv;
 	sv_fresh_video_get(env_get, &fv);
+	/* CTD: the vertical canvas first, each step saved by the canvas itself, and the profile last: a crash in between
+	 * leaves the profile as it was (still fresh), so the next start does all of this again. The other way round, a
+	 * profile already saved (not fresh any more) with the canvas still at its own 1080x1920 and on was kept as an
+	 * "existing" profile after a restart, and the vertical went out at 1080x1920 on a server without a GPU. */
+	/* without a GPU: landscape only (the vertical canvas off; Relay makes the vertical from the landscape) */
+	pthread_mutex_lock(&sv.mutex);
+	const bool software = sv.renderer_software;
+	pthread_mutex_unlock(&sv.mutex);
+	const bool vertical_on = sv_fresh_vertical_on(&fv, software);
+	const char *vswitch = "";
+	if (!vertical_on) {
+		calldata_t sw = {0};
+		calldata_set_bool(&sw, "enabled", false);
+		const bool off = proc_handler_call(obs_get_proc_handler(), "ctd_vertical_set_enabled", &sw) &&
+				 calldata_bool(&sw, "success");
+		calldata_free(&sw);
+		if (off) { /* "off" at once: no Send stream or report sees it on in between */
+			pthread_mutex_lock(&sv.mutex);
+			sv_output_set_off(&sv.outs[1], true);
+			pthread_mutex_unlock(&sv.mutex);
+		}
+		vswitch = off ? (software ? ", switched off (software rendering, no GPU: Relay makes the vertical)"
+					  : ", switched off (CTD_OBS_FRESH_VERTICAL_CANVAS)")
+			      : ", left on (the canvas has no ctd_vertical_set_enabled)";
+	}
+	/* the vertical canvas: its own size (its frame rate is OBS's; its Relay stream follows the profile's encoder) */
+	calldata_t cd = {0};
+	calldata_set_int(&cd, "width", fv.vertical_width);
+	calldata_set_int(&cd, "height", fv.vertical_height);
+	calldata_set_int(&cd, "fps", fv.fps);
+	calldata_set_int(&cd, "bitrate", fv.vertical_kbps);
+	calldata_set_int(&cd, "keyint_sec", SV_KEYFRAME_S);
+	const bool vertical = proc_handler_call(obs_get_proc_handler(), "ctd_vertical_set_video", &cd) &&
+			      calldata_bool(&cd, "success");
+	const char *verror = calldata_string(&cd, "error");
+	char vresult[96];
+	if (vertical)
+		snprintf(vresult, sizeof(vresult), "%dx%d", fv.vertical_width, fv.vertical_height);
+	else
+		snprintf(vresult, sizeof(vresult), "left at the canvas's own size (%s)",
+			 verror && *verror ? verror : "it has no ctd_vertical_set_video");
+	calldata_free(&cd);
 	config_set_string(profile, "Output", "Mode", "Simple");
+	/* the canvas drawn at the size sent: no 1920x1080 canvas scaled down every frame (on a server without a GPU,
+	 * compositing is most of the CPU) */
+	config_set_uint(profile, "Video", "BaseCX", (uint64_t)fv.landscape_width);
+	config_set_uint(profile, "Video", "BaseCY", (uint64_t)fv.landscape_height);
 	config_set_uint(profile, "Video", "OutputCX", (uint64_t)fv.landscape_width);
 	config_set_uint(profile, "Video", "OutputCY", (uint64_t)fv.landscape_height);
 	if (fv.fps == 30) {
@@ -1348,26 +1477,9 @@ static void profile_run(struct ui_job *base)
 	/* Simple output's keyframes are every 2 s already (OBS sets keyint_sec 2) */
 	config_save_safe(profile, "tmp", NULL);
 	obs_frontend_reset_video();
-	/* the vertical canvas: its own size (its frame rate is OBS's; its Relay stream follows the profile's encoder) */
-	calldata_t cd = {0};
-	calldata_set_int(&cd, "width", fv.vertical_width);
-	calldata_set_int(&cd, "height", fv.vertical_height);
-	calldata_set_int(&cd, "fps", fv.fps);
-	calldata_set_int(&cd, "bitrate", fv.vertical_kbps);
-	calldata_set_int(&cd, "keyint_sec", SV_KEYFRAME_S);
-	const bool vertical = proc_handler_call(obs_get_proc_handler(), "ctd_vertical_set_video", &cd) &&
-			      calldata_bool(&cd, "success");
-	const char *verror = calldata_string(&cd, "error");
-	char vresult[96];
-	if (vertical)
-		snprintf(vresult, sizeof(vresult), "%dx%d", fv.vertical_width, fv.vertical_height);
-	else
-		snprintf(vresult, sizeof(vresult), "left at the canvas's own size (%s)",
-			 verror && *verror ? verror : "it has no ctd_vertical_set_video");
-	calldata_free(&cd);
-	snprintf(job->result, sizeof(job->result), "set%s: landscape %dx%d at %d fps, %d kb/s, %s%s%s; vertical %s",
+	snprintf(job->result, sizeof(job->result), "set%s: landscape %dx%d at %d fps, %d kb/s, %s%s%s; vertical %s%s",
 		 fv.from_env ? " (CTD_OBS_FRESH_*)" : "", fv.landscape_width, fv.landscape_height, fv.fps,
-		 fv.landscape_kbps, hardware ? encoder : "x264 ", hardware ? "" : fv.x264_preset, "", vresult);
+		 fv.landscape_kbps, hardware ? encoder : "x264 ", hardware ? "" : fv.x264_preset, "", vresult, vswitch);
 }
 
 static void profile_setup(void)
@@ -1376,7 +1488,7 @@ static void profile_setup(void)
 	job->base.run = profile_run;
 	job->base.destroy = profile_destroy;
 	const bool ran = run_on_ui(&job->base, UI_TIMEOUT_MS);
-	char result[256];
+	char result[384];
 	snprintf(result, sizeof(result), "%s", ran ? job->result : "");
 	ui_job_release(&job->base);
 	if (!ran)
@@ -1398,6 +1510,7 @@ static void outputs_tick(bool *want_send)
 	poll->base.destroy = poll_destroy;
 	const bool polled = run_on_ui(&poll->base, UI_TIMEOUT_MS);
 	const bool active[2] = {poll->active[0], poll->active[1]};
+	const bool vertical_on = poll->vertical_on;
 	ui_job_release(&poll->base);
 	if (!polled)
 		return;
@@ -1406,6 +1519,24 @@ static void outputs_tick(bool *want_send)
 		const char *name = i == 0 ? "landscape" : "vertical";
 		pthread_mutex_lock(&sv.mutex);
 		struct sv_output *o = &sv.outs[i];
+		/* the vertical canvas switched off or on (its own switch: off, Relay makes the vertical from the landscape) */
+		if (i == 1 && o->off == vertical_on) {
+			sv_output_set_off(o, !vertical_on);
+			set_applied(1, NULL);
+			set_output_state(1, false, vertical_on ? "" : VERTICAL_OFF_REASON);
+			sv.stop_pending_ns[1] = 0;
+			blog(LOG_INFO, "[CTD] supervised: the vertical canvas is %s",
+			     vertical_on ? "on: the vertical output is set and started again"
+					 : "off: the vertical output is left to Relay");
+			report_states();
+			if (vertical_on)
+				*want_send = true; /* its address, from Relay again */
+		}
+		if (i == 1 && o->off) {
+			/* its canvas stopped it: no person's stop */
+			os_atomic_set_bool(&sv.person_stop[1], false);
+			sv.stop_pending_ns[1] = 0;
+		}
 		/* a person's stop: at once in memory; in the state file once CTD OBS is still running a while later (a
 		 * quitting CTD OBS stops its stream too, and that is no person's) */
 		if (os_atomic_exchange_bool(&sv.person_stop[i], false)) {
@@ -1434,6 +1565,10 @@ static void outputs_tick(bool *want_send)
 		pthread_mutex_unlock(&sv.mutex);
 		if (action == SV_ACT_NONE)
 			continue;
+		if (action == SV_ACT_REASK) {
+			*want_send = true; /* one Send stream for both outputs, in the worker loop (with its backoff) */
+			continue;
+		}
 		if (action == SV_ACT_REASK_AND_START) {
 			/* before every retry: Relay's ingest again (a null srtUrl leaves it unset, with the reason) */
 			obs_data_t *response = obs_data_create();
@@ -1546,6 +1681,26 @@ static void frontend_event(enum obs_frontend_event event, void *unused)
 {
 	(void)unused;
 	if (event == OBS_FRONTEND_EVENT_FINISHED_LOADING) {
+		/* what OBS draws with, once: a software renderer means a server without a GPU (/healthz, Relay's card) */
+		obs_enter_graphics();
+		const char *renderer = gs_get_renderer();
+		char name[SV_RENDERER_NAME_MAX + 1];
+		sv_renderer_name(renderer, name, sizeof(name));
+		obs_leave_graphics();
+		const bool software = sv_renderer_is_software(name);
+		/* the vertical canvas's switch, before any Send stream or report: an off canvas is "off" from the start */
+		const bool vertical_on = vertical_canvas_on();
+		pthread_mutex_lock(&sv.mutex);
+		snprintf(sv.renderer, sizeof(sv.renderer), "%s", name);
+		sv.renderer_software = software;
+		sv_output_set_off(&sv.outs[1], !vertical_on);
+		pthread_mutex_unlock(&sv.mutex);
+		if (!vertical_on)
+			blog(LOG_INFO,
+			     "[CTD] supervised: the vertical canvas is off: the vertical output is left to Relay");
+		if (*name)
+			blog(software ? LOG_WARNING : LOG_INFO, "[CTD] supervised: rendering with %s%s", name,
+			     software ? ": software rendering (no GPU), every frame is drawn by the CPU" : "");
 		os_atomic_set_bool(&sv.loaded, true);
 		os_event_signal(sv.wake);
 	} else if (event == OBS_FRONTEND_EVENT_EXIT) {
@@ -1660,17 +1815,34 @@ void supervised_ws_state(obs_data_t *request, obs_data_t *response, void *param)
 	obs_data_set_bool(response, "supervised", sv.active);
 	if (!sv.active)
 		return;
+	/* the canvas's switch as it is now (an atomic read, any thread), not as the last look at the outputs saw it:
+	 * Relay Pro starts or stops its own vertical from this, so it follows a switch at once */
+	const bool vertical_on = vertical_canvas_on();
 	pthread_mutex_lock(&sv.mutex);
 	obs_data_set_string(response, "collection", sv.collection ? sv.collection : "pending");
 	obs_data_set_string(response, "sendStream",
 			    sv.send_result ? sv.send_result : (sv.send_done ? "done" : "pending"));
 	obs_data_set_bool(response, "sendStreamDone", sv.send_done);
 	obs_data_set_bool(response, "waitingForCamera", sv.placeholder_uuid != NULL);
+	if (*sv.renderer) { /* known once CTD OBS has loaded: both in the same answer */
+		/* the vertical canvas's own switch (off: Relay makes the vertical; outputs.vertical.state "off") */
+		obs_data_set_bool(response, "verticalCanvas", vertical_on);
+		/* /healthz renderer / rendererName (Relay's card: "Software rendering (no GPU)") */
+		obs_data_set_string(response, "renderer", sv.renderer_software ? "software" : "gpu");
+		obs_data_set_string(response, "rendererName", sv.renderer);
+	}
 	obs_data_t *outputs = obs_data_create();
 	for (int i = 0; i < 2; i++) {
 		obs_data_t *o = obs_data_create();
 		const char *reason;
-		const enum sv_out_state state = output_state(i, &reason);
+		enum sv_out_state state = output_state(i, &reason);
+		if (i == 1 && *sv.renderer && !vertical_on) {
+			state = SV_OUT_OFF; /* switched off just now: the next look at the outputs catches up */
+			reason = VERTICAL_OFF_REASON;
+		} else if (i == 1 && vertical_on && state == SV_OUT_OFF) {
+			state = SV_OUT_STARTING; /* switched on just now: set and started at the next look */
+			reason = "";
+		}
 		obs_data_set_bool(o, "set", sv.out[i].known && sv.out[i].set);
 		obs_data_set_string(o, "reason", reason);
 		obs_data_set_string(o, "state", sv_out_state_name(state));

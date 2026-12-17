@@ -311,3 +311,48 @@ bool rf_rtsp_check(const char *rtsp_read_url, char *shown, size_t shown_size)
 		snprintf(shown, shown_size, "%s%s", scheme, host);
 	return true;
 }
+
+bool rf_scale_wanted(int mode, bool software_rendering)
+{
+	if (mode == RF_SCALE_ON)
+		return true;
+	if (mode == RF_SCALE_OFF)
+		return false;
+	return software_rendering;
+}
+
+/* a size scaled by s, rounded to the nearest even number, at least 2 */
+static int scaled_even(int size, double s)
+{
+	const int even = 2 * (int)(size * s / 2.0 + 0.5); /* positive: the cast rounds down */
+	return even < 2 ? 2 : even;
+}
+
+bool rf_fit_size(int src_w, int src_h, int canvas_w, int canvas_h, int vertical_w, int vertical_h, int *out_w,
+		 int *out_h)
+{
+	if (src_w <= 0 || src_h <= 0 || canvas_w <= 0 || canvas_h <= 0 || !out_w || !out_h)
+		return false;
+	/* landscape: fitted inside the canvas */
+	const double fit_w = (double)canvas_w / src_w, fit_h = (double)canvas_h / src_h;
+	double s = fit_w < fit_h ? fit_w : fit_h;
+	/* vertical: covering the canvas, cropped */
+	if (vertical_w > 0 && vertical_h > 0) {
+		const double cover_w = (double)vertical_w / src_w, cover_h = (double)vertical_h / src_h;
+		const double cover = cover_w > cover_h ? cover_w : cover_h;
+		if (cover > s)
+			s = cover;
+	}
+	if (s >= 1.0)
+		return false;
+	int w = scaled_even(src_w, s), h = scaled_even(src_h, s);
+	if (w > src_w)
+		w = src_w;
+	if (h > src_h)
+		h = src_h;
+	if (w >= src_w && h >= src_h)
+		return false;
+	*out_w = w;
+	*out_h = h;
+	return true;
+}

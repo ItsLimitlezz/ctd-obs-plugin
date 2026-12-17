@@ -60,6 +60,30 @@ bool rf_use_rtsp(bool has_rtsp, unsigned failures);
  * what may be logged: the URL without its user info (the password). */
 bool rf_rtsp_check(const char *rtsp_read_url, char *shown, size_t shown_size);
 
+/*
+ * Scale to the canvas (servers without a GPU, docs/relay-feed.md "Scale to the canvas"). With software rendering
+ * (Mesa llvmpipe) every picture OBS gets is uploaded, converted and scaled by the CPU, which costs far more for a
+ * 1920x1080 camera on a 1280x720 canvas than scaling it down once, on the source's own thread, before OBS sees it.
+ */
+enum rf_scale_mode {
+	RF_SCALE_AUTO = 0, /* on when OBS renders in software (no GPU), off with a GPU */
+	RF_SCALE_ON = 1,
+	RF_SCALE_OFF = 2,
+};
+/* Whether the source scales its pictures: the setting (any other value is Auto), and whether OBS renders in software */
+bool rf_scale_wanted(int mode, bool software_rendering);
+
+/*
+ * The size a src_w x src_h picture is scaled down to: the smallest that loses nothing on either canvas, never larger
+ * than the picture. On the landscape canvas (canvas_w x canvas_h, OBS's base size) a source is fitted inside the
+ * canvas (letterboxed); on the vertical canvas (vertical_w x vertical_h, 0 x 0 when it is off) it covers the canvas and
+ * is cropped to it (9:16 from a 16:9 picture), so there it needs the vertical canvas's full height. The scale is the
+ * larger of the two, rounded to even sizes (4:2:0 chroma). False (out unchanged) when the picture is already that
+ * small, or a size is missing.
+ */
+bool rf_fit_size(int src_w, int src_h, int canvas_w, int canvas_h, int vertical_w, int vertical_h, int *out_w,
+		 int *out_h);
+
 /* What the source shows. The order matters to nobody; the names are logged. */
 enum rf_state {
 	RF_STATE_IDLE,              /* no profile or feed chosen */

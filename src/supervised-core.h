@@ -139,7 +139,8 @@ void sv_srt_shown(const char *url, char *out, size_t size);
  * vertical: the vertical canvas's "CTD Relay" output) is started once Send stream has set it, and started again after
  * a drop, with a backoff of 1 s doubling to 15 s (inside Relay's 15 s disconnect grace), Relay's ingest asked again
  * before every retry. A person's stop is kept (persisted) until a person starts it again. Relay giving no srtUrl
- * leaves the output unset until an event (guest.feeds.changed, an ingest change) or the next start.
+ * leaves the output unset, and Relay's ingest is asked again every SV_UNSET_ASK_MS while it is (also after an event:
+ * guest.feeds.changed, an ingest change), so an input linked again in Relay is sent to within seconds.
  */
 
 /* GetSupervisedState outputs.<landscape|vertical>.state: exactly these names (CTD OBS Web's /healthz reads them) */
@@ -150,12 +151,14 @@ enum sv_out_state {
 	SV_OUT_STOPPED,      /* "stopped": stopped by a person (persisted) */
 	SV_OUT_UNSET,        /* "unset": no srtUrl (reason: srtUrlReason) */
 	SV_OUT_ERROR,        /* "error": anything else (reason) */
+	SV_OUT_OFF,          /* "off": the vertical canvas is switched off (Relay makes the vertical itself) */
 };
 const char *sv_out_state_name(enum sv_out_state state);
 
 #define SV_RESTART_MAX_MS 15000
 #define SV_LIVE_STEADY_MS 10000 /* live this long: the backoff starts again from 1 s */
 #define SV_CONNECT_WAIT_MS 4000 /* a start that isn't running after this long has failed: the next one may go */
+#define SV_UNSET_ASK_MS 5000    /* unset (or Relay couldn't be asked): Relay's ingest asked again this often */
 
 /* How long to wait before starting an output again after `failures` starts in a row that didn't stay up: 0 for the
  * first start, then 1, 2, 4, 8 s, then every 15 s. */
@@ -167,6 +170,7 @@ struct sv_output {
 	bool unset;   /* Relay gave no srtUrl (or none usable): wait for an event or the next start */
 	bool error;   /* setting it failed, or Relay couldn't be asked */
 	/* what a person decided */
+	bool off;        /* its canvas is switched off (the vertical canvas): never set, started or asked about */
 	bool paused;     /* stopped by a person: never started until a person starts it (persisted) */
 	bool paused_off; /* seen not running since it was paused (until then, still running is its stop finishing) */
 	/* what OBS says */
@@ -178,23 +182,30 @@ struct sv_output {
 	unsigned failures; /* starts in a row that didn't stay up */
 	unsigned long long next_start_ms;
 	unsigned long long live_since_ms;
+	unsigned long long next_ask_ms; /* unset or error: when to ask Relay's ingest again (0: not planned yet) */
 };
 
 enum sv_output_action {
 	SV_ACT_NONE,
-	SV_ACT_START,          /* start it now (its address was just set) */
-	SV_ACT_REASK_AND_START /* ask Relay's ingest again (Send stream), then start it if it still has an address */
+	SV_ACT_START,           /* start it now (its address was just set) */
+	SV_ACT_REASK_AND_START, /* ask Relay's ingest again (Send stream), then start it if it still has an address */
+	SV_ACT_REASK            /* unset or error: ask Relay's ingest again (it starts once it has an address) */
 };
 
 /* One look at an output: active is what OBS says now, now_ms a monotonic clock. Says what to do: the first start
  * once Send stream has set it; after a drop (it stopped, and not by a person), Relay's ingest asked again and a new
  * start, 1 s after the drop, then with the backoff (sv_restart_ms, never sooner than SV_CONNECT_WAIT_MS after the last
- * try). Running again while paused (after it was seen stopped) means a person started it: the pause is cleared. */
+ * try). Running again while paused (after it was seen stopped) means a person started it: the pause is cleared.
+ * Unset (or error) and not stopped by a person: Relay's ingest asked again SV_UNSET_ASK_MS after the last answer. */
 enum sv_output_action sv_output_tick(struct sv_output *o, bool active, unsigned long long now_ms);
 /* Send stream's answer: an address (true), or none (unset: null srtUrl; error: it couldn't be set) */
 void sv_output_set(struct sv_output *o, bool address, bool error);
 /* A person stopped it, or started it again */
 void sv_output_person(struct sv_output *o, bool started);
+/* Its canvas switched off or on (the vertical canvas's own switch). Off: nothing is set, started or asked about, and
+ * the canvas stopping it isn't a person's stop. On again: it waits for the next Send stream to be set (address
+ * forgotten), then starts as at a first start. */
+void sv_output_set_off(struct sv_output *o, bool off);
 enum sv_out_state sv_output_state(const struct sv_output *o);
 
 /* The persisted part: whether a person stopped each output. <data dir>/ctd-obs/supervised-state.json, written
@@ -226,13 +237,19 @@ bool sv_state_path(sv_getenv_fn get, char *out, size_t size);
  *   CTD_OBS_FRESH_LANDSCAPE_KBPS   500-50000
  *   CTD_OBS_FRESH_VERTICAL_KBPS    500-50000
  *   CTD_OBS_FRESH_X264_PRESET      ultrafast, superfast, veryfast, faster, fast or medium (when the encoder is x264)
+ *   CTD_OBS_FRESH_VERTICAL_CANVAS  on, off or auto (default auto: off when OBS renders in software, no GPU; then
+ *                                  Relay makes the vertical from the landscape)
  * Applied only where the defaults are: on a profile first-run just created, never on an existing one. */
 struct sv_fresh_video {
 	int landscape_width, landscape_height, vertical_width, vertical_height, fps, landscape_kbps, vertical_kbps;
 	char x264_preset[16];
+	enum sv_vertical_canvas { SV_VCANVAS_AUTO, SV_VCANVAS_ON, SV_VCANVAS_OFF } vertical_canvas;
 	bool from_env; /* any variable was taken */
 };
 void sv_fresh_video_get(sv_getenv_fn get, struct sv_fresh_video *out);
+/* Whether a fresh profile starts with the vertical canvas on: CTD_OBS_FRESH_VERTICAL_CANVAS, else (auto) on with a GPU
+ * and off on software rendering (the CTO's no-GPU default: landscape only, 720p30). */
+bool sv_fresh_vertical_on(const struct sv_fresh_video *fv, bool software_rendering);
 
 /* The OBS profile counts as just created by this first run: the first supervised run in this data folder, OBS's
  * fresh scene collection, Simple output mode with the video bitrate left at OBS's own default (bitrate_is_default:
@@ -243,6 +260,14 @@ bool sv_profile_is_fresh(bool first_supervised_run, bool collection_fresh, const
 
 /* An H.264 hardware encoder in OBS's Simple output mode (kept when the profile already uses one); else x264. */
 bool sv_simple_encoder_is_hardware(const char *encoder);
+
+/* The renderer OBS draws with (gs_get_renderer: OpenGL's GL_RENDERER) is a software one: Mesa's llvmpipe or
+ * softpipe, lavapipe, swrast, OpenSWR, Microsoft's Basic Render Driver. A server without a GPU: /healthz says
+ * renderer "software" and Relay Pro's card "Software rendering (no GPU)". NULL or empty: false (unknown). */
+bool sv_renderer_is_software(const char *renderer);
+/* The renderer's name as shown (rendererName): printable ASCII only, at most SV_RENDERER_NAME_MAX characters. */
+#define SV_RENDERER_NAME_MAX 120
+void sv_renderer_name(const char *renderer, char *out, size_t size);
 
 /* ---- the default scene collection (first run) ---- */
 

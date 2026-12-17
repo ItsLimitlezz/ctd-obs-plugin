@@ -16,12 +16,18 @@
  * - Pictures and sound go to OBS paced, through the engine's bounded queue (an HLS segment decodes in a burst).
  * - Timecode sync (F6, docs/timecode-sync.md): with Timecode set to SEI and a Sync group named, it joins that group
  *   like a CTD Live source (get_sync / set_sync for src/obs/sync-groups.c); the group delay rides the same queue.
+ * - Scale to the canvas (docs/relay-feed.md): when OBS renders in software (a server without a GPU), each picture is
+ *   scaled down to what the canvases need on the source's own thread before OBS gets it (rf_fit_size), so llvmpipe
+ *   uploads, converts and scales a 1280x720 picture instead of a 1920x1080 one. Same pixel format (I420 / NV12).
  */
 
 #include <obs-module.h>
 #include <util/dstr.h>
 #include <util/platform.h>
 #include <util/threading.h>
+
+#include <libavutil/frame.h>
+#include <libswscale/swscale.h>
 
 #include <math.h>
 #include <stdarg.h>
@@ -32,6 +38,7 @@
 #include "../engine/engine.h"
 #include "../http-client.h"
 #include "../multistream.h"
+#include "../supervised-core.h"
 #include "loss-card.h"
 #include "relay-feed-core.h"
 #include "sync-groups.h"
@@ -41,6 +48,7 @@
 #define S_FEED_LABEL "feed_label" /* not shown: the feed's name as it was when chosen, for the card */
 #define S_TIMECODE   "timecode_input" /* F6: CTD_TIMECODE_NONE or CTD_TIMECODE_SEI, as the CTD Live source's */
 #define S_SYNC_GROUP "sync_group"     /* F6: a sync group's name; empty for none */
+#define S_SCALE      "scale_to_canvas" /* enum rf_scale_mode: Auto (on without a GPU), On, Off */
 
 #define FEED_SCOPE      "feeds:watch"
 #define CARD_RESEND_NS  (2000000000ull)
@@ -49,6 +57,7 @@
 #define STALL_S         6    /* a playlist reload plus a segment, with room */
 #define DELAY_CAP_MB    256  /* the pacing queue's hard limit (about 1.3 s of 1080p) */
 #define GROUP_DELAY_CAP_MB 1024 /* F6: in a sync group the queue also holds the group delay (up to 5 s) */
+#define CANVAS_LOOK_NS  (1000000000ull) /* scale to the canvas: how often the canvases' sizes are looked at again */
 
 struct rf_source {
 	obs_source_t *source;
@@ -86,6 +95,15 @@ struct rf_source {
 	uint64_t card_sent_ns;
 	unsigned probe_failures;
 	volatile long video_cx, video_cy;
+
+	/* scale to the canvas: the setting (any thread), then the engine thread's own */
+	volatile long scale_mode; /* enum rf_scale_mode */
+	struct SwsContext *sws;
+	AVFrame *scaled;            /* the scaled picture, reused (OBS copies what it is given) */
+	uint64_t canvas_look_ns;    /* when the canvases' sizes were last looked at */
+	int canvas_w, canvas_h;     /* OBS's base size */
+	int vertical_w, vertical_h; /* the vertical canvas's, 0 while it is off */
+	int scale_logged_w, scale_logged_h, scale_logged_from_w, scale_logged_from_h;
 };
 
 #ifdef __GNUC__
@@ -178,6 +196,154 @@ static void engine_log(void *opaque, enum ctd_log_level level, const char *messa
 	rf_log(opaque, level >= CTD_LOG_ERROR && level <= CTD_LOG_DEBUG ? levels[level] : LOG_INFO, "%s", message);
 }
 
+/* ------------------------------------------------------ scale to canvas -- */
+
+/* OBS renders in software (Mesa llvmpipe and the like: a server without a GPU), as supervised mode tells it
+ * (sv_renderer_is_software): -1 until OBS's renderer is known, then 0 or 1. Read once, by learn_renderer. */
+static volatile long software_rendering = -1;
+
+/* any thread: what learn_renderer found (false while it isn't known); never waits for the graphics lock */
+static bool renderer_is_software(void)
+{
+	return os_atomic_load_long(&software_rendering) == 1;
+}
+
+/* creating a source or its properties (never the engine thread: llvmpipe holds the graphics lock for most of a frame) */
+static bool learn_renderer(void)
+{
+	long known = os_atomic_load_long(&software_rendering);
+	if (known >= 0)
+		return known == 1;
+	obs_enter_graphics();
+	const char *renderer = gs_get_renderer();
+	char name[SV_RENDERER_NAME_MAX + 1];
+	sv_renderer_name(renderer, name, sizeof(name));
+	obs_leave_graphics();
+	if (!*name)
+		return false; /* graphics aren't up yet: ask again next time */
+	known = sv_renderer_is_software(name) ? 1 : 0;
+	if (os_atomic_set_long(&software_rendering, known) < 0 && known)
+		blog(LOG_INFO,
+		     "[CTD] relay-feed: software rendering (%s): CTD Relay Feed sources scale their pictures down to the "
+		     "canvas before OBS draws them (Scale to the canvas: Auto)",
+		     name);
+	return known == 1;
+}
+
+struct find_vertical {
+	obs_canvas_t *main;
+	int width, height;
+};
+
+static bool find_vertical(void *param, obs_canvas_t *canvas)
+{
+	struct find_vertical *f = param;
+	struct obs_video_info ovi = {0};
+	/* the vertical canvas built into CTD OBS: taller than wide, not the main one; switched off, it has no video */
+	if (canvas != f->main && obs_canvas_get_video_info(canvas, &ovi) && ovi.base_height > ovi.base_width) {
+		f->width = (int)ovi.base_width;
+		f->height = (int)ovi.base_height;
+		return false;
+	}
+	return true;
+}
+
+/* engine thread: the canvases' sizes, looked at once a second (a new profile, obs_reset_video, the vertical switch) */
+static void look_at_canvases(struct rf_source *ctx)
+{
+	const uint64_t now = os_gettime_ns();
+	if (ctx->canvas_look_ns && now - ctx->canvas_look_ns < CANVAS_LOOK_NS)
+		return;
+	ctx->canvas_look_ns = now;
+	struct obs_video_info ovi;
+	if (obs_get_video_info(&ovi)) { /* resetting, it may have none for a moment: keep the last */
+		ctx->canvas_w = (int)ovi.base_width;
+		ctx->canvas_h = (int)ovi.base_height;
+	}
+	/* the vertical canvas only while it is switched on (ctd_vertical_get_enabled: an atomic read, any thread). Its
+	 * switch goes off before its video is torn down, and obs_canvas_get_video_info reads the canvas's video without
+	 * a lock, so it is never read once the switch is off. A canvas without the switch never drops its video. */
+	calldata_t cd = {0};
+	calldata_set_bool(&cd, "enabled", true);
+	const bool called = proc_handler_call(obs_get_proc_handler(), "ctd_vertical_get_enabled", &cd);
+	const bool vertical_on = !called || calldata_bool(&cd, "enabled");
+	calldata_free(&cd);
+	struct find_vertical f = {obs_get_main_canvas(), 0, 0};
+	if (vertical_on)
+		obs_enum_canvases(find_vertical, &f);
+	obs_canvas_release(f.main);
+	ctx->vertical_w = f.width;
+	ctx->vertical_h = f.height;
+}
+
+static void log_scale(struct rf_source *ctx, const AVFrame *picture, int width, int height)
+{
+	if (ctx->scale_logged_w == width && ctx->scale_logged_h == height &&
+	    ctx->scale_logged_from_w == picture->width && ctx->scale_logged_from_h == picture->height)
+		return;
+	ctx->scale_logged_w = width;
+	ctx->scale_logged_h = height;
+	ctx->scale_logged_from_w = picture->width;
+	ctx->scale_logged_from_h = picture->height;
+	if (width)
+		rf_log(ctx, LOG_INFO, "scaling %dx%d to %dx%d for the canvas (%dx%d%s)", picture->width,
+		       picture->height, width, height, ctx->canvas_w, ctx->canvas_h,
+		       ctx->vertical_h ? ", and the vertical canvas" : "");
+	else
+		rf_log(ctx, LOG_INFO, "%dx%d goes to OBS as it is (the canvas is %dx%d%s)", picture->width,
+		       picture->height, ctx->canvas_w, ctx->canvas_h,
+		       ctx->vertical_h ? ", with the vertical canvas" : "");
+}
+
+/* engine thread: the picture scaled down to what the canvases need, in the same pixel format; NULL to send it as it
+ * is (small enough already, or it can't be scaled) */
+static const AVFrame *scale_picture(struct rf_source *ctx, const AVFrame *picture)
+{
+	look_at_canvases(ctx);
+	int width = 0, height = 0;
+	const enum AVPixelFormat format = (enum AVPixelFormat)picture->format;
+	if (!rf_fit_size(picture->width, picture->height, ctx->canvas_w, ctx->canvas_h, ctx->vertical_w,
+			 ctx->vertical_h, &width, &height) ||
+	    !sws_isSupportedInput(format) || !sws_isSupportedOutput(format)) {
+		log_scale(ctx, picture, 0, 0);
+		return NULL;
+	}
+	if (!ctx->scaled || ctx->scaled->width != width || ctx->scaled->height != height ||
+	    ctx->scaled->format != picture->format) {
+		av_frame_free(&ctx->scaled);
+		ctx->scaled = av_frame_alloc();
+		if (!ctx->scaled)
+			return NULL;
+		ctx->scaled->width = width;
+		ctx->scaled->height = height;
+		ctx->scaled->format = picture->format;
+		if (av_frame_get_buffer(ctx->scaled, 0) < 0) {
+			av_frame_free(&ctx->scaled);
+			return NULL;
+		}
+	}
+	/* bilinear over the whole picture (swscale widens the filter for a downscale): cheap, and no aliasing */
+	ctx->sws = sws_getCachedContext(ctx->sws, picture->width, picture->height, format, width, height, format,
+					SWS_BILINEAR, NULL, NULL, NULL);
+	if (!ctx->sws)
+		return NULL;
+	sws_scale(ctx->sws, (const uint8_t *const *)picture->data, picture->linesize, 0, picture->height,
+		  ctx->scaled->data, ctx->scaled->linesize);
+	ctx->scaled->color_range = picture->color_range;
+	log_scale(ctx, picture, width, height);
+	return ctx->scaled;
+}
+
+/* engine thread, once a player has ended: nothing scaled is kept while the source is hidden */
+static void free_scaler(struct rf_source *ctx)
+{
+	sws_freeContext(ctx->sws);
+	ctx->sws = NULL;
+	av_frame_free(&ctx->scaled);
+	ctx->canvas_look_ns = 0;
+	ctx->scale_logged_w = ctx->scale_logged_h = ctx->scale_logged_from_w = ctx->scale_logged_from_h = 0;
+}
+
 static enum video_format obs_format_from_av(enum AVPixelFormat format)
 {
 	switch (format) {
@@ -207,6 +373,17 @@ static bool engine_video(void *opaque, const AVFrame *picture, uint64_t timestam
 	const enum video_format format = obs_format_from_av(picture->format);
 	if (format == VIDEO_FORMAT_NONE)
 		return false;
+	/* scale to the canvas: before OBS copies it, so OBS (and llvmpipe) only ever handle the smaller picture */
+	if (rf_scale_wanted((int)os_atomic_load_long(&ctx->scale_mode), renderer_is_software())) {
+		const AVFrame *scaled = scale_picture(ctx, picture);
+		if (scaled)
+			picture = scaled;
+	} else if (ctx->scale_logged_from_w) { /* it was scaling (or looking): turned off */
+		if (ctx->scale_logged_w)
+			rf_log(ctx, LOG_INFO, "Scale to the canvas is off: %dx%d goes to OBS as it is", picture->width,
+			       picture->height);
+		free_scaler(ctx);
+	}
 	struct obs_source_frame out = {0};
 	out.format = format;
 	out.width = (uint32_t)picture->width;
@@ -482,6 +659,7 @@ static void *worker_thread(void *opaque)
 		ctx->engine = NULL;
 		pthread_mutex_unlock(&ctx->engine_mutex);
 		ctd_engine_destroy(engine);
+		free_scaler(ctx);
 		ctx->card_sent_ns = 0;
 		os_atomic_set_long(&ctx->video_cx, 0);
 		os_atomic_set_long(&ctx->video_cy, 0);
@@ -529,6 +707,7 @@ static void rf_update(void *data, obs_data_t *settings)
 	replace_string(&ctx->feed_label, obs_data_get_string(settings, S_FEED_LABEL));
 	replace_string(&ctx->sync_group, obs_data_get_string(settings, S_SYNC_GROUP));
 	pthread_mutex_unlock(&ctx->mutex);
+	os_atomic_set_long(&ctx->scale_mode, (long)obs_data_get_int(settings, S_SCALE)); /* from the next picture */
 	const int cap_mb = delay_cap_mb(ctx);
 	pthread_mutex_lock(&ctx->engine_mutex);
 	if (ctx->engine)
@@ -664,6 +843,7 @@ static void *rf_create(obs_data_t *settings, obs_source_t *source)
 	ctx->name = bstrdup(obs_source_get_name(source));
 	ctx->state = RF_STATE_CONNECTING;
 	ctx->generation = ms_access_generation();
+	learn_renderer(); /* known before the first picture (OBS's renderer, read once) */
 	rf_update(ctx, settings);
 	if (os_event_init(&ctx->wake, OS_EVENT_TYPE_AUTO) == 0 &&
 	    pthread_create(&ctx->thread, NULL, worker_thread, ctx) == 0)
@@ -696,6 +876,7 @@ static void rf_destroy(void *data)
 	if (ctx->wake)
 		os_event_destroy(ctx->wake);
 	loss_card_free(&ctx->card);
+	free_scaler(ctx);
 	bfree(ctx->profile_id);
 	bfree(ctx->feed_label);
 	bfree(ctx->sync_group);
@@ -712,6 +893,7 @@ static void rf_defaults(obs_data_t *settings)
 	obs_data_set_default_string(settings, S_FEED_LABEL, "");
 	obs_data_set_default_int(settings, S_TIMECODE, CTD_TIMECODE_NONE);
 	obs_data_set_default_string(settings, S_SYNC_GROUP, "");
+	obs_data_set_default_int(settings, S_SCALE, RF_SCALE_AUTO);
 }
 
 /* -------------------------------------------------------- properties --- */
@@ -950,6 +1132,16 @@ static obs_properties_t *rf_properties(void *data)
 	obs_property_t *group = obs_properties_add_text(props, S_SYNC_GROUP, obs_module_text("Source.Prop.SyncGroup"),
 							OBS_TEXT_DEFAULT);
 	obs_property_set_long_description(group, obs_module_text("Source.SyncGroup.Description"));
+
+	/* scale to the canvas: Auto is on only when OBS renders in software (no GPU) */
+	obs_property_t *scale = obs_properties_add_list(props, S_SCALE, obs_module_text("RelayFeed.Scale"),
+							OBS_COMBO_TYPE_LIST, OBS_COMBO_FORMAT_INT);
+	obs_property_list_add_int(
+		scale, obs_module_text(learn_renderer() ? "RelayFeed.Scale.AutoOn" : "RelayFeed.Scale.AutoOff"),
+		RF_SCALE_AUTO);
+	obs_property_list_add_int(scale, obs_module_text("RelayFeed.Scale.On"), RF_SCALE_ON);
+	obs_property_list_add_int(scale, obs_module_text("RelayFeed.Scale.Off"), RF_SCALE_OFF);
+	obs_property_set_long_description(scale, obs_module_text("RelayFeed.Scale.Description"));
 
 	obs_properties_add_text(props, "help", obs_module_text("RelayFeed.Help"), OBS_TEXT_INFO);
 	obs_data_release(settings);

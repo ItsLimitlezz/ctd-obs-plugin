@@ -403,6 +403,7 @@ static void test_outputs(void)
 	CHECK(strcmp(sv_out_state_name(SV_OUT_STOPPED), "stopped") == 0);
 	CHECK(strcmp(sv_out_state_name(SV_OUT_UNSET), "unset") == 0);
 	CHECK(strcmp(sv_out_state_name(SV_OUT_ERROR), "error") == 0);
+	CHECK(strcmp(sv_out_state_name(SV_OUT_OFF), "off") == 0);
 
 	/* 1 s doubling to 15 s */
 	CHECK(sv_restart_ms(0) == 0 && sv_restart_ms(1) == 1000 && sv_restart_ms(2) == 2000 &&
@@ -459,16 +460,51 @@ static void test_outputs(void)
 	sv_output_person(&o, true);
 	CHECK(sv_output_tick(&o, false, t + 92100) != SV_ACT_NONE);
 
-	/* Relay gives no srtUrl (unmarked; switched on mid-show): unset, no retry until Send stream says otherwise */
+	/* Relay gives no srtUrl (unmarked; switched on mid-show): unset, never started, Relay asked again every
+	 * SV_UNSET_ASK_MS (an input linked again in Relay sends no event) */
 	sv_output_set(&o, false, false);
 	CHECK(sv_output_state(&o) == SV_OUT_UNSET);
-	CHECK(sv_output_tick(&o, false, t + 200000) == SV_ACT_NONE);
-	CHECK(sv_output_tick(&o, false, t + 900000) == SV_ACT_NONE);
-	sv_output_set(&o, true, false); /* guest.feeds.changed, an ingest change, the next start */
-	CHECK(sv_output_tick(&o, false, t + 900001) == SV_ACT_START);
-	/* setting it failed: error */
+	t += 200000;
+	CHECK(sv_output_tick(&o, false, t) == SV_ACT_NONE); /* planned */
+	CHECK(sv_output_tick(&o, false, t + SV_UNSET_ASK_MS - 1) == SV_ACT_NONE);
+	CHECK(sv_output_tick(&o, false, t + SV_UNSET_ASK_MS) == SV_ACT_REASK);
+	CHECK(sv_output_tick(&o, false, t + SV_UNSET_ASK_MS + 1) == SV_ACT_NONE);
+	sv_output_set(&o, false, false); /* asked: still unset */
+	CHECK(sv_output_tick(&o, false, t + SV_UNSET_ASK_MS + 100) == SV_ACT_NONE);
+	CHECK(sv_output_tick(&o, false, t + 2 * SV_UNSET_ASK_MS + 100) == SV_ACT_REASK);
+	CHECK(sv_output_state(&o) == SV_OUT_UNSET);
+	sv_output_set(&o, true, false); /* linked again (or guest.feeds.changed, an ingest change, the next start) */
+	CHECK(sv_output_tick(&o, false, t + 2 * SV_UNSET_ASK_MS + 200) == SV_ACT_START);
+	/* stopped by a person while unset: not asked */
+	struct sv_output q = {0};
+	sv_output_set(&q, false, false);
+	sv_output_person(&q, false);
+	CHECK(sv_output_tick(&q, false, 1000) == SV_ACT_NONE && sv_output_tick(&q, false, 100000) == SV_ACT_NONE);
+	/* setting it failed (or Relay couldn't be asked): error, asked again the same way, never started */
 	sv_output_set(&o, false, true);
-	CHECK(sv_output_state(&o) == SV_OUT_ERROR && sv_output_tick(&o, false, t + 999999) == SV_ACT_NONE);
+	t += 999999;
+	CHECK(sv_output_state(&o) == SV_OUT_ERROR && sv_output_tick(&o, false, t) == SV_ACT_NONE);
+	CHECK(sv_output_tick(&o, false, t + SV_UNSET_ASK_MS) == SV_ACT_REASK);
+
+	/* the vertical canvas switched off: "off", nothing set, started or asked, its stop no one's; on again: set by the
+	 * next Send stream, then a first start */
+	struct sv_output vo = {0};
+	sv_output_set(&vo, true, false);
+	CHECK(sv_output_tick(&vo, false, 1000) == SV_ACT_START);
+	CHECK(sv_output_tick(&vo, true, 2000) == SV_ACT_NONE && sv_output_state(&vo) == SV_OUT_LIVE);
+	sv_output_set_off(&vo, true);
+	CHECK(sv_output_state(&vo) == SV_OUT_OFF && !vo.address);
+	CHECK(sv_output_tick(&vo, true, 2500) == SV_ACT_NONE);  /* still stopping */
+	CHECK(sv_output_tick(&vo, false, 3000) == SV_ACT_NONE); /* stopped by its canvas: no drop, no retry */
+	CHECK(!vo.dropped && !vo.paused);
+	sv_output_set(&vo, false, false); /* a Send stream meanwhile (the glue skips it while off; even so) */
+	CHECK(sv_output_tick(&vo, false, 60000) == SV_ACT_NONE && sv_output_state(&vo) == SV_OUT_OFF);
+	sv_output_set_off(&vo, true); /* idempotent */
+	sv_output_set_off(&vo, false);
+	CHECK(sv_output_state(&vo) == SV_OUT_ERROR); /* on, nothing set yet (the glue shows "starting") */
+	CHECK(sv_output_tick(&vo, false, 61000) == SV_ACT_NONE);
+	sv_output_set(&vo, true, false);
+	CHECK(sv_output_tick(&vo, false, 61100) == SV_ACT_START);
 
 	/* the persisted stop */
 	char path[512];
@@ -499,6 +535,25 @@ static void test_profile(void)
 	CHECK(!sv_profile_is_fresh(true, true, "Simple", true, true));   /* already sent to a CTD Relay */
 	CHECK(sv_simple_encoder_is_hardware("nvenc") && sv_simple_encoder_is_hardware("apple_h264"));
 	CHECK(!sv_simple_encoder_is_hardware("x264") && !sv_simple_encoder_is_hardware(NULL));
+
+	/* software rendering (a server without a GPU) */
+	CHECK(sv_renderer_is_software("llvmpipe (LLVM 19.1.7, 256 bits)"));
+	CHECK(sv_renderer_is_software("Mesa softpipe") && sv_renderer_is_software("Software Rasterizer"));
+	CHECK(sv_renderer_is_software("Microsoft Basic Render Driver"));
+	CHECK(!sv_renderer_is_software("NVIDIA GeForce RTX 4070/PCIe/SSE2"));
+	CHECK(!sv_renderer_is_software("AMD Radeon Graphics (radeonsi, renoir, LLVM 17.0.6, DRM 3.54)"));
+	CHECK(!sv_renderer_is_software("Mesa Intel(R) UHD Graphics 630 (CFL GT2)"));
+	CHECK(!sv_renderer_is_software(NULL) && !sv_renderer_is_software(""));
+	char rn[256];
+	sv_renderer_name("llvmpipe\n(LLVM)", rn, sizeof(rn));
+	CHECK(strcmp(rn, "llvmpipe (LLVM)") == 0);
+	char longname[300];
+	memset(longname, 'a', sizeof(longname) - 1);
+	longname[sizeof(longname) - 1] = '\0';
+	sv_renderer_name(longname, rn, sizeof(rn));
+	CHECK(strlen(rn) == SV_RENDERER_NAME_MAX);
+	sv_renderer_name(NULL, rn, sizeof(rn));
+	CHECK(rn[0] == '\0');
 	CHECK(SV_LANDSCAPE_WIDTH == 1280 && SV_LANDSCAPE_HEIGHT == 720 && SV_VERTICAL_WIDTH == 720 &&
 	      SV_VERTICAL_HEIGHT == 1280 && SV_FPS == 30 && SV_LANDSCAPE_KBPS == 4500 && SV_VERTICAL_KBPS == 3500);
 }
@@ -534,6 +589,24 @@ static void test_fresh_video(void)
 	env_clear();
 	sv_fresh_video_get(NULL, &v);
 	CHECK(v.landscape_width == 1280 && !v.from_env);
+	/* the vertical canvas on a fresh profile: auto (off on software rendering), or as the environment says */
+	env_clear();
+	struct sv_fresh_video fa;
+	sv_fresh_video_get(fake_getenv, &fa);
+	CHECK(fa.vertical_canvas == SV_VCANVAS_AUTO && !fa.from_env);
+	CHECK(sv_fresh_vertical_on(&fa, false) && !sv_fresh_vertical_on(&fa, true));
+	env_set("CTD_OBS_FRESH_VERTICAL_CANVAS", "on");
+	sv_fresh_video_get(fake_getenv, &fa);
+	CHECK(fa.from_env && sv_fresh_vertical_on(&fa, true));
+	env_clear();
+	env_set("CTD_OBS_FRESH_VERTICAL_CANVAS", "off");
+	sv_fresh_video_get(fake_getenv, &fa);
+	CHECK(!sv_fresh_vertical_on(&fa, false));
+	env_clear();
+	env_set("CTD_OBS_FRESH_VERTICAL_CANVAS", "maybe");
+	sv_fresh_video_get(fake_getenv, &fa);
+	CHECK(fa.vertical_canvas == SV_VCANVAS_AUTO && !fa.from_env);
+	env_clear();
 }
 
 int main(void)
