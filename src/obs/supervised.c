@@ -1811,6 +1811,9 @@ void supervised_ws_state(obs_data_t *request, obs_data_t *response, void *param)
 	obs_data_set_bool(response, "supervised", sv.active);
 	if (!sv.active)
 		return;
+	/* the canvas's switch as it is now (an atomic read, any thread), not as the last look at the outputs saw it:
+	 * Relay Pro starts or stops its own vertical from this, so it follows a switch at once */
+	const bool vertical_on = vertical_canvas_on();
 	pthread_mutex_lock(&sv.mutex);
 	obs_data_set_string(response, "collection", sv.collection ? sv.collection : "pending");
 	obs_data_set_string(response, "sendStream",
@@ -1819,7 +1822,7 @@ void supervised_ws_state(obs_data_t *request, obs_data_t *response, void *param)
 	obs_data_set_bool(response, "waitingForCamera", sv.placeholder_uuid != NULL);
 	if (*sv.renderer) { /* known once CTD OBS has loaded: both in the same answer */
 		/* the vertical canvas's own switch (off: Relay makes the vertical; outputs.vertical.state "off") */
-		obs_data_set_bool(response, "verticalCanvas", !sv.outs[1].off);
+		obs_data_set_bool(response, "verticalCanvas", vertical_on);
 		/* /healthz renderer / rendererName (Relay's card: "Software rendering (no GPU)") */
 		obs_data_set_string(response, "renderer", sv.renderer_software ? "software" : "gpu");
 		obs_data_set_string(response, "rendererName", sv.renderer);
@@ -1828,7 +1831,14 @@ void supervised_ws_state(obs_data_t *request, obs_data_t *response, void *param)
 	for (int i = 0; i < 2; i++) {
 		obs_data_t *o = obs_data_create();
 		const char *reason;
-		const enum sv_out_state state = output_state(i, &reason);
+		enum sv_out_state state = output_state(i, &reason);
+		if (i == 1 && *sv.renderer && !vertical_on) {
+			state = SV_OUT_OFF; /* switched off just now: the next look at the outputs catches up */
+			reason = VERTICAL_OFF_REASON;
+		} else if (i == 1 && vertical_on && state == SV_OUT_OFF) {
+			state = SV_OUT_STARTING; /* switched on just now: set and started at the next look */
+			reason = "";
+		}
 		obs_data_set_bool(o, "set", sv.out[i].known && sv.out[i].set);
 		obs_data_set_string(o, "reason", reason);
 		obs_data_set_string(o, "state", sv_out_state_name(state));
