@@ -1411,6 +1411,48 @@ static void profile_run(struct ui_job *base)
 	/* the defaults, or a lighter set from the container's environment (CTD_OBS_FRESH_*, supervised-core.h) */
 	struct sv_fresh_video fv;
 	sv_fresh_video_get(env_get, &fv);
+	/* CTD: the vertical canvas first, each step saved by the canvas itself, and the profile last: a crash in between
+	 * leaves the profile as it was (still fresh), so the next start does all of this again. The other way round, a
+	 * profile already saved (not fresh any more) with the canvas still at its own 1080x1920 and on was kept as an
+	 * "existing" profile after a restart, and the vertical went out at 1080x1920 on a server without a GPU. */
+	/* without a GPU: landscape only (the vertical canvas off; Relay makes the vertical from the landscape) */
+	pthread_mutex_lock(&sv.mutex);
+	const bool software = sv.renderer_software;
+	pthread_mutex_unlock(&sv.mutex);
+	const bool vertical_on = sv_fresh_vertical_on(&fv, software);
+	const char *vswitch = "";
+	if (!vertical_on) {
+		calldata_t sw = {0};
+		calldata_set_bool(&sw, "enabled", false);
+		const bool off = proc_handler_call(obs_get_proc_handler(), "ctd_vertical_set_enabled", &sw) &&
+				 calldata_bool(&sw, "success");
+		calldata_free(&sw);
+		if (off) { /* "off" at once: no Send stream or report sees it on in between */
+			pthread_mutex_lock(&sv.mutex);
+			sv_output_set_off(&sv.outs[1], true);
+			pthread_mutex_unlock(&sv.mutex);
+		}
+		vswitch = off ? (software ? ", switched off (software rendering, no GPU: Relay makes the vertical)"
+					  : ", switched off (CTD_OBS_FRESH_VERTICAL_CANVAS)")
+			      : ", left on (the canvas has no ctd_vertical_set_enabled)";
+	}
+	/* the vertical canvas: its own size (its frame rate is OBS's; its Relay stream follows the profile's encoder) */
+	calldata_t cd = {0};
+	calldata_set_int(&cd, "width", fv.vertical_width);
+	calldata_set_int(&cd, "height", fv.vertical_height);
+	calldata_set_int(&cd, "fps", fv.fps);
+	calldata_set_int(&cd, "bitrate", fv.vertical_kbps);
+	calldata_set_int(&cd, "keyint_sec", SV_KEYFRAME_S);
+	const bool vertical = proc_handler_call(obs_get_proc_handler(), "ctd_vertical_set_video", &cd) &&
+			      calldata_bool(&cd, "success");
+	const char *verror = calldata_string(&cd, "error");
+	char vresult[96];
+	if (vertical)
+		snprintf(vresult, sizeof(vresult), "%dx%d", fv.vertical_width, fv.vertical_height);
+	else
+		snprintf(vresult, sizeof(vresult), "left at the canvas's own size (%s)",
+			 verror && *verror ? verror : "it has no ctd_vertical_set_video");
+	calldata_free(&cd);
 	config_set_string(profile, "Output", "Mode", "Simple");
 	/* the canvas drawn at the size sent: no 1920x1080 canvas scaled down every frame (on a server without a GPU,
 	 * compositing is most of the CPU) */
@@ -1435,44 +1477,6 @@ static void profile_run(struct ui_job *base)
 	/* Simple output's keyframes are every 2 s already (OBS sets keyint_sec 2) */
 	config_save_safe(profile, "tmp", NULL);
 	obs_frontend_reset_video();
-	/* the vertical canvas: its own size (its frame rate is OBS's; its Relay stream follows the profile's encoder) */
-	calldata_t cd = {0};
-	calldata_set_int(&cd, "width", fv.vertical_width);
-	calldata_set_int(&cd, "height", fv.vertical_height);
-	calldata_set_int(&cd, "fps", fv.fps);
-	calldata_set_int(&cd, "bitrate", fv.vertical_kbps);
-	calldata_set_int(&cd, "keyint_sec", SV_KEYFRAME_S);
-	const bool vertical = proc_handler_call(obs_get_proc_handler(), "ctd_vertical_set_video", &cd) &&
-			      calldata_bool(&cd, "success");
-	const char *verror = calldata_string(&cd, "error");
-	char vresult[96];
-	if (vertical)
-		snprintf(vresult, sizeof(vresult), "%dx%d", fv.vertical_width, fv.vertical_height);
-	else
-		snprintf(vresult, sizeof(vresult), "left at the canvas's own size (%s)",
-			 verror && *verror ? verror : "it has no ctd_vertical_set_video");
-	calldata_free(&cd);
-	/* without a GPU: landscape only (the vertical canvas off; Relay makes the vertical from the landscape) */
-	pthread_mutex_lock(&sv.mutex);
-	const bool software = sv.renderer_software;
-	pthread_mutex_unlock(&sv.mutex);
-	const bool vertical_on = sv_fresh_vertical_on(&fv, software);
-	const char *vswitch = "";
-	if (!vertical_on) {
-		calldata_t sw = {0};
-		calldata_set_bool(&sw, "enabled", false);
-		const bool off = proc_handler_call(obs_get_proc_handler(), "ctd_vertical_set_enabled", &sw) &&
-				 calldata_bool(&sw, "success");
-		calldata_free(&sw);
-		if (off) { /* "off" at once: no Send stream or report sees it on in between */
-			pthread_mutex_lock(&sv.mutex);
-			sv_output_set_off(&sv.outs[1], true);
-			pthread_mutex_unlock(&sv.mutex);
-		}
-		vswitch = off ? (software ? ", switched off (software rendering, no GPU: Relay makes the vertical)"
-					  : ", switched off (CTD_OBS_FRESH_VERTICAL_CANVAS)")
-			      : ", left on (the canvas has no ctd_vertical_set_enabled)";
-	}
 	snprintf(job->result, sizeof(job->result), "set%s: landscape %dx%d at %d fps, %d kb/s, %s%s%s; vertical %s%s",
 		 fv.from_env ? " (CTD_OBS_FRESH_*)" : "", fv.landscape_width, fv.landscape_height, fv.fps,
 		 fv.landscape_kbps, hardware ? encoder : "x264 ", hardware ? "" : fv.x264_preset, "", vresult, vswitch);
