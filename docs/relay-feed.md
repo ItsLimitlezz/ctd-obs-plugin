@@ -15,7 +15,7 @@ dock. Pick the profile and the feed. It plays about 3 seconds behind the sender.
 | Contract | ctd-relay `docs/API.md` §10 (`/profiles/{id}/feeds/{feed}/live.m3u8`), §18 (`/profiles/{id}/guest-feeds/{slot}/live.m3u8`), §9.3.1 (scope upgrade) |
 | Transport | HLS (fMP4, 1 s segments) from CTD Relay, read by FFmpeg's `hls` demuxer through the CTD Live engine (`src/engine`, its `open_url` mode). The engine is the same one that plays SRT feeds in the CTD Live source, so the decoders (graphics card first), the audio repair (48 kHz stereo) and the loss card behave the same way. |
 | Token | CTD OBS's own connection to CTD Relay (the CTD Relay dock). It is read when the player starts, sent as `Authorization: Bearer` on the playlist **and every segment request**, and never put in a URL, a setting, a scene collection or the log. |
-| Settings saved with the scene | `profile` (the Relay profile id), `feed` (`landscape`, `vertical` or `guest/<slot>`) and `feed_label` (the feed's name, for the card). Nothing secret. |
+| Settings saved with the scene | `profile` (the Relay profile id), `feed` (`landscape`, `vertical` or `guest/<slot>`), `feed_label` (the feed's name, for the card) and `scale_to_canvas` (below). Nothing secret. |
 | When it plays | Only while OBS shows it (program, preview, a projector, its properties). Hidden, its player stops, and no player is held open on Relay, which allows 4 players per main feed and 2 per extra feed. |
 | Pacing | An HLS segment decodes in a burst. OBS's async video queue holds at most 30 frames and drops them all past that, so pictures and sound go through the engine's delay queue (`pace`), which hands each one out at most 150 ms before its time. The queue is capped at 256 MB. |
 | Threads | One worker thread per source for its whole life. `show` and `hide` come on OBS's graphics thread and only set a flag and wake or stop the player; nothing there waits for a thread. Properties and the dock run on the UI thread and never call the network. |
@@ -83,6 +83,34 @@ A profile's Landscape feed is what this OBS sends to that profile. Playing it in
 program inside itself, a few seconds late, over and over. The source's properties warn when it plays the feed this OBS
 sends (Landscape or Vertical). The Feeds dock asks before it adds this OBS's own Landscape feed to a scene. Extra feeds
 never loop.
+
+## Scale to the canvas (servers without a GPU)
+
+Without a GPU (Relay Pro Max: Mesa llvmpipe, `sv_renderer_is_software`), OBS's CPU does all the drawing: it uploads
+every camera picture, converts it from YUV and scales it into the canvas. For a 1920x1080 camera on a 1280x720 canvas
+that costs far more than scaling the picture down once, on the source's own thread, before OBS gets it. So the source
+does that.
+
+| | |
+| --- | --- |
+| Setting | **Scale to the canvas** (`scale_to_canvas`): **Auto** (0, the default): on when OBS renders in software, off with a GPU, so desktop GPU users see no change. **On** (1), **Off** (2). |
+| Software or not | OBS's renderer (`gs_get_renderer`, under `obs_enter_graphics`) through supervised mode's `sv_renderer_is_software`, read once when the first source is created (or its properties open), never from the player's thread. |
+| Size | `rf_fit_size` (relay-feed-core.c, tested in test/relay-feed): the smallest size that loses nothing on either canvas, never larger than the picture, even sizes. Landscape: fitted inside OBS's base size (the first-run collection letterboxes cameras with a bounding box). Vertical canvas, while it is on: it covers that canvas and is cropped to 9:16, so it needs the vertical canvas's full height. 1080p on 1280x720: 1280x720. With the 720x1280 vertical canvas on, 1080p stays 1080p (the 9:16 crop of 1280x720 would be 405x720, upscaled to 720x1280); 4K comes down to 2276x1280. |
+| Following changes | The canvases' sizes are looked at again once a second: a new profile or `obs_reset_video`, the vertical canvas switched on or off. The log says each change ("scaling 1920x1080 to 1280x720 for the canvas (1280x720)", "… goes to OBS as it is"). |
+| How | `sws_scale`, bilinear, in the same pixel format (I420 or NV12 from the decoder: no RGB on the CPU), on the player's thread just before `obs_source_output_video`. OBS copies what it is given, so one buffer is reused. The pacing queue still holds the decoded size. H.264 decoders have no reduced-resolution decoding (`lowres` is for MJPEG and older codecs). |
+| Layout | The source's size is the scaled size. A source with a bounding box (as CTD OBS's own scenes place cameras) doesn't move; one placed by scale alone changes size when scaling starts or stops. |
+
+On a 4-core x86 box without a GPU (llvmpipe), 1280x720 at 30 fps, the landscape streaming with x264, the vertical
+canvas off, one camera on program over RTSP; three runs of 60 s each, averaged (CPU of the obs process tree):
+
+| Camera | Scale to the canvas | Cores | Render time | Lagged frames | Lowest fps |
+| --- | --- | --- | --- | --- | --- |
+| 1920x1080 | Off (as before) | 2.77 | 25.7 ms | 6 / 5411 | 27.1 |
+| 1920x1080 | Auto (on) | 2.27 | 18.0 ms | 0 / 5409 | 30 |
+| 1280x720 | (not scaled) | 2.33 | 19.1 ms | 0 / 5410 | 30 |
+
+A 1080p camera now costs what a 720p one does. The scaling itself is about 0.04 of a core on the player's thread; what
+it saves is llvmpipe's (2.29 cores down to 1.65 for 1080p).
 
 ## Limits (v1)
 

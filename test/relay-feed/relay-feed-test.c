@@ -170,6 +170,55 @@ static void test_rtsp(void)
 	CHECK(!rf_rtsp_check("", NULL, 0) && !rf_rtsp_check(NULL, NULL, 0));
 }
 
+static void test_fit(void)
+{
+	CHECK(rf_scale_wanted(RF_SCALE_AUTO, true) && !rf_scale_wanted(RF_SCALE_AUTO, false));
+	CHECK(rf_scale_wanted(RF_SCALE_ON, false) && rf_scale_wanted(RF_SCALE_ON, true));
+	CHECK(!rf_scale_wanted(RF_SCALE_OFF, true) && !rf_scale_wanted(RF_SCALE_OFF, false));
+	CHECK(rf_scale_wanted(7, true) && !rf_scale_wanted(-1, false)); /* anything else is Auto */
+
+	int w = 0, h = 0;
+	/* the server's case: a 1080p camera on a 1280x720 canvas, the vertical canvas off */
+	CHECK(rf_fit_size(1920, 1080, 1280, 720, 0, 0, &w, &h) && w == 1280 && h == 720);
+	/* 4K, and 1440p, the same */
+	CHECK(rf_fit_size(3840, 2160, 1280, 720, 0, 0, &w, &h) && w == 1280 && h == 720);
+	CHECK(rf_fit_size(2560, 1440, 1280, 720, 0, 0, &w, &h) && w == 1280 && h == 720);
+	/* never up, nor to the same size */
+	w = h = 0;
+	CHECK(!rf_fit_size(1280, 720, 1280, 720, 0, 0, &w, &h) && w == 0 && h == 0);
+	CHECK(!rf_fit_size(960, 540, 1280, 720, 0, 0, &w, &h));
+	CHECK(!rf_fit_size(1920, 1080, 1920, 1080, 0, 0, &w, &h));
+	CHECK(!rf_fit_size(1920, 1080, 3840, 2160, 0, 0, &w, &h));
+	/* fitted inside: a 4:3 camera keeps the canvas's height, a portrait phone too */
+	CHECK(rf_fit_size(1440, 1080, 1280, 720, 0, 0, &w, &h) && w == 960 && h == 720);
+	CHECK(rf_fit_size(1080, 1920, 1280, 720, 0, 0, &w, &h) && w == 406 && h == 720);
+	/* an ultrawide camera keeps the canvas's width */
+	CHECK(rf_fit_size(2560, 1080, 1280, 720, 0, 0, &w, &h) && w == 1280 && h == 540);
+	/* a 1080p canvas: 4K comes down to it, 1080p stays */
+	CHECK(rf_fit_size(3840, 2160, 1920, 1080, 0, 0, &w, &h) && w == 1920 && h == 1080);
+	/* even sizes for 4:2:0 */
+	CHECK(rf_fit_size(1920, 1080, 853, 480, 0, 0, &w, &h) && w == 854 && h == 480);
+	CHECK(rf_fit_size(1920, 1080, 1000, 1000, 0, 0, &w, &h) && w == 1000 && h == 562);
+
+	/* the vertical canvas on (720x1280): a 9:16 crop of the picture needs 1280 lines, so 1080p stays as it is */
+	CHECK(!rf_fit_size(1920, 1080, 1280, 720, 720, 1280, &w, &h));
+	/* 4K comes down only as far as the vertical crop needs */
+	CHECK(rf_fit_size(3840, 2160, 1280, 720, 720, 1280, &w, &h) && w == 2276 && h == 1280);
+	/* a smaller vertical canvas (405x720) needs no more than the landscape one */
+	CHECK(rf_fit_size(1920, 1080, 1280, 720, 406, 720, &w, &h) && w == 1280 && h == 720);
+	/* 1080p landscape with a 1080x1920 vertical canvas: 4K down to 1920 lines */
+	CHECK(rf_fit_size(3840, 2160, 1920, 1080, 1080, 1920, &w, &h) && w == 3414 && h == 1920);
+	/* a portrait camera on the vertical canvas: covers 720 wide */
+	CHECK(rf_fit_size(1080, 1920, 1280, 720, 720, 1280, &w, &h) && w == 720 && h == 1280);
+
+	/* nothing to go by */
+	CHECK(!rf_fit_size(0, 1080, 1280, 720, 0, 0, &w, &h));
+	CHECK(!rf_fit_size(1920, 1080, 0, 0, 0, 0, &w, &h));
+	CHECK(!rf_fit_size(1920, 1080, 1280, 720, 0, 0, NULL, &h));
+	/* tiny canvases still give a picture */
+	CHECK(rf_fit_size(1920, 1080, 1, 1, 0, 0, &w, &h) && w == 2 && h == 2);
+}
+
 int main(void)
 {
 	test_parse();
@@ -179,6 +228,7 @@ int main(void)
 	test_titles();
 	test_feedback();
 	test_rtsp();
+	test_fit();
 	if (failures) {
 		fprintf(stderr, "%d check(s) failed\n", failures);
 		return 1;
